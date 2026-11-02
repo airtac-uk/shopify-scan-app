@@ -3654,16 +3654,16 @@ function lineHasVisibleOwnPickRow(line) {
     .some((row) => normalizeDisplaySku(row?.sku) === lineSku));
 }
 
-function getQcOwnPickRowFromLineSummary(line) {
+function getHiddenOwnPickRowFromLineSummary(line) {
   const ownPickRow = line?.ownPickRow;
   const sku = normalizeDisplaySku(ownPickRow?.sku || line?.sku);
   const pickType = String(ownPickRow?.pickType || ownPickRow?.type || line?.pickType || line?.lineType || '').trim();
 
   if (
-    !qcModeEnabled
+    !(qcModeEnabled || wholesaleModeEnabled)
     || !sku
     || !ownPickRow?.hiddenByShowPick
-    || normalizeVerifyPickType(pickType) !== 'RACKED'
+    || !(wholesaleModeEnabled ? isBuilderEligiblePickRow(ownPickRow) : isBuilderRackedPickRow({ pickType }))
     || lineHasVisibleOwnPickRow(line)
   ) {
     return null;
@@ -3679,16 +3679,19 @@ function getQcOwnPickRowFromLineSummary(line) {
     type,
     pickType,
     typeRaw: String(ownPickRow.typeRaw || '').trim(),
-    sectionTitle: 'QC Hidden Pick',
+    sectionTitle: wholesaleModeEnabled ? 'Builder Hidden Pick' : 'QC Hidden Pick',
     hiddenByShowPick: true,
   };
 }
 
 function getPickRowsFromLineSummary(line) {
+  if (wholesaleModeEnabled && Array.isArray(line?.builderItems)) {
+    return line.builderItems.map((row) => ({ ...row, sectionTitle: 'Builder Items' }));
+  }
   const rows = [];
-  const qcOwnPickRow = getQcOwnPickRowFromLineSummary(line);
-  if (qcOwnPickRow) {
-    rows.push(qcOwnPickRow);
+  const hiddenOwnPickRow = getHiddenOwnPickRowFromLineSummary(line);
+  if (hiddenOwnPickRow) {
+    rows.push(hiddenOwnPickRow);
   }
 
   [
@@ -3714,7 +3717,7 @@ function getPickRowsFromLineSummary(line) {
   return rows;
 }
 
-function findPickRowsForOrderItem(orderItem = {}) {
+function findLineSummariesForOrderItem(orderItem = {}) {
   const sku = normalizeDisplaySku(orderItem?.sku);
   const bundleGroupId = String(orderItem?.bundleGroup?.id || '').trim();
   const orderTitle = String(orderItem?.title || '').trim();
@@ -3723,7 +3726,10 @@ function findPickRowsForOrderItem(orderItem = {}) {
   const orderTitleKey = normalizeDisplaySku(orderTitle);
   if (!sku && !bundleGroupId && !orderProductName && !orderTitleKey) return [];
 
-  const matchedLines = (lastRenderedLineItems || []).filter((line) => {
+  return (lastRenderedLineItems || []).filter((line) => {
+    if (wholesaleModeEnabled && orderItem.id && line.orderLineId) {
+      return String(orderItem.id) === String(line.orderLineId);
+    }
     if (orderItem.isHypArReceiver) {
       if (orderItem.id && line.orderLineId) {
         return String(orderItem.id) === String(line.orderLineId);
@@ -3750,8 +3756,13 @@ function findPickRowsForOrderItem(orderItem = {}) {
       || (orderTitleKey && lineTitleKey === orderTitleKey)
     );
   });
+}
 
+function findPickRowsForOrderItem(orderItem = {}) {
+  if (Array.isArray(orderItem.builderPickRows)) return orderItem.builderPickRows;
+  const sku = normalizeDisplaySku(orderItem?.sku);
   const rowMap = new Map();
+  const matchedLines = findLineSummariesForOrderItem(orderItem);
   matchedLines.flatMap(getPickRowsFromLineSummary)
     .filter((row) => !sku || normalizeDisplaySku(row?.sku) === sku)
     .forEach((row) => {
@@ -3854,8 +3865,39 @@ function isBuilderRackedPickRow(row) {
   return normalizeVerifyPickType(row?.pickType) === 'RACKED';
 }
 
+function isBuilderEligiblePickRow(row) {
+  return isBuilderRackedPickRow(row)
+    || getQcWholesaleTypeKeyFromText(row?.typeRaw || row?.type) === 'adapter';
+}
+
 function hasBuilderRackedPickRow(row) {
   return (Array.isArray(row?.pickRows) ? row.pickRows : []).some(isBuilderRackedPickRow);
+}
+
+function getBuilderOrderItems(orderItems = []) {
+  return orderItems.flatMap((item) => {
+    const lines = findLineSummariesForOrderItem(item);
+    return lines.flatMap((line) => {
+      const rows = getPickRowsFromLineSummary(line).filter(isBuilderEligiblePickRow);
+      const ownRow = rows.find((row) => normalizeDisplaySku(row.sku) === normalizeDisplaySku(line.sku));
+      if (ownRow) return [{ ...item, builderPickRows: [ownRow] }];
+      return rows.map((row) => ({
+        ...item,
+        id: `${item.id || line.orderLineId || line.sku}::COMPONENT:${row.sku}`,
+        sku: row.sku,
+        title: row.title || row.sku,
+        quantity: row.quantity,
+        variantId: '',
+        variantTitle: '',
+        upc: '',
+        imageUrl: '',
+        imageAltText: '',
+        isHypArReceiver: false,
+        priceAmount: 0,
+        builderPickRows: [row],
+      }));
+    });
+  });
 }
 
 function getBuilderPickTypeLabel(row) {
@@ -4846,8 +4888,14 @@ function renderLineCards(lineItems) {
   const container = document.getElementById('pickListLineItems');
   container.innerHTML = '';
 
+  const wholesaleWarningCard = createWholesaleOrderWarningCard();
+  if (wholesaleWarningCard) container.appendChild(wholesaleWarningCard);
+
   if (!lineItems || lineItems.length === 0) {
-    container.innerHTML = '<p class="pick-list-empty">No SKU line items found on this order.</p>';
+    const empty = document.createElement('p');
+    empty.className = 'pick-list-empty';
+    empty.textContent = 'No SKU line items found on this order.';
+    container.appendChild(empty);
     return;
   }
 
@@ -5143,7 +5191,8 @@ function buildVerifyState(orderItems, initialProgressByItemKey = null) {
   const grouped = new Map();
   const bundleOrder = new Map();
 
-  (orderItems || []).forEach((item, index) => {
+  const modeItems = wholesaleModeEnabled ? getBuilderOrderItems(orderItems || []) : (orderItems || []);
+  modeItems.forEach((item, index) => {
     const sku = String(item?.sku || '').trim();
     const upc = String(item?.upc || '').trim();
     const rawQty = Number(item?.quantity);
@@ -5254,7 +5303,9 @@ function buildVerifyState(orderItems, initialProgressByItemKey = null) {
   let builtVerifyRows = Array.from(grouped.values());
   if (wholesaleModeEnabled || qcModeEnabled) {
     builtVerifyRows = builtVerifyRows.filter((row) => (
-      hasBuilderRackedPickRow(row) || (qcModeEnabled && row.isHypArReceiver)
+      wholesaleModeEnabled
+        ? row.pickRows.some(isBuilderEligiblePickRow)
+        : hasBuilderRackedPickRow(row) || row.isHypArReceiver
     ));
   }
   builtVerifyRows.forEach(annotateBuilderQcFailReasons);
@@ -6835,9 +6886,9 @@ function createHpaTankVerifyWarningCard() {
   return card;
 }
 
-function createWholesaleVerifyWarningCard() {
+function createWholesaleOrderWarningCard() {
   const warning = currentWholesaleOrderWarning;
-  if (!verifyModeEnabled || wholesaleModeEnabled || !warning?.active) return null;
+  if (!(pickerModeEnabled || verifyModeEnabled) || wholesaleModeEnabled || !warning?.active) return null;
 
   const card = document.createElement('article');
   card.className = 'pick-list-card pick-wholesale-order-warning';
@@ -7102,7 +7153,7 @@ function renderVerifyOrderCards() {
     container.appendChild(createQcModePanel());
   }
 
-  const wholesaleWarningCard = createWholesaleVerifyWarningCard();
+  const wholesaleWarningCard = createWholesaleOrderWarningCard();
   if (wholesaleWarningCard) {
     container.appendChild(wholesaleWarningCard);
   }

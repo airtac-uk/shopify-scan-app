@@ -462,11 +462,11 @@ function classifyComponent(skuMap, sku) {
   };
 }
 
-function expandSkuRecursively({ skuMap, sku, quantity, outCounts, stackSet }) {
+function expandSkuRecursively({ skuMap, sku, quantity, outCounts, stackSet, includeHidden = false }) {
   if (!sku || quantity <= 0) return;
 
   const row = skuMap.get(sku);
-  if (!row?.hideOwnPickRow) {
+  if (includeHidden || !row?.hideOwnPickRow) {
     outCounts.set(sku, (outCounts.get(sku) || 0) + quantity);
   }
 
@@ -494,6 +494,7 @@ function expandSkuRecursively({ skuMap, sku, quantity, outCounts, stackSet }) {
       quantity: quantity * Math.max(1, Number(component.quantityMultiplier) || 1),
       outCounts,
       stackSet,
+      includeHidden,
     });
   }
 
@@ -603,6 +604,27 @@ function buildPickListForOrder({ skuMap, lineItems }) {
     }
 
     const grouped = mapCountsToDisplayRows({ skuMap, counts: lineCounts });
+    const builderCounts = new Map();
+    expandSkuRecursively({
+      skuMap,
+      sku,
+      quantity,
+      outCounts: builderCounts,
+      stackSet: new Set(),
+      includeHidden: true,
+    });
+    const builderGrouped = mapCountsToDisplayRows({ skuMap, counts: builderCounts });
+    const builderItems = [
+      ...builderGrouped.mustPick,
+      ...builderGrouped.deskItems,
+      ...builderGrouped.reviewItems,
+    ].filter((row) => (
+      row.pickType === 'RACKED' || /\bADAPTER\b/.test(normalizePickType(row.typeRaw))
+    )).map((row) => ({
+      ...row,
+      title: String(skuMap.get(row.sku)?.title || '').trim(),
+      hiddenByShowPick: Boolean(skuMap.get(row.sku)?.hideOwnPickRow),
+    }));
     const lineMeta = classifyComponent(skuMap, sku);
     const sheetRow = skuMap.get(sku);
     const ownPickRow = {
@@ -635,6 +657,7 @@ function buildPickListForOrder({ skuMap, lineItems }) {
       quantity,
       lineType: lineMeta.type || 'UNKNOWN',
       ownPickRow,
+      builderItems,
       bundleGroupId,
       bundleGroupTitle,
       bundleGroupQuantity,
@@ -697,6 +720,7 @@ function buildPickListForOrder({ skuMap, lineItems }) {
     pickType: line.lineType,
     lineType: line.lineType,
     ownPickRow: line.ownPickRow,
+    builderItems: line.builderItems,
     bundleGroupId: line.bundleGroupId,
     bundleGroupTitle: line.bundleGroupTitle,
     bundleGroupQuantity: line.bundleGroupQuantity,
