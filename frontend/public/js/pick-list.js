@@ -2551,6 +2551,7 @@ function formatOrderTagLabel(tag) {
 }
 
 function applyOrderHeaderData(data, { fallbackTag = '' } = {}) {
+  document.dispatchEvent(new Event('order-summary:refresh'));
   currentOrderTags = normalizeOrderTagsForDisplay(
     Array.isArray(data?.orderTags) ? data.orderTags : data?.tags
   );
@@ -5749,6 +5750,7 @@ async function buyVerifyShippingLabel() {
       body: JSON.stringify({ quoteId: rate.quoteId }),
     });
     const label = data.label || null;
+    document.dispatchEvent(new Event('order-summary:refresh'));
     setShippingPanelState({
       status: 'purchased',
       actionLoading: '',
@@ -7635,6 +7637,7 @@ async function flushWholesaleProgressSave(force = false) {
     if (!response.ok || !data.success) {
       throw new Error(data.error || 'Failed to save wholesale progress');
     }
+    document.dispatchEvent(new Event('order-summary:refresh'));
   } catch (err) {
     console.error('Error saving wholesale progress:', err);
   } finally {
@@ -8069,7 +8072,9 @@ async function processVerifyManual(key) {
   }
 
   if (wholesaleModeEnabled) {
-    const actionResult = await runOrderAction('wholesale_adapter_built');
+    const actionResult = await runOrderAction('wholesale_adapter_built', {
+      buildItemKey: row.key, buildUnitNumber: row.scannedQty + 1,
+    });
     if (actionResult !== true) {
       await stopActiveBuilderTimer({ reason: 'build_action_failed', pause: true });
       renderVerifyOrderCards();
@@ -8108,7 +8113,7 @@ async function processVerifyManual(key) {
   }
 }
 
-function processVerifyUndo(key) {
+async function processVerifyUndo(key) {
   if (!isVerificationStyleModeEnabled()) return;
   if (qcModeEnabled) {
     processQcUndo(key, 'pass');
@@ -8123,6 +8128,26 @@ function processVerifyUndo(key) {
   if (!row) {
     setStatus('Error: Verification item not found.', 'error');
     return;
+  }
+
+  if (wholesaleModeEnabled) {
+    if (loading || row.scannedQty <= 0) return;
+    setLoading(true);
+    try {
+      const response = await fetch('/api/pick-list/builds/undo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ barcode: currentOrderBarcode, itemKey: row.key, unitNumber: row.scannedQty }),
+      });
+      const data = await response.json();
+      if (!response.ok || !data.success) throw new Error(data.error || 'Failed to undo build');
+      document.dispatchEvent(new Event('order-summary:refresh'));
+    } catch (error) {
+      setStatus(`Error: ${error.message}`, 'error');
+      return;
+    } finally {
+      setLoading(false);
+    }
   }
 
   const result = decrementVerifyRow(row);
@@ -8191,7 +8216,9 @@ async function processVerifyScan(scannedCode) {
   }
 
   if (wholesaleModeEnabled) {
-    const actionResult = await runOrderAction('wholesale_adapter_built');
+    const actionResult = await runOrderAction('wholesale_adapter_built', {
+      buildItemKey: target.key, buildUnitNumber: target.scannedQty + 1,
+    });
     if (actionResult !== true) {
       await stopActiveBuilderTimer({ reason: 'build_action_failed', pause: true });
       renderVerifyOrderCards();
@@ -8706,7 +8733,10 @@ async function runOrderAction(tag, options = {}) {
     const response = await fetch('/api/tag-order', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ barcode: normalizedBarcode, tag }),
+      body: JSON.stringify({
+        barcode: normalizedBarcode, tag,
+        buildItemKey: options.buildItemKey, buildUnitNumber: options.buildUnitNumber,
+      }),
     });
 
     const data = await response.json();

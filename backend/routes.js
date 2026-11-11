@@ -7,6 +7,8 @@ const cookieParser = require('cookie-parser');
 const crypto = require('crypto');
 const { ZipArchive } = require('archiver');
 const sessionsStore = require('./sessionsStore'); // your SQLite session store
+const { createOrderSummaryLoader, mergeOrderPageSummary } = require('./orderPageSummaryService');
+const orderSummaryLoader = createOrderSummaryLoader();
 const { shopifyClient } = require('./shopifyClient');
 const fetch = require('node-fetch'); // for OAuth token exchange
 const {
@@ -3552,6 +3554,7 @@ async function persistOrderTrackerSnapshot({
     sourceTag: explicitTag || null,
     staff,
   });
+  orderSummaryLoader.invalidate(shop);
 
   if (shouldExcludeFromAwaitingPartsQueue || !isAwaitingPartsTagged) {
     sessionsStore.resolveAwaitingPartsForOrder({
@@ -4353,7 +4356,7 @@ async function ensureGeckoboardDataset({ authHeader, datasetId }) {
 
 router.post('/api/tag-order', async (req, res) => {
   try {
-    const { barcode, tag, reason } = req.body;
+    const { barcode, tag, reason, buildItemKey, buildUnitNumber } = req.body;
     if (!barcode || !tag) {
       return res.status(400).json({ success: false, error: 'Missing barcode or tag' });
     }
@@ -4707,6 +4710,9 @@ router.post('/api/tag-order', async (req, res) => {
           orderId: order.id,
           orderNumber: order.name,
           staff,
+          countUnit: true,
+          itemKey: typeof buildItemKey === 'string' ? buildItemKey : null,
+          unitNumber: Number.isSafeInteger(buildUnitNumber) && buildUnitNumber > 0 ? buildUnitNumber : null,
         });
       } catch (wholesaleEventStoreErr) {
         console.error('Failed to store wholesale_adapter_built event marker:', wholesaleEventStoreErr);
@@ -7774,6 +7780,44 @@ router.get('/api/order-flow/overview', async (req, res) => {
       success: false,
       error: err.message || 'Failed to load Monitor overview',
     });
+  }
+});
+
+router.post('/api/pick-list/builds/undo', (req, res) => {
+  try {
+    const auth = resolveAuthenticatedRequest(req, res, { requireUser: true });
+    if (!auth) return;
+    const { barcode, itemKey, unitNumber } = req.body;
+    if (!barcode || typeof itemKey !== 'string' || !itemKey || !Number.isSafeInteger(unitNumber) || unitNumber <= 0) {
+      return res.status(400).json({ success: false, error: 'Missing build unit details' });
+    }
+    sessionsStore.undoOrderBuildUnit({ shop: auth.shop, barcode, itemKey, unitNumber });
+    return res.json({ success: true });
+  } catch (err) {
+    console.error('Error undoing order build unit:', err);
+    return res.status(500).json({ success: false, error: 'Failed to undo build count' });
+  }
+});
+
+router.get('/api/pick-list/summary', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    const auth = resolveAuthenticatedRequest(req, res, { requireUser: true });
+    if (!auth) return;
+
+    const initial = sessionsStore.getOrderPageSummary({ shop: auth.shop, staff: auth.userId });
+    let orders = await orderSummaryLoader.load({
+      shop: auth.shop, client: shopifyClient(auth.session), day: initial.day,
+    });
+    // Read again after Shopify responds so a build or QC action during the fetch is included.
+    const local = sessionsStore.getOrderPageSummary({ shop: auth.shop, staff: auth.userId });
+    if (local.day.date !== initial.day.date) {
+      orders = await orderSummaryLoader.load({ shop: auth.shop, client: shopifyClient(auth.session), day: local.day });
+    }
+    return res.json({ success: true, ...mergeOrderPageSummary(local, orders) });
+  } catch (err) {
+    console.error('Error in /api/pick-list/summary:', err);
+    return res.status(500).json({ success: false, error: 'Failed to load order summary' });
   }
 });
 

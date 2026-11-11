@@ -3,6 +3,7 @@ const Database = require('better-sqlite3');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
+const { createOrderSummaryStore } = require('./orderPageSummaryService');
 
 function resolveSessionDbPath() {
   const configuredPath = String(process.env.SESSION_DB || '').trim();
@@ -162,6 +163,8 @@ db.prepare(`
     PRIMARY KEY (shop, barcode)
   )
 `).run();
+
+const orderSummaryStore = createOrderSummaryStore(db);
 
 db.prepare(`
   CREATE TABLE IF NOT EXISTS builder_time_sessions (
@@ -1311,6 +1314,7 @@ module.exports = {
     [
       ['waiting_qc_events', 'staff', false],
       ['wholesale_build_events', 'staff', true],
+      ['order_build_units', 'staff', true],
       ['order_tracker_events', 'staff', true],
       ['hyp_receiver_events', 'staff', true],
       ['awaiting_parts_items', 'reportedBy', true],
@@ -1976,22 +1980,33 @@ module.exports = {
     orderNumber = null,
     staff = null,
     createdAt = null,
+    countUnit = false,
+    itemKey = null,
+    unitNumber = null,
   }) {
     const normalizedBarcode = normalizeBarcode(barcode);
     if (!shop || !normalizedBarcode) return false;
 
-    const result = db.prepare(`
+    const timestamp = createdAt || new Date().toISOString();
+    const insertMarker = db.prepare(`
       INSERT OR IGNORE INTO wholesale_build_events
       (shop, barcode, orderId, orderNumber, staff, createdAt)
       VALUES (?, ?, ?, ?, ?, ?)
-    `).run(
-      String(shop),
-      normalizedBarcode,
-      orderId ? String(orderId) : null,
-      orderNumber ? String(orderNumber) : null,
-      staff ? String(staff) : null,
-      createdAt || new Date().toISOString()
-    );
+    `);
+    const result = db.transaction(() => {
+      const marker = insertMarker.run(
+        String(shop), normalizedBarcode,
+        orderId ? String(orderId) : null,
+        orderNumber ? String(orderNumber) : null,
+        staff ? String(staff) : null, timestamp
+      );
+      if (countUnit) {
+        orderSummaryStore.recordUnit({
+          shop: String(shop), barcode: normalizedBarcode, itemKey, unitNumber, staff, createdAt: timestamp,
+        });
+      }
+      return marker;
+    })();
 
     return Number(result?.changes || 0) > 0;
   },
@@ -3658,6 +3673,14 @@ module.exports = {
     `).all(normalizedShop, safeLimit);
 
     return rows.map(buildOrderTrackerRecord).filter(Boolean);
+  },
+
+  getOrderPageSummary({ shop, staff, now = new Date() }) {
+    return orderSummaryStore.getSummary({ shop, staff, now });
+  },
+
+  undoOrderBuildUnit({ shop, barcode, itemKey, unitNumber }) {
+    return orderSummaryStore.undoUnit({ shop, barcode: normalizeBarcode(barcode), itemKey, unitNumber });
   },
 
   getDailyOperationsSummary({ shop, date = null, now = new Date() } = {}) {
