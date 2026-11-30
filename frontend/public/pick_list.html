@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Shopify Pick List</title>
-  <link rel="stylesheet" href="css/style.css?v=order-summary-inline-20261111" />
+  <link rel="stylesheet" href="css/style.css?v=queue-jumps-20261130" />
   <script src="/js/theme-secret.js" defer></script>
 </head>
 <body data-enable-hid-scan="true" class="pick-list-page">
@@ -58,7 +58,7 @@
           </div>
           <div class="pick-list-status-row">
             <span id="pickListSpinner" class="loader" style="display:none;"></span>
-            <p id="pickListStatus" data-type="info">Ready to scan.</p>
+            <p id="pickListStatus" data-type="info" role="status" aria-live="polite" aria-atomic="true">Ready to scan.</p>
           </div>
         </section>
 
@@ -74,7 +74,10 @@
               <button id="newOrderQueueRefreshBtn" type="button">Refresh</button>
               <button id="newOrderQueuePrintBtn" type="button">Print slip</button>
               <button id="newOrderQueuePreviousBtn" type="button">Previous</button>
+              <button id="newOrderQueueJump25Btn" class="pick-new-order-queue__jump" type="button" title="Move forward 25 orders" aria-label="Move forward 25 orders" disabled>+25</button>
+              <button id="newOrderQueueJump50Btn" class="pick-new-order-queue__jump" type="button" title="Move forward 50 orders" aria-label="Move forward 50 orders" disabled>+50</button>
               <button id="newOrderQueueNextBtn" type="button">Next</button>
+              <button id="newOrderQueueEndBtn" type="button" title="Start with the newest order and work backwards">Skip to end</button>
             </div>
           </div>
           <div id="newOrderQueueList" class="pick-new-order-queue__list" hidden></div>
@@ -234,6 +237,6 @@
   <script src="/js/auth-guard.js"></script>
   <script src="/js/employee-shell.js"></script>
   <script src="/js/order-summary.js?v=inline-20261111"></script>
-  <script src="js/pick-list.js?v=order-summary-20261111"></script>
+  <script src="js/pick-list.js?v=builder-auto-qc-20261130"></script>
 </body>
 </html>

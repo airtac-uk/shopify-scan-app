@@ -995,12 +995,12 @@ function summarizeNewOrderQueueItem(order) {
   };
 }
 
-async function listNewOrderQueueOrders({ client, maxOrders = 1000, pageSize = 100 } = {}) {
+async function listNewOrderQueueOrders({ client, maxOrders = 1000, pageSize = 100, newestFirst = false } = {}) {
   const safeMaxOrders = Math.max(1, Math.min(1000, Math.floor(Number(maxOrders) || 1000)));
   const safePageSize = Math.max(1, Math.min(250, Math.floor(Number(pageSize) || 100)));
   const query = `
-    query getNewOrderQueue($first: Int!, $after: String) {
-      orders(first: $first, after: $after, query: "tag:new_order status:open", sortKey: CREATED_AT, reverse: false) {
+    query getNewOrderQueue($first: Int!, $after: String, $reverse: Boolean!) {
+      orders(first: $first, after: $after, query: "tag:new_order status:open", sortKey: CREATED_AT, reverse: $reverse) {
         edges {
           cursor
           node {
@@ -1049,6 +1049,7 @@ async function listNewOrderQueueOrders({ client, maxOrders = 1000, pageSize = 10
       variables: {
         first,
         after,
+        reverse: Boolean(newestFirst),
       },
     });
     pagesFetched += 1;
@@ -1068,7 +1069,8 @@ async function listNewOrderQueueOrders({ client, maxOrders = 1000, pageSize = 10
   }
 
   return {
-    orders,
+    // Navigation stays chronological: Previous always goes to an older order.
+    orders: newestFirst ? orders.reverse() : orders,
     pagesFetched,
     hasMore: hasNextPage && orders.length >= safeMaxOrders,
     maxOrders: safeMaxOrders,
@@ -7995,6 +7997,7 @@ router.get('/api/pick-list/new-order-queue', async (req, res) => {
       client,
       maxOrders: req.query?.maxOrders,
       pageSize: req.query?.pageSize,
+      newestFirst: req.query?.newestFirst === 'true',
     });
     const orders = queue.orders;
 

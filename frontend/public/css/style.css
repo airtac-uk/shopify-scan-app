@@ -766,6 +766,14 @@ button:hover { background: #0056b3; }
   line-height: 1.1;
 }
 
+.pick-new-order-queue__actions button.pick-new-order-queue__jump {
+  flex: 0 0 44px;
+  align-self: center;
+  min-height: 32px;
+  padding: 6px;
+  font-size: 12px;
+}
+
 .pick-new-order-queue__actions button:disabled,
 .pick-new-order-queue__item:disabled {
   opacity: 0.45;
@@ -817,8 +825,12 @@ button:hover { background: #0056b3; }
   }
 
   .pick-new-order-queue__actions button {
-    flex: 1 1 0;
+    flex: 1 1 96px;
     min-width: 0;
+  }
+
+  .pick-new-order-queue__actions button.pick-new-order-queue__jump {
+    min-height: 44px;
   }
 }
 

@@ -48,6 +48,7 @@ let verifyAudioContext = null;
 let wholesaleSaveTimeoutId = null;
 let wholesaleSaveInFlight = false;
 let wholesaleSaveQueued = false;
+let builderWaitingQcInFlight = false;
 let verifySaveTimeoutId = null;
 let verifySaveInFlight = false;
 let verifySaveQueued = false;
@@ -83,6 +84,8 @@ let newOrderQueueState = {
   printing: false,
   orders: [],
   index: -1,
+  direction: 1,
+  newestFirst: false,
   error: '',
 };
 let locallyCompletedNewOrderQueueCodes = new Set();
@@ -2247,11 +2250,17 @@ function renderNewOrderQueuePanel() {
   const refreshButton = document.getElementById('newOrderQueueRefreshBtn');
   const printButton = document.getElementById('newOrderQueuePrintBtn');
   const previousButton = document.getElementById('newOrderQueuePreviousBtn');
+  const jump25Button = document.getElementById('newOrderQueueJump25Btn');
+  const jump50Button = document.getElementById('newOrderQueueJump50Btn');
   const nextButton = document.getElementById('newOrderQueueNextBtn');
+  const endButton = document.getElementById('newOrderQueueEndBtn');
   const list = document.getElementById('newOrderQueueList');
   const activeItem = getActiveNewOrderQueueItem();
   const orderCount = newOrderQueueState.orders.length;
   const busy = loading || newOrderQueueState.loading || newOrderQueueState.printing;
+  const direction = newOrderQueueState.direction < 0 ? -1 : 1;
+  const atStart = newOrderQueueState.index <= 0;
+  const atEnd = newOrderQueueState.index >= orderCount - 1;
 
   if (!pickerModeEnabled) {
     return;
@@ -2270,7 +2279,7 @@ function renderNewOrderQueuePanel() {
     } else if (!orderCount) {
       status.textContent = 'No new_order orders loaded';
     } else if (activeItem) {
-      status.textContent = `${newOrderQueueState.index + 1}/${orderCount}: ${activeItem.orderNumber || activeItem.barcode}`;
+      status.textContent = `${newOrderQueueState.index + 1}/${orderCount}: ${activeItem.orderNumber || activeItem.barcode} · ${direction < 0 ? 'Backwards' : 'Forwards'}`;
     } else {
       status.textContent = `${orderCount} new_order order${orderCount === 1 ? '' : 's'} ready`;
     }
@@ -2284,15 +2293,22 @@ function renderNewOrderQueuePanel() {
     startButton.textContent = newOrderQueueState.active ? 'Restart' : 'Start';
   }
   if (refreshButton) refreshButton.disabled = busy;
+  if (endButton) endButton.disabled = busy;
   if (printButton) printButton.disabled = busy || !hasRenderedPickList || !currentOrderBarcode;
-  if (previousButton) {
-    previousButton.disabled = busy || !newOrderQueueState.active || !orderCount || newOrderQueueState.index <= 0;
-  }
+  [{ button: jump25Button, count: 25 }, { button: jump50Button, count: 50 }].forEach(({ button, count }) => {
+    if (!button) return;
+    const label = `Move ${direction < 0 ? 'back' : 'forward'} ${count} orders`;
+    button.textContent = `${direction < 0 ? '−' : '+'}${count}`;
+    button.title = label;
+    button.setAttribute('aria-label', label);
+    button.disabled = busy || !newOrderQueueState.active || !orderCount || (direction < 0 ? atStart : atEnd);
+  });
+  if (previousButton) previousButton.disabled = busy || !newOrderQueueState.active || !orderCount || atStart;
   if (nextButton) {
     nextButton.disabled = busy
       || !newOrderQueueState.active
       || !orderCount
-      || newOrderQueueState.index >= orderCount - 1;
+      || atEnd;
   }
 
   if (list) {
@@ -2301,9 +2317,11 @@ function renderNewOrderQueuePanel() {
   }
 }
 
-async function loadNewOrderQueue({ activate = false } = {}) {
+async function loadNewOrderQueue({ activate = false, startAtEnd = false } = {}) {
   if (!pickerModeEnabled) return;
-  if (newOrderQueueState.loading || loading) return;
+  if (newOrderQueueState.loading || newOrderQueueState.printing || loading) return;
+  const activeCode = getNewOrderQueueOrderCode(getActiveNewOrderQueueItem());
+  const newestFirst = activate ? startAtEnd : newOrderQueueState.newestFirst;
   newOrderQueueState = {
     ...newOrderQueueState,
     loading: true,
@@ -2312,17 +2330,21 @@ async function loadNewOrderQueue({ activate = false } = {}) {
   renderNewOrderQueuePanel();
 
   try {
-    const response = await fetch('/api/pick-list/new-order-queue');
+    const response = await fetch(`/api/pick-list/new-order-queue${newestFirst ? '?newestFirst=true' : ''}`);
     const data = await response.json();
     if (!response.ok || !data.success) {
       throw new Error(data.error || 'Failed to load new_order queue');
     }
+    const orders = filterNewOrderQueueOrders(data.orders);
+    const activeIndex = findNewOrderQueueOrderIndexByCode(orders, activeCode);
     newOrderQueueState = {
       ...newOrderQueueState,
       active: activate || newOrderQueueState.active,
       loading: false,
-      orders: filterNewOrderQueueOrders(data.orders),
-      index: activate && Array.isArray(data.orders) && data.orders.length ? 0 : newOrderQueueState.index,
+      orders,
+      index: activate ? (startAtEnd ? orders.length - 1 : 0) : (activeIndex >= 0 ? activeIndex : newOrderQueueState.index),
+      direction: activate ? (startAtEnd ? -1 : 1) : newOrderQueueState.direction,
+      newestFirst,
       error: '',
     };
     if (newOrderQueueState.index >= newOrderQueueState.orders.length) {
@@ -2337,7 +2359,7 @@ async function loadNewOrderQueue({ activate = false } = {}) {
     if (activate && newOrderQueueState.orders.length) {
       await loadNewOrderQueueOrder(newOrderQueueState.index);
     } else {
-      const capNote = data.hasMore ? ` Showing first ${data.maxOrders || newOrderQueueState.orders.length}.` : '';
+      const capNote = data.hasMore ? ` Showing ${newestFirst ? 'newest' : 'oldest'} ${data.maxOrders || newOrderQueueState.orders.length}.` : '';
       setStatus(`Loaded ${newOrderQueueState.orders.length} new_order order${newOrderQueueState.orders.length === 1 ? '' : 's'}.${capNote}`, 'success');
     }
   } catch (err) {
@@ -2417,25 +2439,30 @@ async function printCurrentPackingSlip() {
 }
 
 async function advanceNewOrderQueue() {
-  if (!newOrderQueueState.active) return;
-  const nextIndex = newOrderQueueState.index + 1;
-  if (nextIndex >= newOrderQueueState.orders.length) {
-    setStatus('Already at the end of the new order queue.', 'info');
-    renderNewOrderQueuePanel();
-    return;
-  }
-  await loadNewOrderQueueOrder(nextIndex);
+  await moveNewOrderQueueBy(1);
 }
 
 async function previousNewOrderQueue() {
-  if (!newOrderQueueState.active) return;
-  const previousIndex = newOrderQueueState.index - 1;
-  if (previousIndex < 0) {
-    setStatus('Already at the start of the new order queue.', 'info');
+  await moveNewOrderQueueBy(-1);
+}
+
+async function jumpNewOrderQueue(count) {
+  const direction = newOrderQueueState.direction < 0 ? -1 : 1;
+  await moveNewOrderQueueBy(direction * count);
+}
+
+async function moveNewOrderQueueBy(amount) {
+  if (!newOrderQueueState.active || !newOrderQueueState.orders.length || loading || newOrderQueueState.loading || newOrderQueueState.printing) return;
+  const direction = amount < 0 ? -1 : 1;
+  const distance = Math.max(1, Math.floor(Math.abs(Number(amount) || 1)));
+  const index = Math.max(0, Math.min(newOrderQueueState.orders.length - 1, newOrderQueueState.index + direction * distance));
+  if (index === newOrderQueueState.index) {
+    setStatus(`Already at the ${direction < 0 ? 'start' : 'end'} of the new order queue.`, 'info');
     renderNewOrderQueuePanel();
     return;
   }
-  await loadNewOrderQueueOrder(previousIndex);
+  newOrderQueueState.direction = direction;
+  await loadNewOrderQueueOrder(index);
 }
 
 async function completeCurrentNewOrderQueueOrder({ completeStatus = 'Packing label printed. New order queue complete.' } = {}) {
@@ -2448,24 +2475,25 @@ async function completeCurrentNewOrderQueueOrder({ completeStatus = 'Packing lab
   const completedIndex = matchedCompletedIndex >= 0
     ? matchedCompletedIndex
     : Math.max(0, Math.floor(Number(newOrderQueueState.index) || 0));
-  const nextQueuedOrder = previousOrders
-    .slice(completedIndex + 1)
-    .find((order) => getNewOrderQueueOrderCode(order) && getNewOrderQueueOrderCode(order) !== completedCode);
-  const nextQueuedCode = getNewOrderQueueOrderCode(nextQueuedOrder);
+  const direction = newOrderQueueState.direction;
+  const remainingOrders = direction < 0
+    ? previousOrders.slice(0, completedIndex).reverse()
+    : previousOrders.slice(completedIndex + 1);
   const printed = await printCurrentPackingSlip();
   if (!printed) return;
   markNewOrderQueueOrderCompletedLocally(completedCode);
   await loadNewOrderQueue({ activate: false });
 
-  let nextIndex = findNewOrderQueueOrderIndexByCode(newOrderQueueState.orders, nextQueuedCode);
-  if (nextIndex < 0) {
-    const refreshedCompletedIndex = findNewOrderQueueOrderIndexByCode(newOrderQueueState.orders, completedCode);
-    if (refreshedCompletedIndex >= 0 && refreshedCompletedIndex + 1 < newOrderQueueState.orders.length) {
-      nextIndex = refreshedCompletedIndex + 1;
-    }
+  let nextIndex = -1;
+  for (const order of remainingOrders) {
+    nextIndex = findNewOrderQueueOrderIndexByCode(newOrderQueueState.orders, getNewOrderQueueOrderCode(order));
+    if (nextIndex >= 0) break;
   }
-  if (nextIndex < 0 && completedIndex < newOrderQueueState.orders.length) {
-    nextIndex = completedIndex;
+  if (nextIndex < 0) {
+    const fallbackIndex = direction < 0
+      ? Math.min(completedIndex - 1, newOrderQueueState.orders.length - 1)
+      : completedIndex;
+    if (fallbackIndex < newOrderQueueState.orders.length) nextIndex = fallbackIndex;
   }
 
   if (nextIndex >= 0) {
@@ -7109,7 +7137,10 @@ function renderVerifyOrderCards() {
   }
 
   const summaryCard = document.createElement('article');
-  const summaryTitle = canOpenShippingPanel
+  const builderWaitingQc = wholesaleModeEnabled && totals.isComplete && isCurrentOrderWaitingQc();
+  const summaryTitle = builderWaitingQc
+    ? 'BUILD COMPLETE — WAITING QC'
+    : canOpenShippingPanel
     ? (totals.isComplete ? 'ORDER VERIFIED - TAP TO SHIP' : 'ORDER FULFILLED - TAP TO SHIP')
     : getVerificationModeTitle();
   const summarySubtitle = qcModeEnabled
@@ -7127,6 +7158,7 @@ function renderVerifyOrderCards() {
   if (wholesaleModeEnabled) {
     summaryCard.appendChild(createBuilderSummaryTimer());
   }
+  if (builderWaitingQc) summaryCard.setAttribute('role', 'status');
   if (canOpenShippingPanel) {
     summaryCard.setAttribute('role', 'button');
     summaryCard.tabIndex = 0;
@@ -8039,6 +8071,26 @@ async function processBuilderTimerPauseResume(key) {
   setStatus('The builder timer is already running on the active line.', 'info');
 }
 
+function isCurrentOrderWaitingQc() {
+  return currentOrderStageKey === 'quality_check'
+    || currentOrderTags.some((tag) => String(tag).trim().toLowerCase() === 'waiting_qc');
+}
+
+async function maybeApplyWaitingQcForCompleteBuild(expectedBarcode) {
+  if (!wholesaleModeEnabled || !expectedBarcode || builderWaitingQcInFlight) return false;
+  if (normalizeVerifyCode(currentOrderBarcode) !== normalizeVerifyCode(expectedBarcode)) return false;
+  if (!getVerifyTotals().isComplete || verifyItems.some((row) => row.scannedQty < row.requiredQty)) return false;
+  if (isCurrentOrderWorkflowBlocked()) return false;
+  if (isCurrentOrderWaitingQc()) return true;
+
+  builderWaitingQcInFlight = true;
+  try {
+    return await runOrderAction('waiting_qc', { automaticBuilderCompletion: true });
+  } finally {
+    builderWaitingQcInFlight = false;
+  }
+}
+
 async function processVerifyManual(key) {
   if (!isVerificationStyleModeEnabled()) return;
   if (qcModeEnabled) {
@@ -8060,6 +8112,8 @@ async function processVerifyManual(key) {
     setStatus(`${getVerifyDisplayLabel(row)} is already fully ${wholesaleModeEnabled ? 'built' : 'scanned'}.`, 'info');
     return;
   }
+
+  const buildOrderBarcode = currentOrderBarcode;
 
   if (wholesaleModeEnabled && isBuilderTimerPausedForRow(row.key)) {
     renderVerifyOrderCards();
@@ -8103,7 +8157,7 @@ async function processVerifyManual(key) {
   if (totals.isComplete) {
     playVerifyCompleteSound();
     if (wholesaleModeEnabled) {
-      setStatus(`Builder mode complete for ${currentOrderNumber} (${totals.scanned}/${totals.required}).`, 'success');
+      await maybeApplyWaitingQcForCompleteBuild(buildOrderBarcode);
     } else {
       setStatus(`Order ${currentOrderNumber} fully verified (${totals.scanned}/${totals.required}).`, 'success');
     }
@@ -8205,6 +8259,8 @@ async function processVerifyScan(scannedCode) {
     return true;
   }
 
+  const buildOrderBarcode = currentOrderBarcode;
+
   if (wholesaleModeEnabled && isBuilderTimerPausedForRow(target.key)) {
     renderVerifyOrderCards();
     setStatus(`Resume the builder timer for ${getVerifyDisplayLabel(target)} before marking it built.`, 'info');
@@ -8249,7 +8305,7 @@ async function processVerifyScan(scannedCode) {
   if (totals.isComplete) {
     playVerifyCompleteSound();
     if (wholesaleModeEnabled) {
-      setStatus(`Builder mode complete for ${currentOrderNumber} (${totals.scanned}/${totals.required}).`, 'success');
+      await maybeApplyWaitingQcForCompleteBuild(buildOrderBarcode);
     } else {
       setStatus(`Order ${currentOrderNumber} fully verified (${totals.scanned}/${totals.required}).`, 'success');
     }
@@ -8769,7 +8825,9 @@ async function runOrderAction(tag, options = {}) {
     } else if (tag === 'waiting_qc') {
       setStatus(
         appendActionWarnings(
-          `Order ${data.orderNumber} marked Waiting QC by ${data.staff}.`,
+          options.automaticBuilderCompletion
+            ? `Build complete. Order ${data.orderNumber} automatically marked Waiting QC by ${data.staff}.`
+            : `Order ${data.orderNumber} marked Waiting QC by ${data.staff}.`,
           data
         ),
         'success'
@@ -8806,7 +8864,9 @@ async function runOrderAction(tag, options = {}) {
     }
     return true;
   } catch (err) {
-    setStatus(`Error: ${err.message}`, 'error');
+    setStatus(options.automaticBuilderCompletion
+      ? `Build complete, but Waiting QC could not be applied: ${err.message}. Press Waiting QC to retry.`
+      : `Error: ${err.message}`, 'error');
     return false;
   } finally {
     setLoading(false);
@@ -9226,7 +9286,10 @@ document.addEventListener('DOMContentLoaded', () => {
   const newOrderQueueRefreshBtn = document.getElementById('newOrderQueueRefreshBtn');
   const newOrderQueuePrintBtn = document.getElementById('newOrderQueuePrintBtn');
   const newOrderQueuePreviousBtn = document.getElementById('newOrderQueuePreviousBtn');
+  const newOrderQueueJump25Btn = document.getElementById('newOrderQueueJump25Btn');
+  const newOrderQueueJump50Btn = document.getElementById('newOrderQueueJump50Btn');
   const newOrderQueueNextBtn = document.getElementById('newOrderQueueNextBtn');
+  const newOrderQueueEndBtn = document.getElementById('newOrderQueueEndBtn');
 
   actionButtons = Array.from(document.querySelectorAll('.pick-list-action-btn'));
   setActionButtonsEnabled(false);
@@ -9256,8 +9319,17 @@ document.addEventListener('DOMContentLoaded', () => {
   if (newOrderQueuePreviousBtn) {
     newOrderQueuePreviousBtn.addEventListener('click', previousNewOrderQueue);
   }
+  if (newOrderQueueJump25Btn) {
+    newOrderQueueJump25Btn.addEventListener('click', () => jumpNewOrderQueue(25));
+  }
+  if (newOrderQueueJump50Btn) {
+    newOrderQueueJump50Btn.addEventListener('click', () => jumpNewOrderQueue(50));
+  }
   if (newOrderQueueNextBtn) {
     newOrderQueueNextBtn.addEventListener('click', advanceNewOrderQueue);
+  }
+  if (newOrderQueueEndBtn) {
+    newOrderQueueEndBtn.addEventListener('click', () => loadNewOrderQueue({ activate: true, startAtEnd: true }));
   }
 
   if (button) {
