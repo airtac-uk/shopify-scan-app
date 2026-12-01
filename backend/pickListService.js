@@ -150,27 +150,7 @@ function pickPrimaryNote(notes = []) {
   return notes[0].note;
 }
 
-function addNoteForSku(noteMap, sku, header, note) {
-  if (!sku || !note) return;
-
-  if (!noteMap.has(sku)) {
-    noteMap.set(sku, {
-      note: '',
-      notes: [],
-    });
-  }
-
-  const payload = noteMap.get(sku);
-  const alreadyExists = payload.notes.some(
-    (entry) => entry.header === header && entry.note === note
-  );
-
-  if (!alreadyExists) {
-    payload.notes.push({ header, note });
-  }
-}
-
-function buildNotesBySkuFromSheetsApi(tableData) {
+function buildRowNotesFromSheetsApi(tableData) {
   const rows = tableData?.sheets?.[0]?.data?.[0]?.rowData || [];
   if (rows.length === 0) {
     return new Map();
@@ -184,36 +164,33 @@ function buildNotesBySkuFromSheetsApi(tableData) {
     return new Map();
   }
 
-  const notesBySku = new Map();
+  const notesByRowSku = new Map();
 
   for (let i = 1; i < rows.length; i += 1) {
     const values = rows[i].values || [];
     const rowSku = normalizeSku(getSheetsApiCellValue(values[skuIdx]));
     if (!rowSku) continue;
+    const payload = { note: '', notes: [], componentNotes: new Map() };
 
     for (let colIdx = 0; colIdx < values.length; colIdx += 1) {
       const rawNote = String(values[colIdx]?.note || '').trim();
       if (!rawNote) continue;
 
       const header = headers[colIdx] || `COL${colIdx + 1}`;
-      let targetSku = rowSku;
-
-      // PL cell notes belong to the component SKU in that PL cell.
+      // A PL note describes this component occurrence in this parent row.
+      // The same component can have different quantities in other rows.
       if (/^PL\d+$/.test(header)) {
-        const componentSku = normalizeSku(getSheetsApiCellValue(values[colIdx]));
-        if (!componentSku) continue;
-        targetSku = componentSku;
+        payload.componentNotes.set(header, rawNote);
+      } else {
+        payload.notes.push({ header, note: rawNote });
       }
-
-      addNoteForSku(notesBySku, targetSku, header, rawNote);
     }
-  }
-
-  for (const payload of notesBySku.values()) {
     payload.note = pickPrimaryNote(payload.notes);
+    // Match buildRowsFromTable: the last row for a repeated parent SKU wins.
+    notesByRowSku.set(rowSku, payload);
   }
 
-  return notesBySku;
+  return notesByRowSku;
 }
 
 function buildRowsFromTable(table) {
@@ -268,8 +245,8 @@ function buildRowsFromTable(table) {
     const rsq = rsqIdx >= 0 ? parsePositiveInteger(getCellValue(rowCells[rsqIdx] || '')) : 0;
     const title = titleIdx >= 0 ? String(getCellValue(rowCells[titleIdx] || '')).trim() : '';
     const rawComponents = plIndexes
-      .map((idx) => String(getCellValue(rowCells[idx] || '')).trim())
-      .filter(Boolean);
+      .map((idx) => ({ value: getCellValue(rowCells[idx]), column: headers[idx] }))
+      .filter((component) => component.value);
 
     skuMap.set(sku, {
       sku,
@@ -289,7 +266,7 @@ function buildRowsFromTable(table) {
   const skuSet = new Set(skuMap.keys());
   for (const row of skuMap.values()) {
     const componentItems = (Array.isArray(row.rawComponents) ? row.rawComponents : [])
-      .map((rawComponent) => parseComponentCellValue(rawComponent, skuSet))
+      .map(({ value, column }) => ({ ...parseComponentCellValue(value, skuSet), column, note: '' }))
       .filter((component) => component?.sku);
 
     row.componentItems = componentItems;
@@ -300,9 +277,9 @@ function buildRowsFromTable(table) {
   return { skuMap, sourceRowCount: skuMap.size };
 }
 
-async function fetchNotesBySku({ sheetId, sheetName, apiKey }) {
+async function fetchRowNotes({ sheetId, sheetName, apiKey }) {
   if (!apiKey) {
-    return { notesBySku: new Map(), notesEnabled: false, notesLoaded: false };
+    return { notesByRowSku: new Map(), notesEnabled: false, notesLoaded: false };
   }
 
   const fields = [
@@ -324,8 +301,8 @@ async function fetchNotesBySku({ sheetId, sheetName, apiKey }) {
   }
 
   const json = await response.json();
-  const notesBySku = buildNotesBySkuFromSheetsApi(json);
-  return { notesBySku, notesEnabled: true, notesLoaded: true };
+  const notesByRowSku = buildRowNotesFromSheetsApi(json);
+  return { notesByRowSku, notesEnabled: true, notesLoaded: true };
 }
 
 async function fetchPickListSheet({ force = false } = {}) {
@@ -378,7 +355,7 @@ async function fetchPickListSheet({ force = false } = {}) {
 
   if (notesEnabled) {
     try {
-      const noteResult = await fetchNotesBySku({
+      const noteResult = await fetchRowNotes({
         sheetId,
         sheetName,
         apiKey,
@@ -388,10 +365,13 @@ async function fetchPickListSheet({ force = false } = {}) {
       notesLoaded = noteResult.notesLoaded;
 
       for (const [sku, row] of built.skuMap.entries()) {
-        const notePayload = noteResult.notesBySku.get(sku);
+        const notePayload = noteResult.notesByRowSku.get(sku);
         if (!notePayload) continue;
         row.note = notePayload.note || '';
         row.notes = notePayload.notes || [];
+        row.componentItems.forEach((component) => {
+          component.note = notePayload.componentNotes.get(component.column) || '';
+        });
       }
     } catch (err) {
       notesError = err.message;
@@ -462,12 +442,21 @@ function classifyComponent(skuMap, sku) {
   };
 }
 
-function expandSkuRecursively({ skuMap, sku, quantity, outCounts, stackSet, includeHidden = false }) {
+function getSheetComponentItems(row) {
+  return Array.isArray(row?.componentItems) && row.componentItems.length > 0
+    ? row.componentItems
+    : (row?.components || []).map((sku) => ({ sku, quantityMultiplier: 1, note: '' }));
+}
+
+function expandSkuRecursively({ skuMap, sku, quantity, outCounts, stackSet, includeHidden = false, note = null }) {
   if (!sku || quantity <= 0) return;
 
   const row = skuMap.get(sku);
   if (includeHidden || !row?.hideOwnPickRow) {
-    outCounts.set(sku, (outCounts.get(sku) || 0) + quantity);
+    const rowNote = note === null ? (row?.note || '') : note;
+    const key = JSON.stringify([sku, rowNote]);
+    const existing = outCounts.get(key);
+    outCounts.set(key, { sku, note: rowNote, quantity: (existing?.quantity || 0) + quantity });
   }
 
   if (stackSet.has(sku)) {
@@ -480,14 +469,7 @@ function expandSkuRecursively({ skuMap, sku, quantity, outCounts, stackSet, incl
 
   stackSet.add(sku);
 
-  const componentItems = Array.isArray(row.componentItems) && row.componentItems.length > 0
-    ? row.componentItems
-    : row.components.map((componentSku) => ({
-        sku: componentSku,
-        quantityMultiplier: 1,
-      }));
-
-  for (const component of componentItems) {
+  for (const component of getSheetComponentItems(row)) {
     expandSkuRecursively({
       skuMap,
       sku: component.sku,
@@ -495,6 +477,9 @@ function expandSkuRecursively({ skuMap, sku, quantity, outCounts, stackSet, incl
       outCounts,
       stackSet,
       includeHidden,
+      // An absent note here means no parent-row note, not a fallback to the
+      // component's own sheet row or another occurrence elsewhere in the sheet.
+      note: component.note || '',
     });
   }
 
@@ -502,16 +487,16 @@ function expandSkuRecursively({ skuMap, sku, quantity, outCounts, stackSet, incl
 }
 
 function mapCountsToDisplayRows({ skuMap, counts }) {
-  const rows = Array.from(counts.entries()).map(([sku, qty]) => {
+  const rows = Array.from(counts.values()).map(({ sku, quantity, note }) => {
     const meta = classifyComponent(skuMap, sku);
     return {
       sku,
-      quantity: qty,
+      quantity,
       location: meta.location,
       pickType: meta.type,
       type: meta.type,
       typeRaw: meta.typeRaw || '',
-      note: meta.note,
+      note,
       rsq: meta.rsq || 0,
       classification: meta.classification,
     };
@@ -599,8 +584,9 @@ function buildPickListForOrder({ skuMap, lineItems }) {
       stackSet: new Set(),
     });
 
-    for (const [componentSku, qty] of lineCounts.entries()) {
-      totalCounts.set(componentSku, (totalCounts.get(componentSku) || 0) + qty);
+    for (const [key, entry] of lineCounts.entries()) {
+      const existing = totalCounts.get(key);
+      totalCounts.set(key, { ...entry, quantity: (existing?.quantity || 0) + entry.quantity });
     }
 
     const grouped = mapCountsToDisplayRows({ skuMap, counts: lineCounts });
@@ -745,8 +731,8 @@ function buildPutAwaySkuLookup({ skuMap, sku }) {
   if (!row) return null;
 
   const meta = classifyComponent(skuMap, normalizedSku);
-  const serializeComponent = (componentSku) => {
-    const normalizedComponentSku = normalizeSku(componentSku);
+  const serializeComponent = (component) => {
+    const normalizedComponentSku = normalizeSku(component.sku);
     const componentRow = skuMap.get(normalizedComponentSku);
     const componentMeta = classifyComponent(skuMap, normalizedComponentSku);
 
@@ -758,29 +744,29 @@ function buildPutAwaySkuLookup({ skuMap, sku }) {
       title: componentRow?.title || '',
       location: componentRow?.location || componentMeta.location || '',
       rsq: componentRow?.rsq || 0,
-      note: componentRow?.note || componentMeta.note || '',
+      note: component.note || '',
       classification: componentMeta.classification,
       componentCount: Array.isArray(componentRow?.components) ? componentRow.components.length : 0,
     };
   };
-  const collectVisibleComponents = (componentSku, stackSet = new Set()) => {
-    const normalizedComponentSku = normalizeSku(componentSku);
+  const collectVisibleComponents = (component, stackSet = new Set()) => {
+    const normalizedComponentSku = normalizeSku(component.sku);
     if (!normalizedComponentSku) return [];
 
     const componentRow = skuMap.get(normalizedComponentSku);
-    const childComponents = Array.isArray(componentRow?.components) ? componentRow.components : [];
+    const childComponents = getSheetComponentItems(componentRow);
 
     if (!componentRow?.hideOwnPickRow || childComponents.length === 0 || stackSet.has(normalizedComponentSku)) {
-      return [serializeComponent(normalizedComponentSku)];
+      return [serializeComponent(component)];
     }
 
     stackSet.add(normalizedComponentSku);
-    const visibleComponents = childComponents.flatMap((childSku) =>
-      collectVisibleComponents(childSku, stackSet)
+    const visibleComponents = childComponents.flatMap((child) =>
+      collectVisibleComponents(child, stackSet)
     );
     stackSet.delete(normalizedComponentSku);
 
-    return visibleComponents.length ? visibleComponents : [serializeComponent(normalizedComponentSku)];
+    return visibleComponents.length ? visibleComponents : [serializeComponent(component)];
   };
 
   return {
@@ -793,9 +779,7 @@ function buildPutAwaySkuLookup({ skuMap, sku }) {
     note: row.note || meta.note || '',
     classification: meta.classification,
     hideOwnPickRow: Boolean(row.hideOwnPickRow),
-    components: Array.isArray(row.components)
-      ? row.components.flatMap((componentSku) => collectVisibleComponents(componentSku))
-      : [],
+    components: getSheetComponentItems(row).flatMap((component) => collectVisibleComponents(component)),
   };
 }
 
