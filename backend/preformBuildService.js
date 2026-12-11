@@ -3,6 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const fetch = require('node-fetch');
 const { normalizeSku } = require('./pickListService');
+const { getBuildReadiness, projectError } = require('./preformProjects');
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 const DRIVE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
@@ -13,11 +14,21 @@ const DEFAULT_PREFORM_BUILD_RETENTION_HOURS = 0;
 const DEFAULT_PREFORM_BUILD_MAX_DIRS = 0;
 const DRIVE_FOLDER_MIME_TYPE = 'application/vnd.google-apps.folder';
 const DEFAULT_FUSE_BUILD_VOLUME_ML = 165 * 165 * 300 / 1000;
-const DEFAULT_PREFORM_MODEL_SPACING_MM = 4;
-const DEFAULT_PREFORM_WALL_SPACING_MM = 4;
+const PREFORM_MODEL_SPACING_MM = 4;
+const PREFORM_WALL_SPACING_MM = 5;
+const PREFORM_ROTATION_LOCK = 'LOCKED_XY_ROTATION_FREE_TRANSLATION';
+const PREFORM_PACKING_POLICY = {
+  algorithm: 'v1-pack-and-carry-overflow',
+  grouping: 'none',
+  packingMode: 'PACK_HEIGHT',
+  savedTiltLocked: true,
+  zRotationUnlocked: true,
+};
 const PREFORM_LOG_PREFIX = '[PreForm]';
 
 let cachedDriveToken = null;
+const preorientedModelFiles = new Map();
+const formPreviewRequests = new Map();
 
 function sanitizeFilePart(value, fallback = 'file') {
   const sanitized = String(value || '')
@@ -107,7 +118,8 @@ function cleanupPreformBuildRoot(buildRoot) {
 
   const cutoffMs = Date.now() - (retentionHours * 60 * 60 * 1000);
   const buildDirs = fs.readdirSync(normalizedBuildRoot, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && entry.name.startsWith(PREFORM_BUILD_DIR_PREFIX))
+    .filter((entry) => entry.isDirectory() && entry.name.startsWith(PREFORM_BUILD_DIR_PREFIX)
+      && !fs.existsSync(path.join(normalizedBuildRoot, entry.name, '.open-project')))
     .map((entry) => {
       const dirPath = path.join(normalizedBuildRoot, entry.name);
       const stats = fs.statSync(dirPath);
@@ -349,10 +361,11 @@ function getDriveFolderIds(settings = {}) {
 }
 
 function getAllowedExtensions(settings = {}) {
-  return String(settings.stlExtensions || process.env.PRINT_STL_EXTENSIONS || 'stl,3mf')
+  const extensions = String(settings.stlExtensions || process.env.PRINT_STL_EXTENSIONS || 'form,stl,3mf')
     .split(',')
     .map((ext) => ext.trim().replace(/^\./, '').toLowerCase())
     .filter(Boolean);
+  return [...new Set([...extensions, 'form'])];
 }
 
 function getFileExtension(name) {
@@ -377,12 +390,11 @@ function scoreDriveFileForSku(file, sku, allowedExtensions) {
   const stem = getFileStem(name);
   const compactStem = compactName(stem);
   const compactFileName = compactName(name);
-  const is3mf = extension === '3mf';
-
-  if (stem === skuText) return is3mf ? 320 : 220;
-  if (compactStem === compactSku) return is3mf ? 300 : 200;
+  const formatScore = extension === 'form' ? 30 : extension === '3mf' ? 20 : 10;
+  if (stem === skuText) return 401 + formatScore;
+  if (compactStem === compactSku) return 400 + formatScore;
   if (compactSku && (compactStem.includes(compactSku) || compactFileName.includes(compactSku))) {
-    return is3mf ? 260 : 120;
+    return 100 + formatScore;
   }
   return -1;
 }
@@ -419,24 +431,6 @@ function formatDriveApiError({ response, data, url, query }) {
     query ? `Query: ${query}` : '',
     url ? `URL: ${getSafeDriveUrlForError(url)}` : '',
   ].filter(Boolean).join(' | ');
-}
-
-async function runDriveFilesSearch(url, query) {
-  const response = await driveFetch(url.toString());
-  const data = await response.json().catch(() => ({}));
-  if (response.ok) {
-    return Array.isArray(data.files) ? data.files : [];
-  }
-
-  return {
-    error: formatDriveApiError({
-      response,
-      data,
-      url: url.toString(),
-      query,
-    }),
-    status: response.status,
-  };
 }
 
 async function runDriveFilesSearchPage(url, query) {
@@ -500,41 +494,21 @@ async function listDriveFilesByQuery(query, { fields, pageSize = 100 } = {}) {
 async function listDriveFilesForSku(sku, settings = {}) {
   const normalizedSku = normalizeSku(sku);
   const folderIds = getDriveFolderIds(settings);
-  const qParts = ['trashed = false', `name contains '${escapeDriveQueryValue(normalizedSku)}'`];
-
+  const variants = [...new Set([
+    normalizedSku, normalizedSku.replace(/[-_\s]+/g, ' '),
+    normalizedSku.replace(/[-_\s]+/g, '_'), compactName(normalizedSku),
+  ])];
+  const searches = variants.map((name) => `name contains '${escapeDriveQueryValue(name)}'`);
+  const tokens = normalizedSku.split(/[^A-Z0-9]+/).filter(Boolean);
+  if (tokens.length > 1) searches.push(`(${tokens.map((token) => `name contains '${escapeDriveQueryValue(token)}'`).join(' and ')})`);
+  const qParts = ['trashed = false', `(${searches.join(' or ')})`];
   if (folderIds.length > 0) {
-    const parentClause = folderIds.map((folderId) => `'${escapeDriveQueryValue(folderId)}' in parents`).join(' or ');
-    qParts.push(folderIds.length === 1 ? parentClause : `(${parentClause})`);
+    const parents = folderIds.map((id) => `'${escapeDriveQueryValue(id)}' in parents`).join(' or ');
+    qParts.push(`(${parents})`);
   }
-
-  const query = qParts.join(' and ');
-  const url = new URL(`${DRIVE_API_BASE}/files`);
-  url.searchParams.set('q', query);
-  url.searchParams.set('fields', 'files(id,name,mimeType,size,modifiedTime,webViewLink,webContentLink)');
-  url.searchParams.set('pageSize', '50');
-  url.searchParams.set('supportsAllDrives', 'true');
-  url.searchParams.set('includeItemsFromAllDrives', 'true');
-
-  const firstResult = await runDriveFilesSearch(url, query);
-  if (Array.isArray(firstResult)) {
-    return firstResult;
-  }
-
-  if (firstResult.status !== 400) {
-    throw new Error(firstResult.error);
-  }
-
-  const fallbackUrl = new URL(`${DRIVE_API_BASE}/files`);
-  fallbackUrl.searchParams.set('q', query);
-  fallbackUrl.searchParams.set('fields', 'files(id,name,mimeType,size,modifiedTime,webViewLink,webContentLink)');
-  fallbackUrl.searchParams.set('pageSize', '50');
-
-  const fallbackResult = await runDriveFilesSearch(fallbackUrl, query);
-  if (Array.isArray(fallbackResult)) {
-    return fallbackResult;
-  }
-
-  throw new Error(fallbackResult.error || firstResult.error);
+  return listDriveFilesByQuery(qParts.join(' and '), {
+    fields: 'id,name,mimeType,size,modifiedTime,webViewLink,webContentLink', pageSize: 100,
+  });
 }
 
 async function listDrivePdfFilesForSku(sku) {
@@ -643,6 +617,12 @@ function extractDriveFileId(value) {
 
 async function findDriveFileForSku(sku, settings = {}) {
   const allowedExtensions = getAllowedExtensions(settings);
+  // Custom files use a case-safe library key because SKU keys are uppercased.
+  const fileKey = normalizeSku(sku).match(/^DRIVEFILE:([0-9A-F]+)$/);
+  if (fileKey && fileKey[1].length % 2 === 0) {
+    const file = await getDriveFileById(Buffer.from(fileKey[1], 'hex').toString('utf8'));
+    return allowedExtensions.includes(getFileExtension(file?.name)) ? file : null;
+  }
   const files = await listDriveFilesForSku(sku, settings);
   const scoredFiles = files
     .map((file) => ({
@@ -711,12 +691,15 @@ async function downloadDriveFile({ file, targetDir, label }) {
   return localPath;
 }
 
-async function openDriveModelFileStreamForSku(sku, settings = {}) {
+async function openDriveModelFileStreamForSku(sku, settings = {}, { preview = false } = {}) {
   const normalizedSku = normalizeSku(sku);
   if (!normalizedSku) return null;
 
   const file = await findDriveFileForSku(normalizedSku, settings);
   if (!file) return null;
+  if (preview && getFileExtension(file.name) === 'form') {
+    return { file, previewFile: await getFormModelPreview(file, normalizedSku) };
+  }
 
   const url = new URL(`${DRIVE_API_BASE}/files/${encodeURIComponent(file.id)}`);
   url.searchParams.set('alt', 'media');
@@ -801,13 +784,24 @@ function expandQueueItemToBuildParts(item) {
   return parts;
 }
 
+function getPrintQueueOrientationKeys(items) {
+  return Array.from(new Set((Array.isArray(items) ? items : [])
+    .flatMap(expandQueueItemToBuildParts)
+    .map(getPartOrientationKey)
+    .filter(Boolean)));
+}
+
+function getPartOrientationKey(part) {
+  if (part?.sku) return normalizeSku(part.sku);
+  const fileId = extractDriveFileId(part?.customFileUrl);
+  return fileId ? `DRIVEFILE:${Buffer.from(fileId).toString('hex').toUpperCase()}` : '';
+}
+
 function mergeBuildParts(parts) {
   const merged = new Map();
 
   parts.forEach((part) => {
-    const key = part.sourceType === 'custom'
-      ? `CUSTOM:${part.customFileUrl || part.title}`
-      : `SKU:${part.sku}`;
+    const key = getBuildPartKey(part);
     if (!merged.has(key)) {
       merged.set(key, {
         ...part,
@@ -828,14 +822,9 @@ function mergeBuildParts(parts) {
 
 function normalizePreformOrientation(value) {
   if (!value || typeof value !== 'object') return null;
-  const x = Number(value.x || 0);
-  const y = Number(value.y || 0);
-  const z = Number(value.z || 0);
-  return {
-    x: Number.isFinite(x) ? x : 0,
-    y: Number.isFinite(y) ? y : 0,
-    z: Number.isFinite(z) ? z : 0,
-  };
+  const angles = [value.x, value.y, value.z];
+  if (angles.some((angle) => typeof angle !== 'number' || !Number.isFinite(angle))) return null;
+  return { x: value.x, y: value.y, z: value.z };
 }
 
 function quaternionFromEulerOrientation(orientation) {
@@ -971,58 +960,54 @@ function transformStlBufferOrientation(buffer, orientation) {
   return transformAsciiStlBuffer(sourceBuffer, quaternion);
 }
 
-function radiansToDegrees(value) {
-  const radians = Number(value || 0);
-  return Number.isFinite(radians) ? radians * 180 / Math.PI : 0;
-}
-
-function toPreformEulerDegrees(orientation) {
-  const normalized = normalizePreformOrientation(orientation);
-  if (!normalized) return null;
-  return {
-    x: radiansToDegrees(normalized.x),
-    y: radiansToDegrees(normalized.y),
-    z: radiansToDegrees(normalized.z),
-  };
+function toPreformOrientation(orientation) {
+  // The viewer uses Three.js XYZ radians; PreForm Euler angles use ZXY degrees.
+  // A matrix preserves the saved pose without mixing these conventions.
+  const quaternion = quaternionFromEulerOrientation(orientation);
+  if (!quaternion) return null;
+  const x = rotateVectorByQuaternion({ x: 1, y: 0, z: 0 }, quaternion);
+  const y = rotateVectorByQuaternion({ x: 0, y: 1, z: 0 }, quaternion);
+  const z = rotateVectorByQuaternion({ x: 0, y: 0, z: 1 }, quaternion);
+  return { linear: [[x.x, y.x, z.x], [x.y, y.y, z.y], [x.z, y.z, z.z]] };
 }
 
 function getMatchingPartOrientation({ part, file, settings = {} }) {
-  if (!part?.sku || !file?.id) return null;
+  if (!file?.id || getFileExtension(file.name) === 'form') return null;
   const orientations = settings.partOrientations && typeof settings.partOrientations === 'object'
     ? settings.partOrientations
     : {};
-  const record = orientations[normalizeSku(part.sku)];
-  if (!record?.orientation) return null;
-
-  const storedFileId = String(record.driveFileId || '').trim();
-  const storedModifiedTime = String(record.driveModifiedTime || '').trim();
-  if (storedFileId && storedFileId !== String(file.id || '').trim()) return null;
-  if (storedModifiedTime && storedModifiedTime !== String(file.modifiedTime || '').trim()) return null;
+  const record = orientations[getPartOrientationKey(part)];
+  if (getPrintPartOrientationStatus(record, file) !== 'current') return null;
 
   const orientation = normalizePreformOrientation(record.orientation);
   if (!orientation) return null;
 
   return {
     orientation,
-    lockMode: String(record.lockMode || 'LOCKED_XY_ROTATION_FREE_TRANSLATION').trim()
-      || 'LOCKED_XY_ROTATION_FREE_TRANSLATION',
+    lockMode: PREFORM_ROTATION_LOCK,
     updatedAt: record.updatedAt || null,
   };
 }
 
-function getEnvNumber(name, fallback) {
-  const value = Number(process.env[name]);
-  return Number.isFinite(value) ? value : fallback;
+function getPrintPartOrientationStatus(record, file) {
+  if (file?.id && getFileExtension(file.name) === 'form') return 'current';
+  if (!normalizePreformOrientation(record?.orientation)) return 'missing';
+  if (!file?.id) return 'file_missing';
+  if (String(record.driveFileId || '').trim() !== String(file.id).trim()
+    || String(record.driveModifiedTime || '').trim() !== String(file.modifiedTime || '').trim()) return 'stale';
+  return 'current';
+}
+
+function usesNativeFormOrientation(part) {
+  return getFileExtension(part.localPath || part.driveFileName) === 'form';
 }
 
 function getPreformPackingConfig() {
-  const modelSpacingMm = getEnvNumber('PREFORM_MODEL_SPACING_MM', DEFAULT_PREFORM_MODEL_SPACING_MM);
-  const wallSpacingMm = getEnvNumber('PREFORM_WALL_SPACING_MM', DEFAULT_PREFORM_WALL_SPACING_MM);
   const buildVolumeMl = getPositiveEnvNumber('PREFORM_BUILD_VOLUME_ML', DEFAULT_FUSE_BUILD_VOLUME_ML);
 
   return {
-    modelSpacingMm: Math.max(0, modelSpacingMm),
-    wallSpacingMm: Math.max(0, wallSpacingMm),
+    modelSpacingMm: PREFORM_MODEL_SPACING_MM,
+    wallSpacingMm: PREFORM_WALL_SPACING_MM,
     buildVolumeMl,
   };
 }
@@ -1041,28 +1026,20 @@ function expandPartsToModelJobs(parts) {
         instanceIndex: index + 1,
         instanceTotal: quantity,
         instanceName: part.sku
-          ? `${part.sku} ${index + 1}/${quantity}`
+          ? `${part.purpose === 'overstock' ? 'Overstock ' : ''}${part.sku} ${index + 1}/${quantity}`
           : `${part.title} ${index + 1}/${quantity}`,
       });
     }
     if (partJobs.length > 0) jobGroups.push(partJobs);
   });
 
-  const jobs = [];
-  const maxGroupLength = jobGroups.reduce((max, group) => Math.max(max, group.length), 0);
-  for (let index = 0; index < maxGroupLength; index += 1) {
-    jobGroups.forEach((group) => {
-      if (group[index]) jobs.push(group[index]);
-    });
-  }
-
-  return jobs;
+  return jobGroups.flat();
 }
 
 function getBuildPartKey(part) {
   return part.sourceType === 'custom'
     ? `CUSTOM:${part.customFileUrl || part.title}`
-    : `SKU:${part.sku}`;
+    : `${part.purpose === 'overstock' ? 'OVERSTOCK' : 'SKU'}:${part.sku}`;
 }
 
 function summarizeBuildJobs(jobs) {
@@ -1073,6 +1050,7 @@ function summarizeBuildJobs(jobs) {
     if (!summaries.has(key)) {
       summaries.set(key, {
         sourceType: job.sourceType,
+        purpose: job.purpose || 'queued',
         sku: job.sku,
         title: job.title,
         typeRaw: job.typeRaw,
@@ -1096,7 +1074,7 @@ function summarizeBuildJobs(jobs) {
 }
 
 function getSceneMaterialVolumeMl(scene) {
-  const value = Number(scene?.material_usage?.volume_ml || scene?.materialUsage?.volumeMl || 0);
+  const value = Number(scene?.material_usage?.total_sintered_powder_ml ?? scene?.material_usage?.volume_ml ?? 0);
   return Number.isFinite(value) && value > 0 ? value : 0;
 }
 
@@ -1122,11 +1100,13 @@ function getPreformRequestTimeoutMs() {
 }
 
 function normalizePreformLabel(value) {
-  return String(value || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  return String(value || '').trim().toLowerCase().replace(/\s+/g, ' ')
+    .replace(/^fuse\s*1\s*\+\s*30\s*w$/, 'fuse 1+');
 }
 
 function tokenizePreformLabel(value) {
   return normalizePreformLabel(value)
+    .replace(/\+/g, ' plus ')
     .replace(/[^a-z0-9]+/g, ' ')
     .split(' ')
     .filter(Boolean);
@@ -1215,29 +1195,6 @@ function buildExplicitPreformScenePayload() {
   };
 }
 
-async function preformGet(pathname) {
-  const baseUrl = getPreformServerBaseUrl();
-  if (!baseUrl) return null;
-
-  const response = await fetch(`${baseUrl}${pathname}`, {
-    method: 'GET',
-    headers: { Accept: 'application/json' },
-    timeout: getPreformRequestTimeoutMs(),
-  });
-  const data = await response.json().catch(() => ({}));
-  logPreformFullResponse({
-    method: 'GET',
-    pathname,
-    status: response.status,
-    ok: response.ok,
-    responseBody: data,
-  });
-  if (!response.ok) {
-    throw new Error(data.message || data.error || `PreFormServer request failed (${response.status})`);
-  }
-  return data;
-}
-
 async function buildPreformScenePayloadFromLabels() {
   const printerLabel = String(
     process.env.PREFORM_PRINTER_LABEL
@@ -1250,7 +1207,7 @@ async function buildPreformScenePayloadFromLabels() {
     || process.env.PREFORM_PRINT_PROFILE_LABEL
     || ''
   ).trim();
-  const materialData = await preformGet('/list-materials/');
+  const materialData = await preformRequest('/v1/print-setting/list/', {});
   const printerTypes = Array.isArray(materialData?.printer_types)
     ? materialData.printer_types
     : (Array.isArray(materialData?.printerTypes) ? materialData.printerTypes : []);
@@ -1268,11 +1225,17 @@ async function buildPreformScenePayloadFromLabels() {
   const materialSettings = Array.isArray(material.material_settings)
     ? material.material_settings
     : (Array.isArray(material.materialSettings) ? material.materialSettings : []);
-  const materialSetting = materialSettingLabel
-    ? findPreformLabelMatch(materialSettings, materialSettingLabel)
-    : (materialSettings.find((entry) => /default/i.test(String(entry?.label || ''))) || materialSettings[0]);
+  // Labels can rename the current DEFAULT profile to "Speed Optimized".
+  // Resolve its canonical code first; catalog order often starts with Legacy.
+  const defaultSetting = materialSettings.find((entry) => /^DEFAULT(?:_|$)/i.test(String(normalizePreformSceneSettings(entry)?.print_setting || '')))
+    || materialSettings.find((entry) => /\bdefault\b/i.test(String(entry?.label || ''))
+      && !/\blegacy\b/i.test(String(entry?.label || ''))
+      && !/^LEGACY/i.test(String(normalizePreformSceneSettings(entry)?.print_setting || '')));
+  const materialSetting = !materialSettingLabel || normalizePreformLabel(materialSettingLabel) === 'default'
+    ? defaultSetting
+    : findPreformLabelMatch(materialSettings, materialSettingLabel);
   if (!materialSetting) {
-    throw new Error(`No PreForm material settings found for ${printer.label} / ${material.label}.`);
+    throw new Error(`No PreForm ${materialSettingLabel || 'Default'} material setting found for ${printer.label} / ${material.label}. Available settings: ${getPreformEntryLabels(materialSettings).join(', ') || 'none'}.`);
   }
 
   const sceneSettings = normalizePreformSceneSettings(materialSetting);
@@ -1287,21 +1250,21 @@ async function buildPreformScenePayload() {
   return buildExplicitPreformScenePayload() || buildPreformScenePayloadFromLabels();
 }
 
-async function preformRequest(pathname, body) {
+async function preformRequest(pathname, body, method = 'POST') {
   const baseUrl = getPreformServerBaseUrl();
   if (!baseUrl) {
     return null;
   }
 
   const response = await fetch(`${baseUrl}${pathname}`, {
-    method: 'POST',
+    method,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body || {}),
     timeout: getPreformRequestTimeoutMs(),
   });
   const data = await response.json().catch(() => ({}));
   logPreformFullResponse({
-    method: 'POST',
+    method,
     pathname,
     status: response.status,
     ok: response.ok,
@@ -1309,7 +1272,9 @@ async function preformRequest(pathname, body) {
     responseBody: data,
   });
   if (!response.ok) {
-    const error = new Error(data.message || data.error || `PreFormServer request failed (${response.status})`);
+    const error = new Error(data.error?.message || data.message
+      || (typeof data.error === 'string' ? data.error : '')
+      || `PreFormServer request failed (${response.status}). Check that PreForm Server supports the v1 packing API.`);
     error.status = response.status;
     error.data = data;
     error.pathname = pathname;
@@ -1319,31 +1284,14 @@ async function preformRequest(pathname, body) {
 }
 
 async function deletePreformModel(sceneId, modelId) {
-  const baseUrl = getPreformServerBaseUrl();
-  if (!baseUrl || !sceneId || !modelId) return null;
-
-  preformLog('Deleting model from scene.', { sceneId, modelId });
-  const response = await fetch(`${baseUrl}/scene/${encodeURIComponent(sceneId)}/models/${encodeURIComponent(modelId)}/`, {
-    method: 'DELETE',
-    headers: { Accept: 'application/json' },
-    timeout: getPreformRequestTimeoutMs(),
-  });
-  const data = await response.json().catch(() => ({}));
-  logPreformFullResponse({
-    method: 'DELETE',
-    pathname: `/scene/${encodeURIComponent(sceneId)}/models/${encodeURIComponent(modelId)}/`,
-    status: response.status,
-    ok: response.ok,
-    responseBody: data,
-  });
-  if (!response.ok) {
-    throw new Error(data.message || data.error || `PreFormServer request failed (${response.status})`);
-  }
-  return data;
+  if (!sceneId || !modelId) throw new Error('Cannot delete a PreForm model without its scene and model IDs.');
+  return preformRequest('/v1/scene/model/delete/', {
+    scene_id: sceneId, model_ids: [modelId],
+  }, 'DELETE');
 }
 
 async function createPreformScene(scenePayload) {
-  const scene = await preformRequest('/scene/', scenePayload);
+  const scene = await preformRequest('/v1/scene/create/', scenePayload);
   const sceneId = scene?.scene_id || scene?.id || scene?.sceneId;
   if (!sceneId) {
     throw new Error('PreFormServer did not return a scene id.');
@@ -1355,24 +1303,154 @@ async function createPreformScene(scenePayload) {
   };
 }
 
-async function importPreformModel(sceneId, job) {
+async function openFormModel(file, sku) {
+  const opened = await preformRequest('/v1/scene/open/?async=false', { file });
+  const sceneIds = (opened?.scenes || []).map((scene) => scene.scene_id);
+  const cleanup = async () => {
+    for (const scene_id of sceneIds) {
+      try { await preformRequest('/v1/scene/delete/', { scene_id }, 'DELETE'); }
+      catch (err) { console.warn('Could not clean up a FORM source scene:', err.message); }
+    }
+  };
+  try {
+    const models = [];
+    for (const sceneId of sceneIds) {
+      const scene = await getPreformScene(sceneId);
+      for (const model of scene.models || []) models.push({ sceneId, model });
+    }
+    let selected = models.length === 1 ? models[0] : null;
+    if (!selected) {
+      const matching = models.filter(({ model }) => {
+        const name = String(model.name || '').trim().toUpperCase();
+        return [name, getFileStem(name)].some((candidate) => candidate === normalizeSku(sku) || compactName(candidate) === compactName(sku));
+      });
+      if (matching.length === 1) selected = matching[0];
+    }
+    if (!selected || selected.model.visible === false) {
+      throw new Error(`The FORM file for ${sku} must contain one visible part, or exactly one model named ${sku}. It contains ${models.length} models; no parts were added.`);
+    }
+    return { ...selected, cleanup };
+  } catch (err) { await cleanup(); throw err; }
+}
+
+async function getFormModelPreview(file, sku) {
+  const key = crypto.createHash('sha256').update(JSON.stringify(['native-pose-v1', file.id, file.modifiedTime, file.size, sku])).digest('hex');
+  const folder = path.join(path.resolve(process.env.PRINT_STL_DOWNLOAD_DIR || DEFAULT_DOWNLOAD_ROOT), '.model-previews', key);
+  const target = path.join(folder, 'base-mesh.stl');
+  if (fs.existsSync(target)) return target;
+  if (formPreviewRequests.has(key)) return formPreviewRequests.get(key);
+  if (!getPreformServerBaseUrl()) throw new Error('PreFormServer is needed to preview FORM files. The original FORM file can still be downloaded.');
+  const pending = (async () => {
+    const source = await downloadDriveFile({ file, targetDir: folder, label: sku });
+    const opened = await openFormModel(source, sku);
+    try {
+      const result = await preformRequest('/v1/scene/model/export/', {
+        scene_id: opened.sceneId, model_ids: [opened.model.id], folder_path: folder,
+        export_mode: 'NORMAL', single_file: true, filename_postfix: '_base_preview',
+      });
+      const exported = result?.exported_files?.[0];
+      if (result?.exported_files?.length !== 1 || !exported
+        || !path.resolve(exported).startsWith(`${path.resolve(folder)}${path.sep}`) || !fs.existsSync(exported)) {
+        throw new Error(`PreForm could not create the base-mesh preview for ${sku}.`);
+      }
+      fs.renameSync(exported, target);
+      return target;
+    } finally { await opened.cleanup(); }
+  })();
+  formPreviewRequests.set(key, pending);
+  try { return await pending; }
+  finally { formPreviewRequests.delete(key); }
+}
+
+async function importFormModel(sceneId, job, templates) {
+  const stat = fs.statSync(job.localPath);
+  const key = JSON.stringify([job.localPath, stat.size, stat.mtimeMs]);
+  let modelId;
+  if (templates.has(key)) {
+    const sourceId = templates.get(key);
+    const copies = await preformRequest('/v1/scene/model/duplicate/', { scene_id: sceneId, model_ids: [sourceId], count: 1 });
+    const ids = copies?.results?.find((entry) => entry.source_model_id === sourceId)?.new_model_ids;
+    if (ids?.length !== 1 || !ids[0]) throw new Error(`PreForm could not duplicate the native FORM part for ${getPreformJobLabel(job)}.`);
+    modelId = ids[0];
+  } else {
+    const opened = await openFormModel(job.localPath, job.sku || job.title);
+    try {
+      modelId = opened.model.id;
+      // Move the native model, including textures and other PreForm edits.
+      // STL exports deliberately omit these and must never be used for printing.
+      await preformRequest('/v1/scene/model/send-to-scene/', {
+        scene_id: opened.sceneId, target_scene_id: sceneId, model_ids: [modelId],
+      });
+      // The native file is authoritative for tilt, including when an older
+      // project still contains an orientation-library record for this part.
+    } finally { await opened.cleanup(); }
+    templates.set(key, modelId);
+  }
+  await preformRequest('/v1/scene/model/update/', {
+    scene_id: sceneId, model_ids: [modelId], name: job.instanceName || job.sku || job.title, lock: PREFORM_ROTATION_LOCK,
+  });
+  return { ...job, modelId, orientation: null, orientationSource: 'form', lockMode: PREFORM_ROTATION_LOCK, nativeForm: true };
+}
+
+async function importPreformModel(sceneId, job, formTemplates = new Map()) {
+  if (getFileExtension(job.localPath) === 'form') return importFormModel(sceneId, job, formTemplates);
+  const stat = fs.statSync(job.localPath);
+  const orientationKey = crypto.createHash('sha256')
+    .update(JSON.stringify([job.localPath, stat.size, stat.mtimeMs, normalizePreformOrientation(job.orientation)]))
+    .digest('hex');
+  let orientedFile = preorientedModelFiles.get(orientationKey);
+  if (orientedFile && !fs.existsSync(orientedFile)) {
+    preorientedModelFiles.delete(orientationKey);
+    orientedFile = null;
+  }
   const payload = {
-    file: job.localPath,
+    scene_id: sceneId,
+    file: orientedFile || job.localPath,
     repair_behavior: 'REPAIR',
     name: job.instanceName || job.sku || job.title,
+    split_multi_model_file: false,
   };
-  if (job.orientation) {
-    payload.orientation = toPreformEulerDegrees(job.orientation);
-    payload.lock = job.lockMode || 'LOCKED_XY_ROTATION_FREE_TRANSLATION';
-  }
 
   preformLog('Importing model.', {
     sceneId,
     job: getPreformJobLabel(job),
     file: job.localPath,
   });
-  const model = await preformRequest(`/scene/${encodeURIComponent(sceneId)}/import-model/`, payload);
-  const modelId = model?.id || model?.model_id || '';
+  const importFile = async () => {
+    const model = await preformRequest('/v1/scene/model/import/?async=false', payload);
+    const id = model?.new_models?.[0]?.model_id;
+    if (model?.new_models?.length !== 1 || !id) throw new Error(`PreForm must return exactly one model ID for ${getPreformJobLabel(job)}.`);
+    return id;
+  };
+  let modelId = await importFile();
+  if (!orientedFile) {
+    try {
+      await preformRequest('/v1/scene/model/orient/', {
+        scene_id: sceneId,
+        model_ids: [modelId],
+        orientation: toPreformOrientation(job.orientation),
+      });
+    } catch (err) {
+      const message = err.data?.error?.message || err.message || '';
+      if (err.data?.error?.code !== 'TRANSFORM_NOT_ALLOWED'
+        || !/keeps models inside|rotated out of the build volume/i.test(message)) throw err;
+      preformLog('Applying the saved pose to the mesh before import because this scene restricts rotations at the build boundary.', {
+        sceneId, job: getPreformJobLabel(job),
+      });
+      orientedFile = await createPreorientedModelFile({ sceneId, modelId, job, orientationKey });
+      // Replace only the temporary source model. Existing packed parts stay untouched.
+      await deletePreformModel(sceneId, modelId);
+      payload.file = orientedFile;
+      modelId = await importFile();
+      preorientedModelFiles.set(orientationKey, orientedFile);
+      while (preorientedModelFiles.size > 128) preorientedModelFiles.delete(preorientedModelFiles.keys().next().value);
+    }
+  }
+  await preformRequest('/v1/scene/model/update/', {
+    scene_id: sceneId,
+    model_ids: [modelId],
+    lock: PREFORM_ROTATION_LOCK,
+  });
   preformLog('Imported model.', {
     sceneId,
     job: getPreformJobLabel(job),
@@ -1381,123 +1459,70 @@ async function importPreformModel(sceneId, job) {
 
   return {
     ...job,
+    lockMode: PREFORM_ROTATION_LOCK,
     modelId,
   };
 }
 
-function getPreformSceneFromPayload(payload) {
-  if (Array.isArray(payload?.models)) return payload;
-  if (Array.isArray(payload?.scene?.models)) return payload.scene;
-  if (Array.isArray(payload?.data?.models)) return payload.data;
-  return null;
-}
-
-function hasPreformBoundsSignal(scene) {
-  return (Array.isArray(scene?.models) ? scene.models : [])
-    .some((model) => Object.prototype.hasOwnProperty.call(model, 'in_bounds')
-      || Object.prototype.hasOwnProperty.call(model, 'inBounds'));
-}
-
-function hasPreformOutOfBoundsSignal(scene) {
-  return (Array.isArray(scene?.models) ? scene.models : [])
-    .some((model) => isPreformSceneModelOutOfBounds(model));
-}
-
-function summarizePreformRequestError(err) {
-  const data = err?.data && typeof err.data === 'object' ? err.data : null;
-  const details = [
-    data?.error?.message,
-    data?.message,
-    typeof data?.error === 'string' ? data.error : '',
-    err?.message,
-  ].filter(Boolean);
-  return details[0] || err?.code || 'PreForm request failed';
+async function createPreorientedModelFile({ sceneId, modelId, job, orientationKey }) {
+  if (!normalizePreformOrientation(job.orientation)) throw new Error(`A saved orientation is required for ${getPreformJobLabel(job)}.`);
+  const folder = path.join(path.dirname(job.localPath), '.preform-oriented');
+  fs.mkdirSync(folder, { recursive: true });
+  let source = job.localPath;
+  if (path.extname(job.localPath).toLowerCase() !== '.stl') {
+    // Convert the unrotated 3MF assembly to its canonical mesh, including the
+    // file's internal component transforms, before applying the viewer's pose.
+    const result = await preformRequest('/v1/scene/model/export/', {
+      scene_id: sceneId, model_ids: [modelId], folder_path: folder,
+      export_mode: 'CANONICAL_MODEL', single_file: true, filename_postfix: '_orientation_source',
+    });
+    source = result?.exported_files?.[0];
+    if (result?.exported_files?.length !== 1 || !source
+      || !path.resolve(source).startsWith(`${path.resolve(folder)}${path.sep}`) || !fs.existsSync(source)) {
+      throw new Error(`PreForm could not prepare the saved orientation for ${getPreformJobLabel(job)}.`);
+    }
+  }
+  const target = path.join(folder, `${orientationKey}.stl`);
+  fs.writeFileSync(target, transformStlBufferOrientation(fs.readFileSync(source), job.orientation));
+  if (source !== job.localPath) fs.rmSync(source);
+  return target;
 }
 
 function buildPreformAutoPackPayload(packingConfig) {
   return {
     model_spacing_mm: packingConfig.modelSpacingMm,
+    distance_from_wall_mm: packingConfig.wallSpacingMm,
+    packing_mode: 'PACK_HEIGHT',
+    seed: 42,
+    on_pack_failure: 'PARK_OUTSIDE_BUILD_VOLUME',
   };
 }
 
-async function requestPreformAutoPackScene(sceneId, payload) {
+async function autoPackPreformScene(sceneId, packingConfig, modelIds = null) {
+  const payload = { scene_id: sceneId, ...buildPreformAutoPackPayload(packingConfig) };
+  if (modelIds) payload.model_ids = modelIds;
+  preformLog('Auto-packing scene with overflow reporting.', payload);
   try {
-    const data = await preformRequest(`/scene/${encodeURIComponent(sceneId)}/auto-pack/`, payload);
-    return getPreformSceneFromPayload(data) || data;
+    return await preformRequest('/v1/scene/model/auto-pack/?async=false', payload);
   } catch (err) {
-    const responseScene = getPreformSceneFromPayload(err.data);
-    if (responseScene && hasPreformOutOfBoundsSignal(responseScene)) {
-      preformLog('Auto-pack returned a non-OK scene with bounds data; using fitted/out-of-bounds model flags.', {
-        sceneId,
-        status: err.status || '',
-        modelCount: Array.isArray(responseScene.models) ? responseScene.models.length : 0,
-      });
-      return responseScene;
-    }
-
-    try {
-      const currentScene = await getPreformScene(sceneId);
-      if (hasPreformOutOfBoundsSignal(currentScene)) {
-        preformLog('Auto-pack failed without bounds data in the response; using current scene out-of-bounds flags.', {
-          sceneId,
-          status: err.status || '',
-          modelCount: Array.isArray(currentScene.models) ? currentScene.models.length : 0,
-          error: summarizePreformRequestError(err),
-        });
-        return currentScene;
-      }
-
-      preformLog('Auto-pack failed and current scene did not contain usable out-of-bounds flags.', {
-        sceneId,
-        status: err.status || '',
-        responseHadBoundsSchema: Boolean(responseScene && hasPreformBoundsSignal(responseScene)),
-        currentSceneHadBoundsSchema: Boolean(currentScene && hasPreformBoundsSignal(currentScene)),
-        error: summarizePreformRequestError(err),
-      });
-    } catch (sceneErr) {
-      preformLog('Auto-pack failed and current scene could not be inspected.', {
-        sceneId,
-        status: err.status || '',
-        autoPackError: summarizePreformRequestError(err),
-        sceneError: sceneErr.message || sceneErr.code || '',
-      });
-    }
-
-    err.code = err.code || 'PREFORM_AUTO_PACK_FAILED';
-    err.message = [
-      err.message || 'PreForm auto-pack failed.',
-      'PreForm did not provide usable out-of-bounds model flags in the error response or current scene.',
-    ].filter(Boolean).join(' ');
+    err.code = 'PREFORM_AUTO_PACK_FAILED';
     throw err;
   }
 }
 
-async function autoPackPreformScene(sceneId, packingConfig) {
-  if (String(process.env.PREFORM_AUTO_PACK || '1').trim() === '0') {
-    preformLog('Auto-pack skipped because PREFORM_AUTO_PACK=0.', { sceneId });
-    return null;
-  }
-
-  const autoPackPayload = buildPreformAutoPackPayload(packingConfig);
-  preformLog('Auto-packing scene.', {
-    sceneId,
-    modelSpacingMm: packingConfig.modelSpacingMm,
-    wallSpacingMm: packingConfig.wallSpacingMm,
-    payload: autoPackPayload,
-  });
-  return requestPreformAutoPackScene(sceneId, autoPackPayload);
-}
-
 async function getPreformScene(sceneId) {
-  return preformGet(`/scene/${encodeURIComponent(sceneId)}/`);
+  return preformRequest('/v1/scene/get/', { scene_id: sceneId });
 }
 
-async function savePreformScene({ buildId, buildDir, sceneId }) {
+async function savePreformProject({ buildId, buildDir, sceneIds }) {
+  if (!sceneIds.length) throw new Error('Cannot export a PreForm project without any packed scenes.');
   const formDir = path.resolve(process.env.PREFORM_OUTPUT_DIR || buildDir);
   fs.mkdirSync(formDir, { recursive: true });
   const formFilePath = path.join(formDir, `${buildId}.form`);
-  preformLog('Saving PreForm build file.', { buildId, sceneId, formFilePath });
-  await preformRequest(`/scene/${encodeURIComponent(sceneId)}/save-form/?async=false`, {
+  preformLog('Saving all packed scenes in one PreForm project.', { buildId, sceneIds, formFilePath });
+  await preformRequest('/v1/scene/save/?async=false', {
+    scene_ids: sceneIds,
+    project_name: buildId,
     file: formFilePath,
   });
   return formFilePath;
@@ -1515,14 +1540,10 @@ async function maybePackAndCagePreformScene({ buildId, sceneId, packingConfig })
     distanceToCageMm: Number(process.env.PREFORM_CAGE_DISTANCE_MM || packingConfig.wallSpacingMm),
   });
   try {
-    return await preformRequest('/scene/pack-and-cage/', {
-      models: 'ALL',
-      packing_type: {
-        packing_type: String(process.env.PREFORM_PACKING_TYPE || 'PACK_NORMAL').trim(),
-      },
+    return await preformRequest('/v1/scene/model/cage/', {
+      scene_id: sceneId,
       cage_label: String(process.env.PREFORM_CAGE_LABEL || buildId).trim(),
       generate_mesh_label: String(process.env.PREFORM_GENERATE_MESH_LABEL || '1').trim() !== '0',
-      model_spacing_mm: packingConfig.modelSpacingMm,
       bar_spacing_mm: Number(process.env.PREFORM_CAGE_BAR_SPACING_MM || 0),
       bar_thickness_mm: Number(process.env.PREFORM_CAGE_BAR_THICKNESS_MM || 1),
       bar_width_mm: Number(process.env.PREFORM_CAGE_BAR_WIDTH_MM || 1),
@@ -1536,67 +1557,177 @@ async function maybePackAndCagePreformScene({ buildId, sceneId, packingConfig })
   }
 }
 
-function getPreformModelId(model) {
-  return String(model?.id || model?.model_id || model?.modelId || '').trim();
-}
-
-function findPreformSceneModelForJob(scene, job) {
-  const modelId = String(job?.modelId || '').trim();
-  if (!modelId) return null;
-  return (Array.isArray(scene?.models) ? scene.models : [])
-    .find((model) => getPreformModelId(model) === modelId) || null;
-}
-
-function isPreformSceneModelOutOfBounds(model) {
-  if (!model || typeof model !== 'object') return false;
-  if (model.in_bounds === false || model.inBounds === false) return true;
-  return false;
-}
-
-function getOutOfBoundsPreformJobs(scene, jobs) {
-  if (!Array.isArray(scene?.models)) return [];
-  return (Array.isArray(jobs) ? jobs : []).filter((job) => {
-    const sceneModel = findPreformSceneModelForJob(scene, job);
-    return isPreformSceneModelOutOfBounds(sceneModel);
-  });
-}
-
-async function finalizePreformBuildScene({ buildId, buildDir, sceneId, acceptedJobs, packingConfig }) {
-  const packScene = await autoPackPreformScene(sceneId, packingConfig);
-  let buildJobs = acceptedJobs;
-  let overflowJobs = [];
-
-  const outOfBoundsJobs = getOutOfBoundsPreformJobs(packScene, acceptedJobs);
-  if (outOfBoundsJobs.length > 0) {
-    if (outOfBoundsJobs.length >= acceptedJobs.length) {
-      const error = new Error('PreForm auto-pack could not fit any models in this build.');
-      error.code = 'PREFORM_AUTO_PACK_FAILED';
-      throw error;
-    }
-
-    const outOfBoundsModelIds = new Set(outOfBoundsJobs.map((job) => String(job.modelId || '').trim()));
-    buildJobs = acceptedJobs.filter((job) => !outOfBoundsModelIds.has(String(job.modelId || '').trim()));
-    overflowJobs = outOfBoundsJobs.map(({ modelId, ...job }) => job);
-
-    preformLog('Auto-pack left some models out of bounds; keeping fitted models and deferring the rest.', {
-      buildId,
-      sceneId,
-      fittedModels: buildJobs.length,
-      overflowModels: overflowJobs.map(getPreformJobLabel),
-    });
-
-    for (const job of outOfBoundsJobs) {
-      await deletePreformModel(sceneId, job.modelId);
-    }
+function partitionPreformPackResult(result, jobs) {
+  if (!Array.isArray(result?.packed_model_ids) || !Array.isArray(result?.unpacked_model_ids)) {
+    throw new Error('PreForm did not return packed and unpacked model IDs. Update PreForm Server to the v1 API with overflow packing support.');
   }
 
-  await maybePackAndCagePreformScene({ buildId, sceneId, packingConfig });
+  const requested = new Set(jobs.map((job) => job.modelId));
+  const reported = [...result.packed_model_ids, ...result.unpacked_model_ids];
+  if (requested.size !== jobs.length || [...requested].some((id) => typeof id !== 'string' || !id)
+    || reported.length !== jobs.length || new Set(reported).size !== reported.length
+    || reported.some((id) => !requested.has(id))) {
+    throw new Error('PreForm packing results do not account for every requested model exactly once. Build preparation stopped; no queue cards were moved.');
+  }
+  const packed = new Set(result.packed_model_ids);
+  const buildJobs = jobs.filter((job) => packed.has(job.modelId));
+  const overflowJobs = jobs.filter((job) => !packed.has(job.modelId));
+  return { buildJobs, overflowJobs };
+}
+
+async function packPreformJobs({ sceneId, jobs, packingConfig }) {
+  const imported = [];
+  const formTemplates = new Map();
+  for (const job of jobs) imported.push(await importPreformModel(sceneId, job, formTemplates));
+  if (!imported.length) return { buildJobs: [], overflowJobs: [] };
+  // Give the packer every requested model together. There are no SKU/family
+  // batches or whole-batch deferrals; existing saved parts remain fixed only
+  // during an explicit top-up, because they are outside this selection.
+  const result = await autoPackPreformScene(sceneId, packingConfig, imported.map((job) => job.modelId));
+  const partition = partitionPreformPackResult(result, imported);
+  const overflowJobs = [];
+  for (const { modelId, ...job } of partition.overflowJobs) {
+    await deletePreformModel(sceneId, modelId);
+    overflowJobs.push(job);
+  }
+  preformLog('Packed all requested models together with Z rotation free.', {
+    sceneId, requested: jobs.length, fitted: partition.buildJobs.length, overflow: overflowJobs.length,
+  });
+  return { buildJobs: partition.buildJobs, overflowJobs };
+}
+
+async function exportPreformPreview(sceneId, buildId, buildDir, jobs) {
+  const directory = path.join(buildDir, 'previews');
+  const previews = {};
+  const previewWarnings = [];
+  for (const purpose of ['queued', 'overstock']) {
+    const selected = jobs.filter((job) => (job.purpose || 'queued') === purpose);
+    if (!selected.length) continue;
+    try {
+      fs.mkdirSync(directory, { recursive: true });
+      const result = await preformRequest('/v1/scene/model/export/', {
+        scene_id: sceneId, folder_path: directory,
+        model_ids: selected.map((job) => job.modelId),
+        export_mode: 'NORMAL', single_file: true, filename_postfix: `_${purpose}`,
+      });
+      const source = result?.exported_files?.[0];
+      if (result?.exported_files?.length !== 1 || !source
+        || !path.resolve(source).startsWith(`${path.resolve(directory)}${path.sep}`) || !fs.existsSync(source)) {
+        throw new Error('PreForm could not export the packed geometry for the 3D build view.');
+      }
+      const target = path.join(directory, `${sanitizeFilePart(buildId)}-${purpose}.stl`);
+      if (path.resolve(source) !== path.resolve(target)) fs.renameSync(source, target);
+      previews[purpose] = target;
+    } catch (err) {
+      // STL export is an optional browser preview. Native CAD-based FORM
+      // models can still be packed and saved intact even when not exportable.
+      const code = err.data?.error?.code || 'PREFORM_PREVIEW_UNAVAILABLE';
+      previewWarnings.push({
+        purpose, code, skus: [...new Set(selected.map((job) => job.sku || job.title))],
+        message: code === 'MODEL_NOT_EXPORTABLE'
+          ? 'Browser 3D preview unavailable for CAD-based parts. Download the FORM file to review the complete build in PreForm.'
+          : 'The browser 3D preview could not be generated. Download the FORM file to review the complete build in PreForm.',
+        details: err.message,
+      });
+      console.warn('Optional PreForm build preview unavailable:', { buildId, purpose, code, error: err.message });
+    }
+  }
+  return { previews, previewWarnings };
+}
+
+async function fillPreformRemainingSpace({ sceneId, job, packingConfig }) {
+  const before = await getPreformScene(sceneId);
+  const template = before.models.find((model) => model.id === job.modelId);
+  if (!template) throw projectError('The selected fill part is missing. No changes were saved.', 502);
+  const existing = new Map(before.models.filter((model) => model.id !== job.modelId).map((model) => [model.id, model]));
+  const settings = before.scene_settings;
+  const scratch = await createPreformScene({
+    machine_type: settings.machine_type, material_code: settings.material_code,
+    print_setting: settings.print_setting, layer_thickness_mm: Number(settings.layer_thickness_mm),
+  });
+  try {
+    // Some PreFormServer versions duplicate every model despite model_ids.
+    // Isolate the filler so queued parts can never become overstock copies.
+    await preformRequest('/v1/scene/model/send-to-scene/', {
+      scene_id: sceneId, target_scene_id: scratch.sceneId, model_ids: [job.modelId],
+    });
+    const result = await preformRequest('/v1/scene/model/fill-build-chamber/?async=false', {
+      scene_id: scratch.sceneId, model_ids: [job.modelId],
+      fill_to_height_mm: before.build_volume.dimensions_mm.z,
+      packing_options: {
+        model_spacing_mm: packingConfig.modelSpacingMm,
+        distance_from_wall_mm: packingConfig.wallSpacingMm,
+        seed: 42,
+      },
+    });
+    const ids = result?.new_model_ids;
+    if (!Array.isArray(ids) || new Set(ids).size !== ids.length
+      || ids.some((id) => typeof id !== 'string' || !id || id === job.modelId || existing.has(id))) {
+      throw projectError('PreForm did not account for the filled copies. No changes were saved.', 502);
+    }
+    const modelIds = [job.modelId, ...ids];
+    const expected = new Set(modelIds);
+    const copies = await getPreformScene(scratch.sceneId);
+    if (copies.models.length !== expected.size || new Set(copies.models.map((model) => model.id)).size !== expected.size
+      || copies.models.some((model) => !expected.has(model.id) || !model.in_bounds
+        || ['raw_mesh_hash', 'original_file', 'scale'].some((key) => JSON.stringify(model[key]) !== JSON.stringify(template[key])))) {
+      throw projectError('PreForm did not return exactly the chosen overstock copies inside the chamber. No changes were saved.', 502);
+    }
+    await preformRequest('/v1/scene/model/send-to-scene/', {
+      scene_id: scratch.sceneId, target_scene_id: sceneId, model_ids: modelIds,
+    });
+    // Generate capacity with native fill, then fit only those copies around
+    // the existing fixed contents. Discard copies that do not fit here.
+    const candidates = modelIds.map((modelId) => ({ ...job, modelId }));
+    const packed = partitionPreformPackResult(await autoPackPreformScene(sceneId, packingConfig, modelIds), candidates);
+    for (const overflow of packed.overflowJobs) await deletePreformModel(sceneId, overflow.modelId);
+    if (!packed.buildJobs.length) throw projectError('No overstock copies fit in the remaining space. No changes were saved.');
+    const after = await getPreformScene(sceneId);
+    for (const model of after.models) {
+      const original = existing.get(model.id);
+      if (original && ['position', 'orientation', 'scale', 'lock', 'name'].some((key) => JSON.stringify(original[key]) !== JSON.stringify(model[key]))) {
+        throw projectError('PreForm moved an existing part while filling the build. No changes were saved.', 502);
+      }
+    }
+    const filledJobs = namePreformJobs(packed.buildJobs.map((filled, index) => ({
+      ...filled, quantity: 1, sourcePartQuantity: packed.buildJobs.length,
+      instanceIndex: index + 1, instanceTotal: packed.buildJobs.length,
+      instanceName: `Overstock ${job.sku} fill ${index + 1}/${packed.buildJobs.length}`,
+    })), new Set(before.models.map((model) => model.name)));
+    // Native copies share their source's name. Unique names let later edits
+    // match every saved job to its model without losing any copies.
+    for (const filled of filledJobs) {
+      await preformRequest('/v1/scene/model/update/', {
+        scene_id: sceneId, model_ids: [filled.modelId], name: filled.instanceName, lock: PREFORM_ROTATION_LOCK,
+      });
+    }
+    return filledJobs;
+  } finally {
+    try { await preformRequest('/v1/scene/delete/', { scene_id: scratch.sceneId }, 'DELETE'); }
+    catch (err) { console.warn('Could not clean up overstock fill scene:', err.message); }
+  }
+}
+
+async function capturePreformBuildScene({ buildId, buildDir, sceneId, buildJobs, overflowJobs = [], packingConfig = getPreformPackingConfig() }) {
   const scene = await getPreformScene(sceneId);
+  const dimensions = scene?.build_volume?.dimensions_mm || { x: 165, y: 165, z: 300 };
+  const heights = (scene?.models || []).map((model) => Number(model?.bounding_box?.max_corner?.z)).filter(Number.isFinite);
+  const buildHeightMm = heights.length ? Math.max(0, ...heights) : getSceneLayerCount(scene) * (Number(scene?.scene_settings?.layer_thickness_mm) || 0);
+  const metrics = { buildHeightMm, buildDimensions: dimensions, heightRatio: dimensions.z > 0 ? buildHeightMm / dimensions.z : 0 };
+  const expectedIds = new Set(buildJobs.map((job) => job.modelId));
+  if (!Array.isArray(scene?.models) || scene.models.length !== expectedIds.size
+    || new Set(scene.models.map((model) => model.id)).size !== expectedIds.size
+    || scene.models.some((model) => !expectedIds.has(model.id) || model.in_bounds !== true)) {
+    throw new Error('PreForm scene does not contain exactly the fitted parts inside the build volume. Build preparation stopped before saving.');
+  }
+  const { previews, previewWarnings } = await exportPreformPreview(sceneId, buildId, buildDir, buildJobs);
   const materialVolumeMl = getSceneMaterialVolumeMl(scene);
   const modelInstanceCount = getSceneModelCount(scene) || buildJobs.length;
   const layerCount = getSceneLayerCount(scene);
-  const formFilePath = await savePreformScene({ buildId, buildDir, sceneId });
-  const buildDensity = packingConfig.buildVolumeMl > 0 ? materialVolumeMl / packingConfig.buildVolumeMl : 0;
+  const volumePackingDensity = Number(scene?.material_usage?.volume_packing_density);
+  const massPackingDensity = Number(scene?.material_usage?.mass_packing_density);
+  const buildDensity = Number.isFinite(volumePackingDensity) ? volumePackingDensity
+    : (packingConfig.buildVolumeMl > 0 ? materialVolumeMl / packingConfig.buildVolumeMl : 0);
 
   preformLog('Finalized build scene.', {
     buildId,
@@ -1606,7 +1737,6 @@ async function finalizePreformBuildScene({ buildId, buildDir, sceneId, acceptedJ
     materialVolumeMl: formatPreformNumber(materialVolumeMl),
     buildDensity: formatPreformDensity(buildDensity),
     layerCount,
-    formFilePath,
   });
 
   return {
@@ -1617,9 +1747,14 @@ async function finalizePreformBuildScene({ buildId, buildDir, sceneId, acceptedJ
     layerCount,
     materialVolumeMl,
     buildDensity,
+    volumePackingDensity: Number.isFinite(volumePackingDensity) ? volumePackingDensity : null,
+    massPackingDensity: Number.isFinite(massPackingDensity) ? massPackingDensity : null,
     buildVolumeMl: packingConfig.buildVolumeMl,
-    formFilePath,
     overflowJobs,
+    jobs: buildJobs.map(({ modelId, ...job }) => job),
+    ...metrics,
+    previews,
+    previewWarnings,
     parts: summarizeBuildJobs(buildJobs),
   };
 }
@@ -1634,9 +1769,10 @@ async function createPreformBuildFromJobGroup({
   scenePayload,
   jobs,
   packingConfig,
+  createdSceneIds,
 }) {
   const activeScene = await createPreformScene(scenePayload);
-  const acceptedJobs = [];
+  createdSceneIds.add(activeScene.sceneId);
 
   preformLog('Started PreForm build attempt.', {
     buildId,
@@ -1646,26 +1782,28 @@ async function createPreformBuildFromJobGroup({
     wallSpacingMm: packingConfig.wallSpacingMm,
   });
 
-  for (const job of jobs) {
-    acceptedJobs.push(await importPreformModel(activeScene.sceneId, job));
-  }
-
-  preformLog('Imported all requested models for build attempt; packing once.', {
-    buildId,
-    sceneId: activeScene.sceneId,
-    importedModels: acceptedJobs.length,
+  const { buildJobs, overflowJobs } = await packPreformJobs({
+    sceneId: activeScene.sceneId, jobs, packingConfig,
   });
-
-  return finalizePreformBuildScene({
-    buildId,
-    buildDir,
-    sceneId: activeScene.sceneId,
-    acceptedJobs,
-    packingConfig,
+  if (!buildJobs.length) {
+    const error = new Error(`None of these parts fit in an empty build with ${packingConfig.modelSpacingMm} mm between parts, ${packingConfig.wallSpacingMm} mm from the walls and their saved orientations: ${jobs.map(getPreformJobLabel).join(', ')}.`);
+    error.code = 'PREFORM_UNPLACEABLE_MODELS';
+    throw error;
+  }
+  await maybePackAndCagePreformScene({ buildId, sceneId: activeScene.sceneId, packingConfig });
+  return capturePreformBuildScene({
+    buildId, buildDir, sceneId: activeScene.sceneId, buildJobs, overflowJobs, packingConfig,
   });
 }
 
 async function createPreformBuilds({ buildId, buildDir, parts }) {
+  const unorientedParts = (Array.isArray(parts) ? parts : [])
+    .filter((part) => !usesNativeFormOrientation(part) && !normalizePreformOrientation(part.orientation));
+  if (unorientedParts.length) {
+    const error = new Error('Every STL/3MF part must have a saved orientation before preparing a build. FORM files use their embedded orientation.');
+    error.code = 'PRINT_ORIENTATION_REQUIRED';
+    throw error;
+  }
   if (!String(process.env.PREFORM_SERVER_URL || '').trim()) {
     return null;
   }
@@ -1679,7 +1817,7 @@ async function createPreformBuilds({ buildId, buildDir, parts }) {
     buildVolumeMl: formatPreformNumber(packingConfig.buildVolumeMl),
   });
 
-  const modelJobs = expandPartsToModelJobs(parts);
+  const modelJobs = namePreformJobs(expandPartsToModelJobs(parts));
   preformLog('Preparing model jobs for PreForm.', {
     buildId,
     sourceParts: Array.isArray(parts) ? parts.length : 0,
@@ -1690,118 +1828,130 @@ async function createPreformBuilds({ buildId, buildDir, parts }) {
   const builds = [];
   let packAttempts = 0;
   const maxPackAttempts = Math.max(1, modelJobs.length * 2 + 1);
+  const createdSceneIds = new Set();
 
-  while (groupQueue.length > 0) {
-    if (packAttempts >= maxPackAttempts) {
-      throw new Error(`PreForm build planner stopped after ${packAttempts} pack attempts with ${groupQueue.length} groups still pending.`);
-    }
-    const group = groupQueue.shift();
-    if (!group?.length) continue;
-
-    const activeBuildId = `${buildId}-${String(builds.length + 1).padStart(2, '0')}`;
-    packAttempts += 1;
-
-    try {
-      const build = await createPreformBuildFromJobGroup({
-        buildId: activeBuildId,
-        buildDir,
-        scenePayload,
-        jobs: group,
-        packingConfig,
-      });
-      const overflowJobs = Array.isArray(build.overflowJobs) ? build.overflowJobs : [];
-      const buildForManifest = { ...build };
-      delete buildForManifest.overflowJobs;
-      if (Number(buildForManifest.importedCount || 0) > 0) {
-        builds.push(buildForManifest);
+  try {
+    while (groupQueue.length > 0) {
+      if (packAttempts >= maxPackAttempts) {
+        throw new Error(`PreForm build planner stopped after ${packAttempts} pack attempts with ${groupQueue.length} groups still pending.`);
       }
-      if (overflowJobs.length > 0) {
-        preformLog('Queueing auto-pack overflow models for another build.', {
-          sourceBuildId: activeBuildId,
-          overflowModels: overflowJobs.map(getPreformJobLabel),
+      const group = groupQueue.shift();
+      if (!group?.length) continue;
+
+      const activeBuildId = `${buildId}-${String(builds.length + 1).padStart(2, '0')}`;
+      packAttempts += 1;
+
+      try {
+        const build = await createPreformBuildFromJobGroup({
+          buildId: activeBuildId,
+          buildDir,
+          scenePayload,
+          jobs: group,
+          packingConfig,
+          createdSceneIds,
         });
-        groupQueue.unshift(overflowJobs);
-      }
-    } catch (err) {
-      if (isPreformPackFailure(err)) {
-        if (group.length <= 1) {
-          err.message = `A single model could not be packed with the configured spacing: ${getPreformJobLabel(group[0])}. ${err.message || ''}`.trim();
-        } else {
-          err.message = [
-            `PreForm could not pack ${group.length} model instances and did not return usable out-of-bounds model data.`,
-            'The build planner only cascades models that PreForm explicitly reports as out of bounds.',
-            err.message || '',
-          ].filter(Boolean).join(' ');
+        const overflowJobs = Array.isArray(build.overflowJobs) ? build.overflowJobs : [];
+        const buildForManifest = { ...build, sceneIndex: builds.length + 1 };
+        delete buildForManifest.overflowJobs;
+        if (Number(buildForManifest.importedCount || 0) > 0) {
+          builds.push(buildForManifest);
         }
+        if (overflowJobs.length > 0) {
+          preformLog('Queueing auto-pack overflow models for another build.', {
+            sourceBuildId: activeBuildId,
+            overflowModels: overflowJobs.map(getPreformJobLabel),
+          });
+          groupQueue.unshift(overflowJobs);
+        }
+      } catch (err) {
+        if (isPreformPackFailure(err)) {
+          if (group.length <= 1) {
+            err.message = `A single model could not be packed with the configured spacing: ${getPreformJobLabel(group[0])}. ${err.message || ''}`.trim();
+          } else {
+            err.message = [
+              `PreForm could not pack ${group.length} model instances.`,
+              'The build planner carries forward only models explicitly reported as unpacked.',
+              err.message || '',
+            ].filter(Boolean).join(' ');
+          }
+        }
+        throw err;
       }
-      throw err;
     }
-  }
 
-  preformLog('PreForm build planning complete.', {
-    buildId,
-    finalBuildCount: builds.length,
-    packAttempts,
-    builds: builds.map((build, index) => ({
-      build: index + 1,
-      buildId: build.buildId,
-      models: build.importedCount,
-      density: formatPreformDensity(build.buildDensity),
-      materialVolumeMl: formatPreformNumber(build.materialVolumeMl),
-      layers: build.layerCount,
-    })),
-  });
-
-  const importedCount = builds.reduce((sum, build) => sum + Math.max(0, Number(build.importedCount) || 0), 0);
-  if (importedCount !== modelJobs.length) {
-    throw new Error(`PreForm build planner imported ${importedCount} model instances, but ${modelJobs.length} were requested.`);
-  }
-
-  return {
-    builds,
-    packing: {
-      ...packingConfig,
-      algorithm: 'single-pack-with-spacing-cascade-out-of-bounds',
-      initialPlannedBuildCount: 1,
+    preformLog('PreForm build planning complete.', {
+      buildId,
       finalBuildCount: builds.length,
       packAttempts,
-    },
-    scenePayload,
-    importedCount,
-    formFilePath: builds[0]?.formFilePath || '',
-  };
+      builds: builds.map((build, index) => ({
+        build: index + 1,
+        buildId: build.buildId,
+        models: build.importedCount,
+        density: formatPreformDensity(build.buildDensity),
+        materialVolumeMl: formatPreformNumber(build.materialVolumeMl),
+        layers: build.layerCount,
+      })),
+    });
+
+    const importedCount = builds.reduce((sum, build) => sum + Math.max(0, Number(build.importedCount) || 0), 0);
+    if (importedCount !== modelJobs.length) {
+      throw new Error(`PreForm build planner imported ${importedCount} model instances, but ${modelJobs.length} were requested.`);
+    }
+    const formFilePath = await savePreformProject({
+      buildId, buildDir, sceneIds: builds.map((build) => build.sceneId),
+    });
+
+    return {
+      builds,
+      sceneCount: builds.length,
+      packing: {
+        ...packingConfig,
+        ...PREFORM_PACKING_POLICY,
+        initialPlannedBuildCount: 1,
+        finalBuildCount: builds.length,
+        packAttempts,
+      },
+      scenePayload,
+      importedCount,
+      formFilePath,
+    };
+  } finally {
+    // Keep every packed scene alive until the combined project has been saved.
+    // Include partially imported scenes in cleanup when any step fails.
+    for (const sceneId of createdSceneIds) {
+      try {
+        await preformRequest('/v1/scene/delete/', { scene_id: sceneId }, 'DELETE');
+      } catch (err) {
+        console.warn('Failed to clean up the generated PreForm scene:', err.message);
+      }
+    }
+  }
 }
 
 async function createPreformBuild({ buildId, buildDir, parts }) {
   const result = await createPreformBuilds({ buildId, buildDir, parts });
   if (!result) return null;
 
-  if (result.builds.length <= 1) {
-    return {
-      ...result,
-      sceneId: result.builds[0]?.sceneId || '',
-      formFilePath: result.builds[0]?.formFilePath || '',
-    };
-  }
-
   return {
     ...result,
     sceneId: result.builds[0]?.sceneId || '',
-    formFilePath: result.builds[0]?.formFilePath || '',
   };
 }
 
-async function preparePreformBuildFromQueueItems(items, settings = {}) {
-  const needsPrintedItems = (Array.isArray(items) ? items : [])
-    .filter((item) => String(item?.stageKey || '').trim() === 'needs_printed');
-  const buildId = `sls-build-${new Date().toISOString().replace(/[:.]/g, '-')}`;
-  const buildRoot = path.resolve(process.env.PRINT_STL_DOWNLOAD_DIR || DEFAULT_DOWNLOAD_ROOT);
-  cleanupPreformBuildRoot(buildRoot);
-  const buildDir = path.join(buildRoot, buildId);
-  fs.mkdirSync(buildDir, { recursive: true });
+function namePreformJobs(jobs, existingNames = new Set()) {
+  return jobs.map((job) => {
+    const base = job.instanceName || job.sku || job.title;
+    let name = base;
+    let suffix = 2;
+    while (existingNames.has(name)) name = `${base} (${suffix++})`;
+    existingNames.add(name);
+    return { ...job, instanceName: name };
+  });
+}
 
-  const buildParts = mergeBuildParts(needsPrintedItems.flatMap(expandQueueItemToBuildParts));
+async function resolvePreformBuildParts(buildParts, settings, buildDir) {
   const resolvedParts = [];
+  const orientationRequired = [];
   const missingFiles = [];
   const skippedCustomItems = [];
 
@@ -1812,8 +1962,7 @@ async function preparePreformBuildFromQueueItems(items, settings = {}) {
         const driveFileId = extractDriveFileId(part.customFileUrl);
         if (!driveFileId) {
           skippedCustomItems.push({
-            title: part.title,
-            quantity: part.quantity,
+            ...part,
             reason: 'Custom job does not have a Google Drive file link.',
           });
           continue;
@@ -1825,41 +1974,134 @@ async function preparePreformBuildFromQueueItems(items, settings = {}) {
 
       if (!file) {
         missingFiles.push({
-          sku: part.sku,
-          title: part.title,
-          quantity: part.quantity,
-          reason: 'No matching STL/3MF file found in Google Drive.',
+          ...part,
+          reason: 'No matching FORM/STL/3MF file found in Google Drive.',
         });
         continue;
       }
 
-      const localPath = await downloadDriveFile({
-        file,
-        targetDir: buildDir,
-        label: part.sku || part.title,
-      });
-
       const storedOrientation = getMatchingPartOrientation({ part, file, settings });
+      const nativeForm = getFileExtension(file.name) === 'form';
+      if (!nativeForm && !storedOrientation) {
+        const record = settings.partOrientations?.[getPartOrientationKey(part)];
+        orientationRequired.push({
+          sku: getPartOrientationKey(part),
+          title: part.title,
+          status: record ? 'stale' : 'missing',
+          driveFile: { id: file.id, name: file.name, modifiedTime: file.modifiedTime || '' },
+        });
+      }
       resolvedParts.push({
         ...part,
         driveFileId: file.id,
         driveFileName: file.name,
         driveWebViewLink: file.webViewLink || '',
-        localPath,
+        file,
         orientation: storedOrientation?.orientation || null,
-        lockMode: storedOrientation?.lockMode || '',
+        orientationSource: nativeForm ? 'form' : 'library',
+        lockMode: nativeForm ? PREFORM_ROTATION_LOCK : (storedOrientation?.lockMode || ''),
         orientationUpdatedAt: storedOrientation?.updatedAt || null,
       });
     } catch (err) {
       missingFiles.push({
-        sku: part.sku,
-        title: part.title,
-        quantity: part.quantity,
+        ...part,
         reason: err.message || 'Failed to resolve model file.',
       });
     }
   }
 
+  if (orientationRequired.length) {
+    const error = new Error('Every STL/3MF part must have a saved orientation matching its current model file before preparing a build. FORM files use their embedded orientation.');
+    error.code = 'PRINT_ORIENTATION_REQUIRED';
+    error.orientationRequired = orientationRequired;
+    throw error;
+  }
+
+  // Validate all orientations before downloading or sending any models to PreForm.
+  for (const part of [...resolvedParts]) {
+    const file = part.file;
+    delete part.file;
+    try {
+      part.localPath = await downloadDriveFile({ file, targetDir: buildDir, label: part.sku || part.title });
+    } catch (err) {
+      resolvedParts.splice(resolvedParts.indexOf(part), 1);
+      missingFiles.push({ ...part, reason: err.message });
+    }
+  }
+
+  return { resolvedParts, missingFiles, skippedCustomItems };
+}
+
+function getPendingPreformProjectParts(manifest) {
+  const issues = [...(manifest.missingFiles || []), ...(manifest.skippedCustomItems || [])];
+  if (!manifest.sourceQueueItems?.length) {
+    return mergeBuildParts(issues.map((part) => ({ ...part,
+      sourceType: part.sourceType || (part.customFileUrl ? 'custom' : 'catalog'),
+    })));
+  }
+  const expected = mergeBuildParts(manifest.sourceQueueItems.flatMap(expandQueueItemToBuildParts));
+  const planned = new Map();
+  for (const build of manifest.preformBuilds || []) {
+    for (const job of build.jobs || []) {
+      if (job.purpose === 'overstock') continue;
+      const key = getBuildPartKey(job);
+      planned.set(key, (planned.get(key) || 0) + 1);
+    }
+  }
+  return [
+    ...expected.map((part) => ({ ...part, quantity: part.quantity - (planned.get(getBuildPartKey(part)) || 0) }))
+      .filter((part) => part.quantity > 0),
+    ...(manifest.missingFiles || []).filter((part) => part.purpose === 'overstock'),
+  ];
+}
+
+async function getPreformProjectRecoveryStatus({ manifest, settings = {} }) {
+  const pending = getPendingPreformProjectParts(manifest);
+  const files = new Map();
+  const entries = [];
+  for (const part of pending) {
+    const orientationKey = getPartOrientationKey(part);
+    const entry = { sku: part.sku || '', title: part.title || part.sku || 'Custom file',
+      quantity: part.quantity, purpose: part.purpose || 'queued', orientationKey };
+    if (!orientationKey) {
+      entries.push({ ...entry, status: 'missing', reason: 'A Google Drive file link is needed.' });
+      continue;
+    }
+    try {
+      if (!files.has(orientationKey)) files.set(orientationKey, getDriveModelFileForSku(orientationKey, settings));
+      const file = await files.get(orientationKey);
+      if (!file) {
+        entries.push({ ...entry, status: 'missing', reason: 'Model file is still missing.' });
+        continue;
+      }
+      const orientationStatus = getPrintPartOrientationStatus(settings.partOrientations?.[orientationKey], file);
+      entries.push({ ...entry,
+        status: orientationStatus === 'current' ? 'ready' : 'orientation_required', orientationStatus,
+        driveFile: { id: file.id, name: file.name, modifiedTime: file.modifiedTime || '' },
+        reason: orientationStatus === 'current' ? 'Ready to add. Regenerate builds to include it.'
+          : 'File found. Save an orientation for this file, then regenerate builds.',
+      });
+    } catch (err) {
+      entries.push({ ...entry, status: 'error', reason: err.message || 'Could not check the model file.' });
+    }
+  }
+  const readyCount = entries.filter((entry) => entry.status === 'ready').length;
+  const orientationRequiredCount = entries.filter((entry) => entry.status === 'orientation_required').length;
+  return { checkedAt: new Date().toISOString(), entries, readyCount, orientationRequiredCount,
+    needsRegeneration: readyCount > 0, canRegenerate: readyCount > 0 && orientationRequiredCount === 0 };
+}
+
+async function preparePreformBuildFromQueueItems(items, settings = {}) {
+  const needsPrintedItems = (Array.isArray(items) ? items : [])
+    .filter((item) => String(item?.stageKey || '').trim() === 'needs_printed');
+  const buildId = `sls-build-${new Date().toISOString().replace(/[:.]/g, '-')}-${crypto.randomBytes(3).toString('hex')}`;
+  const buildRoot = path.resolve(process.env.PRINT_STL_DOWNLOAD_DIR || DEFAULT_DOWNLOAD_ROOT);
+  cleanupPreformBuildRoot(buildRoot);
+  const buildDir = path.join(buildRoot, buildId);
+  fs.mkdirSync(buildDir, { recursive: true });
+
+  const buildParts = mergeBuildParts(needsPrintedItems.flatMap(expandQueueItemToBuildParts));
+  const { resolvedParts, missingFiles, skippedCustomItems } = await resolvePreformBuildParts(buildParts, settings, buildDir);
   const manifest = {
     buildId,
     createdAt: new Date().toISOString(),
@@ -1886,8 +2128,12 @@ async function preparePreformBuildFromQueueItems(items, settings = {}) {
   }
 
   if (preform?.builds) {
+    fs.writeFileSync(path.join(buildDir, '.open-project'), 'Saved until released\n');
+    manifest.preformFormFilePath = preform.formFilePath;
+    manifest.preformSceneCount = preform.sceneCount;
     manifest.preformBuilds = preform.builds;
     manifest.preformPacking = preform.packing || null;
+    manifest.preformSceneSettings = preform.scenePayload;
     manifest.preformBuildCount = preform.builds.length;
   }
 
@@ -1904,8 +2150,222 @@ async function preparePreformBuildFromQueueItems(items, settings = {}) {
   };
 }
 
+async function updateSavedPreformProject({ project, sceneKey, operation, parts = [], queueItems = [], settings = {} }) {
+  const manifest = JSON.parse(JSON.stringify(project.manifest));
+  const builds = manifest.preformBuilds || [];
+  const repacking = operation === 'repack';
+  const rebuilding = operation === 'rebuild';
+  const planning = repacking || rebuilding;
+  const targetIndex = planning ? (builds.length ? 0 : -1) : builds.findIndex((build) => build.buildId === sceneKey);
+  const hasIssues = Boolean(manifest.missingFiles?.length || manifest.skippedCustomItems?.length);
+  if (rebuilding && !hasIssues) throw projectError('There are no missing model files to retry.');
+  if (repacking && targetIndex < 0) throw projectError('There are no builds to repack.');
+  if (targetIndex < 0) throw projectError('Saved build not found.', 404);
+  if (!planning && builds[targetIndex].releasedAt) throw projectError('A released build cannot be changed.');
+  if (planning) {
+    for (const build of builds.filter((entry) => repacking || !entry.releasedAt)) {
+      if (!build.jobs?.length || build.jobs.length !== build.importedCount) throw projectError('The saved model list is incomplete. No changes were saved.', 502);
+      for (const job of build.jobs) {
+        if (!usesNativeFormOrientation(job) && !normalizePreformOrientation(job.orientation)) throw projectError('Every saved STL/3MF part needs a valid orientation before repacking. Save its orientation and rebuild the job first.');
+        if (!job.localPath || !fs.existsSync(job.localPath)) throw projectError(`The saved model file for ${getPreformJobLabel(job)} is unavailable. No changes were saved.`, 404);
+      }
+    }
+  }
+  const directory = path.join(manifest.buildDir, `revision-${project.revision + 1}-${crypto.randomUUID()}`);
+  fs.mkdirSync(directory, { recursive: true });
+  let additions = [];
+  let fillAddition = null;
+  let unavailableParts = [];
+  let recoveredParts = [];
+  if (rebuilding) {
+    const requested = getPendingPreformProjectParts(manifest);
+    const resolved = await resolvePreformBuildParts(requested, settings, directory);
+    manifest.missingFiles = resolved.missingFiles;
+    manifest.skippedCustomItems = resolved.skippedCustomItems;
+    additions = expandPartsToModelJobs(resolved.resolvedParts);
+    recoveredParts = summarizeBuildJobs(additions);
+  } else if (operation === 'overstock' || operation === 'fill_queue') {
+    const requested = operation === 'fill_queue'
+      ? mergeBuildParts(queueItems.flatMap(expandQueueItemToBuildParts))
+      : parts.map((part) => ({ ...part, quantity: part.fillRemaining === true ? 1 : part.quantity, sourceType: 'catalog', purpose: 'overstock', queueItemIds: [] }));
+    if (!requested.length) throw projectError('Choose some parts to add first.', 400);
+    if (requested.filter((part) => part.fillRemaining === true).length > 1) throw projectError('Choose one overstock part to fill the remaining space.', 400);
+    const resolved = await resolvePreformBuildParts(requested, settings, directory);
+    if (operation === 'overstock' && (resolved.missingFiles.length || resolved.skippedCustomItems.length)) {
+      const missing = [...resolved.missingFiles, ...resolved.skippedCustomItems]
+        .map((part) => `${part.sku || part.title}: ${part.reason}`).join('; ');
+      throw projectError(`Overstock was not added. Model files are missing or unavailable: ${missing} No changes were saved.`, 422);
+    }
+    unavailableParts = [...resolved.missingFiles, ...resolved.skippedCustomItems];
+    const requestedStock = new Set(requested.filter((part) => part.purpose === 'overstock').map(getBuildPartKey));
+    const mergeIssues = (previous, incoming) => [...new Map([
+      ...previous.filter((part) => !requestedStock.has(getBuildPartKey(part))), ...incoming,
+    ].map((part) => [JSON.stringify([getBuildPartKey(part), part.queueItemIds || []]), part])).values()];
+    manifest.missingFiles = mergeIssues(manifest.missingFiles || [], resolved.missingFiles);
+    manifest.skippedCustomItems = mergeIssues(manifest.skippedCustomItems || [], resolved.skippedCustomItems);
+    const existingNames = new Set(builds.flatMap((build) => (build.jobs || []).map((job) => job.instanceName)));
+    const filler = resolved.resolvedParts.find((part) => part.fillRemaining === true);
+    const quantityParts = resolved.resolvedParts.filter((part) => part !== filler).map(({ fillRemaining, ...part }) => part);
+    additions = namePreformJobs(expandPartsToModelJobs(quantityParts), existingNames);
+    if (filler) {
+      const { fillRemaining, ...part } = filler;
+      [fillAddition] = namePreformJobs(expandPartsToModelJobs([part]), existingNames);
+    }
+    if (operation === 'fill_queue') {
+      const items = new Map((manifest.sourceQueueItems || []).map((item) => [Number(item.id), item]));
+      queueItems.forEach((item) => items.set(Number(item.id), item));
+      manifest.sourceQueueItems = [...items.values()];
+      manifest.queueItemIds = [...items.keys()];
+    }
+    if (!additions.length && !fillAddition) {
+      fs.writeFileSync(path.join(directory, 'manifest.json'), JSON.stringify(manifest, null, 2));
+      return { manifest, addedCount: 0, unavailableParts };
+    }
+  }
+  const createdSceneIds = new Set();
+  try {
+    const opened = await preformRequest('/v1/scene/open/?async=false', { file: manifest.preformFormFilePath });
+    (opened?.scenes || []).forEach((scene) => createdSceneIds.add(scene.scene_id));
+    if (opened?.scenes?.length !== builds.length) throw projectError('The saved project does not contain every expected build. No changes were saved.', 502);
+    const sceneIds = opened.scenes.map((scene) => scene.scene_id);
+    const targetId = sceneIds[targetIndex];
+    const scene = await getPreformScene(targetId);
+    const modelNames = new Map((scene.models || []).map((model) => [model.name, model.id]));
+    const originalJobs = (builds[targetIndex].jobs || []).map((job) => ({ ...job, modelId: modelNames.get(job.instanceName) }));
+    if (scene.models.length !== originalJobs.length || modelNames.size !== originalJobs.length || originalJobs.some((job) => !job.modelId)) {
+      throw projectError('The saved parts could not be matched to the build contents. No changes were saved.', 502);
+    }
+    let addedCount = 0;
+    let notFitCount = 0;
+    let acceptedParts = [];
+    let notFitParts = [];
+    let repackedBuildCount = 0;
+    const originalBuildCount = builds.length;
+    if (planning) {
+      const selected = builds.filter((build) => repacking || !build.releasedAt);
+      const retained = builds.filter((build) => rebuilding && build.releasedAt);
+      const retainedIds = sceneIds.filter((_, index) => rebuilding && builds[index].releasedAt);
+      repackedBuildCount = selected.length;
+      // Repack selected layouts for review; missing-file retries retain
+      // released scenes. Queue release history is tracked independently.
+      for (let index = 0; index < builds.length; index += 1) {
+        if (index === targetIndex) continue;
+        const saved = await getPreformScene(sceneIds[index]);
+        const names = new Set(builds[index].jobs.map((job) => job.instanceName));
+        if (saved.models?.length !== names.size || new Set(saved.models.map((model) => model.name)).size !== names.size
+          || saved.models.some((model) => !names.has(model.name))) {
+          throw projectError('The saved parts could not be matched to the build contents. No changes were saved.', 502);
+        }
+      }
+      const retainedNames = new Set(retained.flatMap((build) => build.jobs.map((job) => job.instanceName)));
+      let pending = namePreformJobs([
+        ...selected.flatMap((build) => build.jobs.map(({ modelId, ...job }) => job)), ...additions,
+      ], retainedNames);
+      const replacement = [];
+      const scenePayload = repacking ? await buildPreformScenePayload() : manifest.preformSceneSettings || {
+        machine_type: scene.scene_settings.machine_type, material_code: scene.scene_settings.material_code,
+        print_setting: scene.scene_settings.print_setting, layer_thickness_mm: Number(scene.scene_settings.layer_thickness_mm),
+      };
+      while (pending.length) {
+        const next = await createPreformBuildFromJobGroup({
+          buildId: `${project.id}-repack-${project.revision + 1}-${replacement.length + 1}`,
+          buildDir: directory, scenePayload, jobs: pending,
+          packingConfig: getPreformPackingConfig(), createdSceneIds,
+        });
+        pending = next.overflowJobs;
+        delete next.overflowJobs;
+        replacement.push(next);
+      }
+      builds.splice(0, builds.length, ...retained, ...replacement);
+      sceneIds.splice(0, sceneIds.length, ...retainedIds, ...replacement.map((build) => build.sceneId));
+      if (repacking) delete manifest.exportFilePath;
+      manifest.preformSceneSettings = scenePayload;
+      manifest.preformPacking = { ...getPreformPackingConfig(), ...PREFORM_PACKING_POLICY, finalBuildCount: builds.length };
+    } else if (operation === 'release') {
+      if (!getBuildReadiness(builds[targetIndex]).eligible) {
+        throw projectError('A build needs at least 90% height and 20% packing density before release; 30% density is ideal.');
+      }
+      builds[targetIndex].releasedAt = new Date().toISOString();
+    } else if (operation === 'remove_overstock') {
+      const removeSkus = new Set(parts.map((part) => normalizeSku(part.sku)));
+      const removed = originalJobs.filter((job) => job.purpose === 'overstock' && removeSkus.has(job.sku));
+      if (!removed.length) throw projectError('No matching overstock parts were found in this build.', 400);
+      for (const job of removed) await deletePreformModel(targetId, job.modelId);
+      builds[targetIndex] = await capturePreformBuildScene({
+        buildId: sceneKey, buildDir: directory, sceneId: targetId,
+        buildJobs: originalJobs.filter((job) => !removed.includes(job)),
+      });
+    } else if (operation === 'overstock' || operation === 'fill_queue') {
+      const packingConfig = getPreformPackingConfig();
+      const partition = await packPreformJobs({
+        sceneId: targetId, jobs: additions, packingConfig,
+      });
+      let unfilled = [];
+      if (fillAddition) {
+        const seed = await packPreformJobs({ sceneId: targetId, jobs: [fillAddition], packingConfig });
+        if (seed.buildJobs.length) {
+          partition.buildJobs.push(...await fillPreformRemainingSpace({ sceneId: targetId, job: seed.buildJobs[0], packingConfig }));
+        } else unfilled = summarizeBuildJobs(seed.overflowJobs).map((part) => ({ ...part, fillRemaining: true }));
+      }
+      if (!partition.buildJobs.length) throw projectError('None of the suggested parts fit. The saved build is unchanged; try different parts or quantities.');
+      addedCount = partition.buildJobs.length;
+      notFitCount = partition.overflowJobs.length;
+      acceptedParts = summarizeBuildJobs(partition.buildJobs);
+      notFitParts = [...summarizeBuildJobs(partition.overflowJobs), ...unfilled];
+      builds[targetIndex] = await capturePreformBuildScene({
+        buildId: sceneKey, buildDir: directory, sceneId: targetId,
+        buildJobs: [...originalJobs, ...partition.buildJobs],
+      });
+      if (operation === 'fill_queue') {
+        let pending = partition.overflowJobs.map(({ modelId, ...job }) => job);
+        while (pending.length) {
+          const next = await createPreformBuildFromJobGroup({
+            buildId: `${project.id}-scene-${builds.length + 1}`, buildDir: directory,
+            scenePayload: manifest.preformSceneSettings || {
+              machine_type: scene.scene_settings.machine_type, material_code: scene.scene_settings.material_code,
+              print_setting: scene.scene_settings.print_setting, layer_thickness_mm: Number(scene.scene_settings.layer_thickness_mm),
+            }, jobs: pending,
+            packingConfig: getPreformPackingConfig(), createdSceneIds,
+          });
+          pending = next.overflowJobs;
+          delete next.overflowJobs;
+          builds.push(next);
+          sceneIds.push(next.sceneId);
+        }
+        notFitCount = 0;
+      }
+    } else throw projectError('Unknown build operation.', 400);
+
+    builds.forEach((build, index) => { build.sceneIndex = index + 1; });
+    manifest.preformBuilds = builds;
+    manifest.preformSceneCount = builds.length;
+    manifest.preformBuildCount = builds.length;
+    manifest.parts = summarizeBuildJobs(builds.flatMap((build) => build.jobs || []));
+    manifest.modelInstanceCount = builds.reduce((sum, build) => sum + build.importedCount, 0);
+    manifest.queueItemIds = (manifest.sourceQueueItems || []).map((item) => Number(item.id));
+    manifest.preformFormFilePath = await savePreformProject({ buildId: project.id, buildDir: directory, sceneIds });
+    if (operation === 'release') {
+      const releasedIds = sceneIds.filter((_, index) => builds[index].releasedAt);
+      manifest.exportFilePath = await savePreformProject({ buildId: `${project.id}-ready`, buildDir: directory, sceneIds: releasedIds });
+    }
+    fs.writeFileSync(path.join(directory, 'manifest.json'), JSON.stringify(manifest, null, 2));
+    return { manifest, addedCount, notFitCount, acceptedParts, notFitParts, unavailableParts, recoveredParts, repackedBuildCount,
+      createdBuildCount: Math.max(0, builds.length - originalBuildCount) };
+  } finally {
+    for (const sceneId of createdSceneIds) {
+      try { await preformRequest('/v1/scene/delete/', { scene_id: sceneId }, 'DELETE'); }
+      catch (err) { console.warn('Could not clean up build editing scene:', err.message); }
+    }
+  }
+}
+
 module.exports = {
+  getPendingPreformProjectParts,
+  getPreformProjectRecoveryStatus,
+  updateSavedPreformProject,
   getDriveModelFileForSku,
+  getPrintQueueOrientationKeys,
+  getPrintPartOrientationStatus,
   openDriveModelFileStreamForSku,
   openDriveQcPdfStreamForSku,
   preparePreformBuildFromQueueItems,

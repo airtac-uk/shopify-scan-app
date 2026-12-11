@@ -36,11 +36,32 @@
       </div>
       <div class="print-queue-actions">
         <span id="printQueueSpinner" class="loader" style="display:none;"></span>
-        <button id="printQueueBuildBtn" type="button">Prepare SLS Build</button>
+        <button id="printQueueBuildBtn" type="button" title="Pack Needs Printed into builds with 4 mm between parts and 5 mm from the walls. Saved orientations required.">Prepare SLS Builds</button>
         <button id="printQueueRefreshBtn" type="button">Refresh</button>
       </div>
       <p id="printQueueStatus" class="print-queue-status" data-type="info">Ready.</p>
       <div id="printQueueStatusActions" class="print-queue-status-actions" aria-live="polite"></div>
+    </section>
+
+    <section id="printQueueUrgentOrientations" class="print-queue-panel print-orientation-urgent" hidden aria-labelledby="printQueueUrgentTitle">
+      <div class="print-queue-panel__head">
+        <div>
+          <span class="print-orientation-urgent__badge">Urgent</span>
+          <h2 id="printQueueUrgentTitle" class="pick-list-section-title">Models waiting for orientation</h2>
+          <p id="printQueueUrgentSummary" aria-live="polite"></p>
+        </div>
+        <a class="print-queue-status-action" href="/print_config.html?walkthrough=urgent">Orient all flagged files</a>
+      </div>
+      <details>
+        <summary>Show flagged files</summary>
+        <ul id="printQueueUrgentList" class="print-orientation-urgent__files"></ul>
+      </details>
+    </section>
+
+    <section id="printQueueSavedBuilds" class="print-queue-panel print-saved-builds" hidden>
+      <h2 class="pick-list-section-title">Saved SLS builds</h2>
+      <p>Open builds stay saved until they reach 90% height and 20% packing density. Review the 3D contents, top up, or leave them for later.</p>
+      <div id="printQueueSavedBuildList"></div>
     </section>
 
     <section id="printQueueOverview" class="print-queue-overview"></section>

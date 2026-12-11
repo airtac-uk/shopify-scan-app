@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Saved SLS Builds</title>
+  <link rel="stylesheet" href="css/style.css" />
+  <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.164.1/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.164.1/examples/jsm/"}}</script>
+  <script src="/js/theme-secret.js" defer></script>
+</head>
+<body class="pick-list-page print-queue-page">
+<main class="pick-list-layout print-queue-layout print-build-layout">
+  <header class="pick-list-topbar">
+    <nav class="pick-list-link-row" aria-label="Build navigation">
+      <a class="pick-list-link" href="/print_queue.html">Print Queue</a>
+      <a class="pick-list-link" href="/print_config.html">Orientation Library</a>
+      <a class="pick-list-link" href="/putting_away.html">Part Explorer</a>
+    </nav>
+    <h1>Saved SLS builds</h1>
+    <p>Inspect, top up, and release your builds. Open builds are saved after every change.</p>
+  </header>
+  <section class="print-queue-controls">
+    <div class="print-build-selectors">
+      <label>Project <select id="buildProjectSelect" aria-label="Saved project"></select></label>
+      <label>Build <select id="buildSceneSelect" aria-label="Build within project"></select></label>
+    </div>
+    <div class="print-queue-actions">
+      <a id="buildReviewDownload" class="print-queue-status-action" hidden>Download for review (.form)</a>
+      <button id="buildRepack" type="button" disabled>Repack all builds</button>
+      <button id="buildRefresh" type="button">Refresh</button>
+    </div>
+    <p class="print-queue-muted">Review the saved project in PreForm. The download includes all scenes, including held builds.</p>
+    <p id="buildStatus" class="print-queue-status" role="status">Loading saved builds…</p>
+    <div id="buildStatusActions" class="print-queue-status-actions"></div>
+  </section>
+  <section id="buildIssues" class="print-queue-panel print-orientation-urgent" hidden>
+    <h2 id="buildIssuesTitle">Missing files need attention</h2>
+    <p id="buildIssuesDescription">These files were left out. You can continue packing and release available builds; missing parts remain pending.</p>
+    <p id="buildRecoveryStatus" class="print-queue-muted" role="status"></p>
+    <ul id="buildIssueList"></ul>
+    <button id="buildRetry" type="button">Retry missing models and repack</button>
+  </section>
+  <div id="buildWorkspace" hidden>
+    <section class="print-build-metrics" aria-label="Build fullness">
+      <div class="print-queue-stat"><span>Build height</span><strong id="buildHeight">—</strong><small>Minimum 90%</small></div>
+      <div class="print-queue-stat"><span>Packing density</span><strong id="buildDensity">—</strong><small>Minimum 20% · ideal 30%</small></div>
+      <div class="print-queue-stat"><span>Parts</span><strong id="buildPartCount">—</strong><small id="buildPartSplit"></small></div>
+      <div class="print-queue-stat"><span>Status</span><strong id="buildState">—</strong><small id="buildReadiness"></small></div>
+    </section>
+    <div class="print-build-columns">
+      <section class="print-queue-panel print-build-viewer-panel">
+        <div class="print-queue-panel__head"><div><h2>Build contents</h2><p id="buildViewerHint">Download the .form file above to review in PreForm, or load the optional 3D view here.</p></div><button id="buildLoadView" type="button">Load 3D view</button><button id="buildResetView" type="button" hidden>Reset view</button></div>
+        <p id="buildPreviewNotice" class="print-queue-status" data-type="info" role="status" hidden></p>
+        <div id="buildViewerContainer" class="print-build-viewer" hidden><canvas id="buildCanvas" aria-label="Interactive 3D view of the packed build"></canvas><p id="buildViewerStatus" role="status"></p></div>
+        <div class="print-build-release-actions">
+          <a class="print-queue-status-action" href="/print_queue.html">Leave saved for later</a>
+          <button id="buildRelease" type="button" disabled>Release this build</button>
+          <a id="buildExport" class="print-queue-status-action" hidden>Download released builds (.form)</a>
+        </div>
+        <p class="print-queue-muted">Only released builds enter the print project. Held builds remain saved. All released scenes are exported in one .form file.</p>
+        <h3 id="buildPartsTitle">Parts in this build</h3>
+        <div class="print-build-contents-scope" role="group" aria-label="Parts list scope">
+          <button id="buildPartsThis" type="button" data-build-contents-scope="build" aria-pressed="true">This build</button>
+          <button id="buildPartsAll" type="button" data-build-contents-scope="all" aria-pressed="false">All builds</button>
+        </div>
+        <p id="buildPartsSummary" class="print-queue-muted" role="status"></p>
+        <div id="buildParts"></div>
+      </section>
+      <section class="print-queue-panel print-build-topup">
+        <h2>Top up with overstock</h2>
+        <p>Choose SLS parts and quantities, or tick Fill remaining space for one part to let PreForm choose the quantity. Other selected quantities are packed first. Existing parts stay in place.</p>
+        <label for="buildStockSearch">Find a part</label>
+        <input id="buildStockSearch" type="search" placeholder="Search SKU, title, type:sls, rsq&gt;2…" autocomplete="off" role="combobox" aria-autocomplete="list" aria-controls="buildStockMatches" aria-expanded="false" />
+        <div id="buildStockMatches" class="print-build-search-results" role="listbox" aria-label="Matching SLS parts"></div>
+        <div id="buildStockCart"></div>
+        <button id="buildPackStock" type="button" disabled>Try packing selected overstock</button>
+        <hr />
+        <h2>Top up from new queued work</h2>
+        <p>Pack all selected parts together, with saved X/Y tilt preserved and Z rotation free. Any remaining work is saved in further builds for review.</p>
+        <details><summary id="buildIncomingSummary">Loading incoming jobs…</summary><div id="buildIncomingJobs"></div></details>
+        <button id="buildFillQueue" type="button" disabled>Try selected queued jobs</button>
+      </section>
+    </div>
+  </div>
+</main>
+<script src="/js/auth-guard.js"></script>
+<script src="/js/employee-shell.js"></script>
+<script src="/js/print-build.js"></script>
+</body>
+</html>

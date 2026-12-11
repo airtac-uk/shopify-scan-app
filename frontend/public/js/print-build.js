@@ -1,0 +1,682 @@
+let savedProject = null;
+let savedProjectList = [];
+let activeBuildKey = '';
+let buildContentsScope = 'build';
+let buildBusy = false;
+let buildViewReady = false;
+let buildViewRequested = false;
+let buildViewLoading = false;
+let buildViewer = null;
+let buildViewSequence = 0;
+let stockCatalog = [];
+let stockCart = [];
+let incomingQueue = [];
+let selectedIncoming = null;
+let stockMatchIndex = 0;
+let stockMatches = [];
+let buildRecovery = null;
+let buildRecoverySequence = 0;
+const $ = (id) => document.getElementById(id);
+const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
+const percent = (value) => `${Math.round((Number(value) || 0) * 100)}%`;
+
+// Match the SKU, field filters, and fuzzy search used in Part Explorer.
+function normalizeSearchText(value) {
+  return String(value || '').trim().toUpperCase();
+}
+
+function compactSearchText(value) {
+  return normalizeSearchText(value).replace(/[^A-Z0-9]/g, '');
+}
+
+function splitSearchQuery(value) {
+  const tokens = [];
+  const pattern = /"([^"]+)"|(\S+)/g;
+  let match = pattern.exec(String(value || ''));
+
+  while (match) {
+    const token = String(match[1] || match[2] || '').trim();
+    if (token) tokens.push(token);
+    match = pattern.exec(String(value || ''));
+  }
+
+  return tokens;
+}
+
+function parseComparatorToken(token, fieldName) {
+  const escapedFieldName = fieldName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const regex = new RegExp(`^${escapedFieldName}(>=|<=|>|<|=|:)(\\d+)$`, 'i');
+  const match = String(token || '').match(regex);
+  if (!match) return null;
+
+  return {
+    field: fieldName,
+    operator: match[1] === ':' ? '=' : match[1],
+    value: Number(match[2]),
+  };
+}
+
+function compareNumber(actualValue, operator, expectedValue) {
+  const actual = Number(actualValue) || 0;
+  const expected = Number(expectedValue) || 0;
+
+  if (operator === '>') return actual > expected;
+  if (operator === '>=') return actual >= expected;
+  if (operator === '<') return actual < expected;
+  if (operator === '<=') return actual <= expected;
+  return actual === expected;
+}
+
+function parseCatalogSearchQuery(query) {
+  const parsed = {
+    terms: [],
+    filters: [],
+  };
+
+  splitSearchQuery(query).forEach((token) => {
+    const trimmedToken = String(token || '').trim();
+    const normalizedToken = normalizeSearchText(trimmedToken);
+    if (!trimmedToken) return;
+
+    const numericFilter = parseComparatorToken(trimmedToken, 'rsq')
+      || parseComparatorToken(trimmedToken, 'children');
+    if (numericFilter) {
+      parsed.filters.push((item) => {
+        const value = numericFilter.field === 'rsq'
+          ? item.rsq
+          : (item.eligibleComponentCount ?? item.componentCount ?? 0);
+        return compareNumber(value, numericFilter.operator, numericFilter.value);
+      });
+      return;
+    }
+
+    const fieldMatch = trimmedToken.match(/^(sku|type|pick|location|loc|note|title):(.+)$/i);
+    if (fieldMatch) {
+      const rawField = fieldMatch[1].toLowerCase();
+      const field = rawField === 'loc' ? 'location' : rawField;
+      parsed.terms.push({
+        field,
+        value: fieldMatch[2],
+        compactValue: compactSearchText(fieldMatch[2]),
+      });
+      return;
+    }
+
+    const hasMatch = trimmedToken.match(/^has:(children|child|note|notes|rsq)$/i);
+    if (hasMatch) {
+      const target = hasMatch[1].toLowerCase();
+      parsed.filters.push((item) => {
+        if (target === 'children' || target === 'child') {
+          return Number(item.eligibleComponentCount ?? item.componentCount ?? 0) > 0;
+        }
+        if (target === 'note' || target === 'notes') {
+          return Boolean(String(item.note || '').trim());
+        }
+        if (target === 'rsq') {
+          return Number(item.rsq || 0) > 0;
+        }
+        return true;
+      });
+      return;
+    }
+
+    const bareType = normalizedToken === 'SLS' || normalizedToken === 'ADAPTER';
+    if (bareType) {
+      parsed.filters.push((item) => normalizeSearchText(item.typeRaw).includes(normalizedToken));
+      return;
+    }
+
+    parsed.terms.push({
+      field: '',
+      value: trimmedToken,
+      compactValue: compactSearchText(trimmedToken),
+    });
+  });
+
+  return parsed;
+}
+
+function isSubsequence(needle, haystack) {
+  if (!needle || !haystack || needle.length > haystack.length) return false;
+
+  let needleIndex = 0;
+  for (let i = 0; i < haystack.length && needleIndex < needle.length; i += 1) {
+    if (haystack[i] === needle[needleIndex]) {
+      needleIndex += 1;
+    }
+  }
+
+  return needleIndex === needle.length;
+}
+
+function scoreValueForTerm(rawValue, term) {
+  const normalizedValue = normalizeSearchText(rawValue);
+  const compactValue = compactSearchText(rawValue);
+  const normalizedTerm = normalizeSearchText(term.value);
+  const compactTerm = term.compactValue || compactSearchText(term.value);
+
+  if (!normalizedTerm && !compactTerm) return 0;
+  if (normalizedValue === normalizedTerm || compactValue === compactTerm) return 240;
+  if (normalizedValue.startsWith(normalizedTerm) || compactValue.startsWith(compactTerm)) return 170;
+  if (normalizedValue.includes(normalizedTerm) || compactValue.includes(compactTerm)) return 115;
+
+  const wordPrefixMatch = normalizedValue
+    .split(/[^A-Z0-9]+/)
+    .some((word) => word.startsWith(normalizedTerm));
+  if (wordPrefixMatch) return 90;
+
+  if (compactTerm.length >= 3 && isSubsequence(compactTerm, compactValue)) {
+    return 42;
+  }
+
+  return 0;
+}
+
+function getCatalogSearchValues(item, field) {
+  const fieldMap = {
+    sku: [item.sku],
+    type: [item.typeRaw, item.type],
+    pick: [item.pickType],
+    location: [item.location],
+    note: [item.note],
+    title: [item.title],
+  };
+
+  if (field && fieldMap[field]) {
+    return fieldMap[field];
+  }
+
+  const children = Number(item.eligibleComponentCount ?? item.componentCount ?? 0);
+  return [
+    item.sku,
+    item.title,
+    item.typeRaw,
+    item.type,
+    item.pickType,
+    item.location,
+    item.note,
+    item.rsq ? `RSQ ${item.rsq}` : '',
+    children > 0 ? `CHILDREN ${children}` : '',
+  ];
+}
+
+function scoreCatalogItem(item, parsedQuery) {
+  if (!parsedQuery.filters.every((filter) => filter(item))) return 0;
+
+  let score = 0;
+  const rsq = Number(item.rsq || 0);
+  const children = Number(item.eligibleComponentCount ?? item.componentCount ?? 0);
+
+  if (parsedQuery.terms.length === 0) {
+    return 1 + Math.min(rsq, 20) + Math.min(children * 4, 24);
+  }
+
+  for (const term of parsedQuery.terms) {
+    const termScore = Math.max(
+      ...getCatalogSearchValues(item, term.field).map((value) => scoreValueForTerm(value, term))
+    );
+    if (termScore <= 0) return 0;
+    score += termScore;
+  }
+
+  return score + Math.min(rsq, 20) + Math.min(children * 4, 24);
+}
+
+
+async function readBuildResponse(response) {
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data?.success) {
+    const error = new Error(data?.error || 'Could not load the saved build.');
+    error.data = data;
+    throw error;
+  }
+  return data;
+}
+function setBuildStatus(message, type = 'info') {
+  $('buildStatus').textContent = message;
+  $('buildStatus').dataset.type = type;
+}
+function currentBuild() {
+  return savedProject?.builds.find((build) => build.key === activeBuildKey) || null;
+}
+
+function summarizeBuildContents(builds) {
+  const rows = new Map();
+  for (const build of builds) {
+    for (const part of build.parts || []) {
+      const key = JSON.stringify([part.purpose || 'queued', part.sourceType || 'catalog',
+        part.sourceType === 'custom' ? (part.driveFileId || part.customFileUrl || part.title) : part.sku]);
+      if (!rows.has(key)) rows.set(key, { ...part, quantity: 0, locations: [] });
+      const row = rows.get(key);
+      row.quantity += Number(part.quantity) || 0;
+      row.locations.push({ key: build.key, index: build.index, quantity: Number(part.quantity) || 0 });
+    }
+  }
+  return [...rows.values()];
+}
+
+function renderBuildContentsTable() {
+  const build = currentBuild();
+  if (!build) return;
+  const all = buildContentsScope === 'all';
+  const rows = summarizeBuildContents(all ? savedProject.builds : [build]);
+  const total = savedProject.builds.reduce((sum, entry) => sum + entry.count, 0);
+  $('buildPartsTitle').textContent = all ? 'Parts across all builds' : `Parts in Build ${build.index}`;
+  $('buildPartsThis').textContent = `This build · ${build.count}`;
+  $('buildPartsAll').textContent = `All builds · ${total}`;
+  $('buildPartsThis').setAttribute('aria-pressed', String(!all));
+  $('buildPartsAll').setAttribute('aria-pressed', String(all));
+  $('buildPartsSummary').textContent = all
+    ? `${total} parts across ${savedProject.builds.length} builds. Select a build below to view its contents.`
+    : savedProject.builds.length > 1
+      ? `Showing ${build.count} parts in Build ${build.index}. All builds shows every SKU, including parts packed into the other ${savedProject.builds.length - 1} builds.`
+      : `${build.count} parts in this build.`;
+  $('buildParts').innerHTML = `<table class="print-build-parts"><thead><tr><th>Part</th><th>Purpose</th><th>Qty</th><th>${all ? 'Builds' : ''}</th></tr></thead><tbody>${rows.map((part) => `
+    <tr><td><strong>${escapeHtml(part.sku || part.title)}</strong>${part.title && part.title !== part.sku ? `<small>${escapeHtml(part.title)}</small>` : ''}</td>
+    <td>${part.purpose === 'overstock' ? 'Overstock' : 'Queued'}</td><td>${part.quantity}</td><td>${all
+      ? `<div class="print-build-part-locations">${part.locations.map((location) => `<button type="button" data-build-contents-key="${escapeHtml(location.key)}" aria-label="View Build ${location.index}, containing ${location.quantity} of ${escapeHtml(part.sku || part.title)}">Build ${location.index} × ${location.quantity}</button>`).join('')}</div>`
+      : part.purpose === 'overstock' && !build.releasedAt
+        ? `<button type="button" data-overstock-remove="${escapeHtml(part.sku)}">Remove</button>` : ''}</td></tr>`).join('')}</tbody></table>`;
+}
+
+function renderBuildRecovery() {
+  if (!savedProject) return;
+  $('buildIssues').hidden = !savedProject.hasIssues;
+  if (!savedProject.hasIssues) return;
+  const recovery = buildRecovery?.projectId === savedProject.id && buildRecovery.revision === savedProject.revision ? buildRecovery : null;
+  const ready = recovery?.readyCount || 0;
+  const orientation = recovery?.orientationRequiredCount || 0;
+  $('buildIssues').dataset.recovered = String(ready > 0 || orientation > 0);
+  $('buildIssuesTitle').textContent = ready > 0 ? 'Regenerate builds — missing models are now ready'
+    : orientation > 0 ? 'Missing files found — orientation needed' : 'Missing files need attention';
+  $('buildIssuesDescription').textContent = ready > 0
+    ? `${ready} previously missing ${ready === 1 ? 'model is' : 'models are'} ready to add. Regenerate builds to include them in the FORM file.${orientation ? ` ${orientation} other models still need a saved orientation first.` : ''} Released builds stay unchanged.`
+    : orientation > 0 ? 'Save the orientations below, then regenerate builds to include these parts in the FORM file.'
+      : 'These files were left out. You can continue packing and release available builds; missing parts remain pending.';
+  $('buildRecoveryStatus').textContent = recovery?.error || (recovery
+    ? `Availability checked ${new Date(recovery.checkedAt).toLocaleTimeString('en-GB')}.`
+    : 'Checking whether missing models are now available…');
+  const entries = recovery?.entries?.length ? recovery.entries : [...savedProject.missingFiles, ...savedProject.skippedCustomItems];
+  $('buildIssueList').innerHTML = entries.map((part) => `<li><strong>${escapeHtml(part.sku || part.title)}</strong>: ${escapeHtml(part.reason)}${part.status === 'orientation_required'
+    ? ` <a href="/print_config.html?orient=${encodeURIComponent(part.orientationKey)}" target="_blank" rel="noopener">Save orientation</a>` : ''}</li>`).join('');
+  $('buildRetry').textContent = ready > 0 ? 'Regenerate builds' : 'Retry missing models and repack';
+}
+
+async function refreshBuildRecovery(force = false) {
+  if (!savedProject?.hasIssues) { buildRecovery = null; renderBuildRecovery(); return; }
+  const projectId = savedProject.id;
+  const revision = savedProject.revision;
+  const sequence = ++buildRecoverySequence;
+  try {
+    const data = await readBuildResponse(await fetch(`/api/preform-projects/${encodeURIComponent(projectId)}/recovery${force ? '?refresh=1' : ''}`, { headers: { Accept: 'application/json' } }));
+    if (sequence !== buildRecoverySequence || savedProject?.id !== projectId || savedProject.revision !== revision) return;
+    buildRecovery = data.revision === revision ? { ...data.recovery, projectId, revision }
+      : { projectId, revision, error: 'This build changed in another session. Refresh to check the latest saved version.' };
+  } catch (err) {
+    if (sequence !== buildRecoverySequence || savedProject?.id !== projectId || savedProject.revision !== revision) return;
+    buildRecovery = { projectId, revision, error: 'Could not check model availability. Refresh to retry; saved builds remain available.' };
+  }
+  renderBuildRecovery();
+}
+function setBuildBusy(value) {
+  buildBusy = value;
+  for (const id of ['buildProjectSelect', 'buildSceneSelect', 'buildRefresh', 'buildRetry']) $(id).disabled = value;
+  renderBuildControls();
+}
+function renderBuildControls() {
+  const build = currentBuild();
+  const editable = !!build && !build.releasedAt && !buildBusy;
+  $('buildRelease').disabled = !editable || !build.readiness.eligible;
+  $('buildPackStock').disabled = !editable || !stockCart.length;
+  $('buildFillQueue').disabled = !editable || !incomingQueue.some((item) => selectedIncoming?.has(Number(item.id)));
+  $('buildStockSearch').disabled = !editable;
+  for (const el of document.querySelectorAll('[data-stock-quantity], [data-stock-fill], [data-stock-remove], [data-incoming-id], [data-overstock-remove], [data-stock-sku]')) {
+    el.disabled = !editable || (el.hasAttribute('data-stock-quantity') && stockCart.some((part) => part.sku === el.dataset.stockQuantity && part.fillRemaining));
+  }
+  $('buildPackStock').textContent = stockCart.some((part) => part.fillRemaining) ? 'Fill remaining space' : 'Try packing selected overstock';
+  $('buildRetry').disabled = buildBusy;
+  $('buildLoadView').disabled = buildBusy || buildViewLoading;
+  $('buildRepack').disabled = buildBusy || !savedProject?.builds.length;
+  for (const el of document.querySelectorAll('[data-build-contents-scope], [data-build-contents-key]')) el.disabled = buildBusy;
+}
+function renderBuildProject() {
+  const build = currentBuild();
+  $('buildReviewDownload').hidden = !savedProject?.reviewDownloadUrl;
+  if (savedProject?.reviewDownloadUrl) $('buildReviewDownload').href = savedProject.reviewDownloadUrl;
+  $('buildWorkspace').hidden = !build;
+  if (!build) return;
+  const previewWarnings = build.previewWarnings || [];
+  $('buildPreviewNotice').hidden = !previewWarnings.length;
+  $('buildPreviewNotice').textContent = [...new Set(previewWarnings.map((warning) => warning.message))].join(' ');
+  $('buildViewerHint').textContent = previewWarnings.length
+    ? 'Use Download for review (.form) above to inspect the saved build in PreForm.'
+    : 'Download the .form file above to review in PreForm, or load the optional 3D view here.';
+  $('buildSceneSelect').innerHTML = savedProject.builds.map((entry) => `<option value="${escapeHtml(entry.key)}">Build ${entry.index} · ${entry.releasedAt ? 'released' : entry.readiness.eligible ? 'ready for review' : 'open'} · ${percent(entry.readiness.heightRatio)} height / ${percent(entry.readiness.density)} density</option>`).join('');
+  $('buildSceneSelect').value = activeBuildKey;
+  $('buildHeight').textContent = `${percent(build.readiness.heightRatio)} · ${Math.round(build.buildHeightMm || 0)} mm`;
+  $('buildDensity').textContent = percent(build.readiness.density);
+  $('buildPartCount').textContent = build.count;
+  const overstock = (build.parts || []).filter((part) => part.purpose === 'overstock').reduce((sum, part) => sum + part.quantity, 0);
+  $('buildPartSplit').textContent = `${build.count - overstock} queued · ${overstock} overstock`;
+  $('buildState').textContent = build.releasedAt ? 'Released' : build.readiness.eligible ? 'Ready for review' : 'Open — saved';
+  $('buildReadiness').textContent = build.releasedAt ? 'Included in the print project'
+    : build.readiness.eligible ? (build.readiness.density > 0.32 ? 'Above the 30% ideal'
+      : build.readiness.density >= 0.3 ? 'Ideal density reached' : 'Minimum met · 30% density is ideal')
+      : 'Needs 90% height and 20% density';
+  $('buildRelease').textContent = build.releasedAt ? 'Build released' : 'Release this build';
+  $('buildExport').hidden = !savedProject.exportUrl;
+  if (savedProject.exportUrl) $('buildExport').href = savedProject.exportUrl;
+  renderBuildRecovery();
+  renderBuildContentsTable();
+  renderStockCart();
+  renderIncomingJobs();
+  renderBuildControls();
+}
+async function fetchIncomingJobs() {
+  try {
+  const data = await readBuildResponse(await fetch('/api/print-queue?queue=sls', { headers: { Accept: 'application/json' } }));
+  incomingQueue = (data.items || []).filter((item) => item.stageKey === 'needs_printed' && !item.savedBuild);
+  if (selectedIncoming == null) selectedIncoming = new Set(incomingQueue.map((item) => Number(item.id)));
+  else selectedIncoming = new Set(incomingQueue.filter((item) => selectedIncoming.has(Number(item.id))).map((item) => Number(item.id)));
+  renderIncomingJobs();
+  } catch (err) {
+    incomingQueue = []; selectedIncoming = new Set();
+    $('buildIncomingJobs').textContent = '';
+    $('buildIncomingSummary').textContent = 'Queued work could not load. Refresh to retry.';
+    renderBuildControls();
+  }
+}
+function renderIncomingJobs() {
+  $('buildIncomingSummary').textContent = `${incomingQueue.length} unallocated queued ${incomingQueue.length === 1 ? 'job' : 'jobs'}`;
+  $('buildIncomingJobs').innerHTML = incomingQueue.map((item) => `<label class="print-build-incoming"><input type="checkbox" data-incoming-id="${item.id}" ${selectedIncoming?.has(Number(item.id)) ? 'checked' : ''} />
+    <span>${escapeHtml(item.sku || item.title)} × ${item.quantity}${item.childItems?.length ? ` · ${item.childItems.length} sub SKUs` : ''}</span></label>`).join('');
+  renderBuildControls();
+}
+async function loadSavedBuild(projectId = null) {
+  if (buildBusy) return;
+  setBuildBusy(true);
+  setBuildStatus('Loading saved build…');
+  try {
+    const list = await readBuildResponse(await fetch('/api/preform-projects', { headers: { Accept: 'application/json' } }));
+    savedProjectList = list.projects || [];
+    $('buildProjectSelect').innerHTML = savedProjectList.map((project) => `<option value="${escapeHtml(project.id)}">${escapeHtml(new Date(project.createdAt).toLocaleString('en-GB'))} · ${project.builds.length} builds</option>`).join('');
+    const id = projectId || new URLSearchParams(window.location.search).get('project') || savedProjectList[0]?.id;
+    if (!id) { setBuildStatus('No saved SLS builds yet. Prepare a build from Print Queue.'); return; }
+    const data = await readBuildResponse(await fetch(`/api/preform-projects/${encodeURIComponent(id)}`, { headers: { Accept: 'application/json' } }));
+    savedProject = data.project;
+    $('buildProjectSelect').value = id;
+    if (!currentBuild()) activeBuildKey = savedProject.builds.find((build) => !build.releasedAt)?.key || savedProject.builds[0]?.key;
+    const url = new URL(window.location.href);
+    url.searchParams.set('project', id);
+    window.history.replaceState(null, '', url);
+    renderBuildProject();
+    refreshBuildRecovery(true);
+    await Promise.all([fetchIncomingJobs(), showBuildContents()]);
+    setBuildStatus('Saved build loaded. Open builds are held until you release them.');
+  } catch (err) { setBuildStatus(err.message, 'error'); }
+  finally { setBuildBusy(false); }
+}
+async function loadStockCatalog() {
+  try {
+    const data = await readBuildResponse(await fetch('/api/print-catalog?queue=sls', { headers: { Accept: 'application/json' } }));
+    stockCatalog = data.items || [];
+    renderStockSearch();
+  } catch (err) { $('buildStockMatches').textContent = 'Catalog could not load. Refresh to retry.'; }
+}
+function renderStockSearch() {
+  const query = $('buildStockSearch').value.trim();
+  const parsed = parseCatalogSearchQuery(query);
+  stockMatches = query ? stockCatalog.map((item) => ({ item, score: scoreCatalogItem(item, parsed) }))
+    .filter((entry) => entry.score > 0).sort((a, b) => b.score - a.score || a.item.sku.localeCompare(b.item.sku)).slice(0, 20).map((entry) => entry.item) : [];
+  stockMatchIndex = Math.min(stockMatchIndex, Math.max(0, stockMatches.length - 1));
+  $('buildStockSearch').setAttribute('aria-expanded', String(stockMatches.length > 0));
+  $('buildStockSearch').setAttribute('aria-activedescendant', stockMatches.length ? `stock-match-${stockMatchIndex}` : '');
+  $('buildStockMatches').innerHTML = stockMatches.map((item, index) => `<button id="stock-match-${index}" type="button" role="option" aria-selected="${index === stockMatchIndex}" data-stock-sku="${escapeHtml(item.sku)}" ${buildBusy ? 'disabled' : ''}>
+    <strong>${escapeHtml(item.sku)}</strong><span>${escapeHtml(item.title || '')}</span><small>${escapeHtml(item.typeRaw)}${item.location ? ` · ${escapeHtml(item.location)}` : ''}${item.rsq ? ` · RSQ ${item.rsq}` : ''}</small></button>`).join('') || (query ? '<p>No matching SLS parts.</p>' : '');
+}
+function addStockSuggestion(sku) {
+  if (buildBusy || !currentBuild() || currentBuild().releasedAt) return;
+  const item = stockCatalog.find((part) => part.sku === sku);
+  if (!item) return;
+  const existing = stockCart.find((part) => part.sku === sku);
+  if (existing && !existing.fillRemaining) existing.quantity += 1;
+  else if (!existing) stockCart.push({ sku, title: item.title, quantity: 1 });
+  $('buildStockSearch').value = '';
+  renderStockSearch(); renderStockCart();
+  $('buildStockSearch').focus();
+}
+function renderStockCart() {
+  $('buildStockCart').innerHTML = stockCart.map((part) => `<div class="print-build-cart-row"><strong>${escapeHtml(part.sku)}</strong>
+    <input type="number" min="1" max="1000" step="1" value="${part.fillRemaining ? '' : part.quantity}" placeholder="${part.fillRemaining ? 'Auto' : ''}" data-stock-quantity="${escapeHtml(part.sku)}" aria-label="${part.fillRemaining ? 'Automatic' : 'Overstock'} quantity for ${escapeHtml(part.sku)}" />
+    <button type="button" data-stock-remove="${escapeHtml(part.sku)}" aria-label="Remove ${escapeHtml(part.sku)} from suggestions">×</button>
+    <label class="print-build-fill-choice"><input type="checkbox" data-stock-fill="${escapeHtml(part.sku)}" ${part.fillRemaining ? 'checked' : ''} /> Fill remaining space</label></div>`).join('');
+  renderBuildControls();
+}
+async function actOnBuild(operation, extra = {}) {
+  if (buildBusy || !savedProject) return;
+  const selectedKey = activeBuildKey;
+  setBuildBusy(true);
+  $('buildStatusActions').innerHTML = '';
+  setBuildStatus(operation === 'release' ? 'Saving the released builds in one print project…'
+    : operation === 'repack' ? 'Repacking all builds, including released builds, for fresh review. Queue stages stay unchanged. This can take several minutes…'
+      : extra.parts?.some((part) => part.fillRemaining) ? 'Filling the remaining space with overstock. PreForm will determine how many copies fit. This can take several minutes…'
+        : 'Updating the saved build. Packing can take several minutes…');
+  try {
+    const data = await readBuildResponse(await fetch(`/api/preform-projects/${encodeURIComponent(savedProject.id)}/actions`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ operation, sceneKey: activeBuildKey, revision: savedProject.revision, ...extra }),
+    }));
+    savedProject = data.project;
+    activeBuildKey = operation !== 'rebuild' && savedProject.builds.some((build) => build.key === selectedKey) ? selectedKey
+      : savedProject.builds.find((build) => !build.releasedAt)?.key || savedProject.builds[0]?.key;
+    if (operation === 'overstock') stockCart = (data.notFitParts || [])
+      .filter((part) => part.sku).map((part) => ({ sku: part.sku, title: part.title, quantity: part.quantity, ...(part.fillRemaining ? { fillRemaining: true } : {}) }));
+    if (operation === 'rebuild') {
+      const recoveredStock = new Map((data.recoveredParts || []).filter((part) => part.purpose === 'overstock').map((part) => [part.sku, part.quantity]));
+      stockCart = stockCart.map((part) => ({ ...part, quantity: part.quantity - (recoveredStock.get(part.sku) || 0) })).filter((part) => part.quantity > 0);
+    }
+    await fetchIncomingJobs();
+    renderBuildProject();
+    refreshBuildRecovery(true);
+    await showBuildContents();
+    const partsLabel = (parts) => parts.map((part) => `${part.sku || part.title} × ${part.quantity}`).join(', ');
+    setBuildStatus(operation === 'overstock'
+      ? `Saved. Added ${partsLabel(data.acceptedParts || []) || data.addedCount}.${data.notFitParts?.length ? ` Did not fit and were left out: ${data.notFitParts.map((part) => part.fillRemaining ? `${part.sku} (no space remaining)` : partsLabel([part])).join(', ')}.` : ''}`
+      : operation === 'fill_queue' ? `Saved. ${data.addedCount} parts added here.${data.createdBuildCount ? ` ${data.createdBuildCount} further builds saved for the remaining work.` : ''}${data.unavailableParts?.length ? ` Missing files were skipped: ${partsLabel(data.unavailableParts)}.` : ''}`
+        : operation === 'repack' ? `All saved builds repacked, including released builds. Download the updated .form file for review. Queue stages are unchanged.${savedProject.hasIssues ? ' Missing model files remain listed below.' : ''}`
+          : operation === 'rebuild' ? `Builds regenerated with the recovered models. Download the updated .form file. Released builds were kept.${savedProject.hasIssues ? ' Remaining missing models are listed above.' : ''}`
+          : operation === 'release' ? 'Build released. The download contains all released scenes in one .form project; open builds remain held.'
+          : 'Saved build updated.', data.notFitCount ? 'info' : 'success');
+  } catch (err) {
+    setBuildStatus(err.message, 'error');
+    if (err.data?.code === 'PRINT_ORIENTATION_REQUIRED') $('buildStatusActions').innerHTML = '<a class="print-queue-status-action" href="/print_config.html?walkthrough=urgent" target="_blank" rel="noopener">Orient flagged files, then retry</a>';
+  } finally { setBuildBusy(false); }
+}
+
+async function showBuildContents() {
+  const sequence = ++buildViewSequence;
+  buildViewReady = false;
+  buildViewLoading = false;
+  if (buildViewer) { buildViewer.destroy(); buildViewer = null; }
+  $('buildViewerContainer').hidden = !buildViewRequested;
+  $('buildViewerHint').hidden = buildViewRequested;
+  $('buildResetView').hidden = true;
+  $('buildLoadView').hidden = false;
+  $('buildLoadView').textContent = 'Load 3D view';
+  renderBuildControls();
+  const build = currentBuild();
+  if (build?.previewWarnings?.length) {
+    // Never show only the exportable subset as though it were the full build.
+    $('buildViewerContainer').hidden = true;
+    $('buildViewerHint').hidden = false;
+    $('buildLoadView').hidden = true;
+    return;
+  }
+  if (!build || !buildViewRequested) return;
+  buildViewLoading = true;
+  $('buildViewerStatus').textContent = 'Loading the actual packed geometry…';
+  renderBuildControls();
+  try {
+    const [THREE, loaderModule, controlsModule] = await Promise.all([
+      import('three'), import('three/addons/loaders/STLLoader.js'), import('three/addons/controls/OrbitControls.js'),
+    ]);
+    const contents = await Promise.all(Object.entries(build.previews || {}).map(async ([purpose, url]) => {
+      const response = await fetch(url, { headers: { Accept: 'application/octet-stream' } });
+      if (!response.ok) throw new Error('Could not load the saved build geometry. Refresh the build to retry.');
+      return { purpose, buffer: await response.arrayBuffer() };
+    }));
+    if (sequence !== buildViewSequence) return;
+    if (!contents.length) throw new Error('No 3D preview is available for this saved build.');
+    const canvas = $('buildCanvas');
+    const context = canvas.getContext('webgl2', { antialias: true }) || canvas.getContext('webgl', { antialias: true });
+    if (!context) throw new Error('WebGL is not available in this browser.');
+    const precision = context.getShaderPrecisionFormat.bind(context);
+    context.getShaderPrecisionFormat = (shader, type) => precision(shader, type) || { rangeMin: 127, rangeMax: 127, precision: 23 };
+    const renderer = new THREE.WebGLRenderer({ canvas, context, antialias: true, precision: 'mediump' });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setClearColor(0x101820);
+    const scene = new THREE.Scene();
+    const dimensions = build.dimensions || { x: 165, y: 165, z: 300 };
+    const resources = [];
+    const objects = [];
+    for (const content of contents) {
+      const geometry = new loaderModule.STLLoader().parse(content.buffer);
+      geometry.computeVertexNormals();
+      const material = new THREE.MeshStandardMaterial({ color: content.purpose === 'overstock' ? 0xf5a35c : 0x62b4ef, roughness: .65, side: THREE.DoubleSide });
+      const mesh = new THREE.Mesh(geometry, material);
+      scene.add(mesh); objects.push(mesh); resources.push(geometry, material);
+    }
+    const boxGeometry = new THREE.BoxGeometry(dimensions.x, dimensions.y, dimensions.z);
+    const edgeGeometry = new THREE.EdgesGeometry(boxGeometry);
+    const edgeMaterial = new THREE.LineBasicMaterial({ color: 0x93a6b8, transparent: true, opacity: .6 });
+    const chamber = new THREE.LineSegments(edgeGeometry, edgeMaterial);
+    chamber.position.z = dimensions.z / 2;
+    scene.add(chamber); resources.push(boxGeometry, edgeGeometry, edgeMaterial);
+    const targetGeometry = new THREE.EdgesGeometry(new THREE.PlaneGeometry(dimensions.x, dimensions.y));
+    const targetMaterial = new THREE.LineBasicMaterial({ color: 0x57d09a });
+    const heightTarget = new THREE.LineSegments(targetGeometry, targetMaterial);
+    heightTarget.position.z = dimensions.z * .9;
+    scene.add(heightTarget); resources.push(targetGeometry, targetMaterial);
+    scene.add(new THREE.HemisphereLight(0xffffff, 0x263140, 2));
+    const light = new THREE.DirectionalLight(0xffffff, 2.3);
+    light.position.set(dimensions.x, -dimensions.y, dimensions.z * 2);
+    scene.add(light);
+    const camera = new THREE.PerspectiveCamera(40, 1, .1, dimensions.z * 30);
+    camera.up.set(0, 0, 1);
+    const controls = new controlsModule.OrbitControls(camera, canvas);
+    controls.enableDamping = true;
+    function reset() {
+      const radius = Math.hypot(dimensions.x, dimensions.y, dimensions.z) / 2;
+      const distance = radius / Math.sin(camera.fov * Math.PI / 360) / Math.min(1, camera.aspect) * 1.12;
+      controls.target.set(0, 0, dimensions.z / 2);
+      const offset = new THREE.Vector3(dimensions.x * 1.5, -dimensions.y * 2, dimensions.z * .8).normalize().multiplyScalar(distance);
+      camera.position.copy(controls.target).add(offset);
+      controls.update();
+    }
+    reset();
+    const resize = () => {
+      const rect = canvas.getBoundingClientRect();
+      renderer.setSize(Math.max(1, rect.width), Math.max(1, rect.height), false);
+      camera.aspect = Math.max(1, rect.width) / Math.max(1, rect.height);
+      camera.updateProjectionMatrix();
+      reset();
+    };
+    const observer = new ResizeObserver(resize);
+    observer.observe(canvas); resize();
+    let frame;
+    const draw = () => { frame = requestAnimationFrame(draw); controls.update(); renderer.render(scene, camera); };
+    draw();
+    buildViewer = {
+      reset,
+      destroy() { cancelAnimationFrame(frame); observer.disconnect(); controls.dispose(); resources.forEach((entry) => entry.dispose()); renderer.dispose(); },
+    };
+    buildViewReady = true;
+    $('buildLoadView').hidden = true;
+    $('buildResetView').hidden = false;
+    $('buildViewerStatus').textContent = `Blue: queued · Orange: overstock · Green outline: 90% height${build.hasNativeFormParts ? ' · FORM base meshes shown; download the project to inspect textures.' : ''}`;
+    renderBuildControls();
+  } catch (err) {
+    if (sequence === buildViewSequence) {
+      $('buildViewerStatus').textContent = err.message;
+      $('buildLoadView').textContent = 'Retry 3D view';
+    }
+  } finally {
+    if (sequence === buildViewSequence) { buildViewLoading = false; renderBuildControls(); }
+  }
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  $('buildProjectSelect').addEventListener('change', () => { activeBuildKey = ''; buildContentsScope = 'build'; stockCart = []; selectedIncoming = null; buildViewRequested = false; loadSavedBuild($('buildProjectSelect').value); });
+  $('buildSceneSelect').addEventListener('change', async () => {
+    activeBuildKey = $('buildSceneSelect').value; buildContentsScope = 'build'; stockCart = []; renderBuildProject(); await showBuildContents();
+  });
+  for (const button of document.querySelectorAll('[data-build-contents-scope]')) {
+    button.addEventListener('click', () => {
+      buildContentsScope = button.dataset.buildContentsScope;
+      renderBuildContentsTable(); renderBuildControls();
+    });
+  }
+  $('buildParts').addEventListener('click', async (event) => {
+    const button = event.target.closest('[data-build-contents-key]');
+    if (!button || buildBusy) return;
+    activeBuildKey = button.dataset.buildContentsKey;
+    buildContentsScope = 'build'; stockCart = [];
+    renderBuildProject(); await showBuildContents();
+  });
+  $('buildRefresh').addEventListener('click', () => { selectedIncoming = null; loadStockCatalog(); loadSavedBuild(savedProject?.id); });
+  $('buildResetView').addEventListener('click', () => buildViewer?.reset());
+  $('buildLoadView').addEventListener('click', () => { buildViewRequested = true; showBuildContents(); });
+  $('buildRetry').addEventListener('click', () => actOnBuild('rebuild'));
+  $('buildRepack').addEventListener('click', () => actOnBuild('repack'));
+  $('buildRelease').addEventListener('click', () => actOnBuild('release'));
+  $('buildStockSearch').addEventListener('input', () => { stockMatchIndex = 0; renderStockSearch(); });
+  $('buildStockSearch').addEventListener('keydown', (event) => {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      stockMatchIndex = Math.max(0, Math.min(stockMatches.length - 1, stockMatchIndex + (event.key === 'ArrowDown' ? 1 : -1)));
+      renderStockSearch();
+    } else if (event.key === 'Enter' && stockMatches[stockMatchIndex]) {
+      event.preventDefault(); addStockSuggestion(stockMatches[stockMatchIndex].sku);
+    } else if (event.key === 'Escape') { $('buildStockSearch').value = ''; renderStockSearch(); }
+  });
+  $('buildStockMatches').addEventListener('click', (event) => {
+    const button = event.target.closest('[data-stock-sku]');
+    if (button) addStockSuggestion(button.dataset.stockSku);
+  });
+  $('buildStockCart').addEventListener('change', (event) => {
+    if (buildBusy) return;
+    const fillSku = event.target.dataset.stockFill;
+    if (fillSku) {
+      for (const part of stockCart) part.fillRemaining = part.sku === fillSku && event.target.checked;
+      renderStockCart();
+      return;
+    }
+    const sku = event.target.dataset.stockQuantity;
+    const part = stockCart.find((item) => item.sku === sku);
+    if (part) part.quantity = Number(event.target.value);
+  });
+  $('buildStockCart').addEventListener('click', (event) => {
+    const button = event.target.closest('[data-stock-remove]');
+    if (button) { stockCart = stockCart.filter((item) => item.sku !== button.dataset.stockRemove); renderStockCart(); }
+  });
+  $('buildPackStock').addEventListener('click', () => {
+    if (stockCart.some((part) => !part.fillRemaining && (!Number.isInteger(part.quantity) || part.quantity < 1 || part.quantity > 1000))) {
+      setBuildStatus('Enter a whole-number quantity between 1 and 1000 for each suggested part.', 'error'); return;
+    }
+    actOnBuild('overstock', { parts: stockCart.map(({ sku, quantity, fillRemaining }) => fillRemaining ? { sku, fillRemaining: true } : { sku, quantity }) });
+  });
+  $('buildIncomingJobs').addEventListener('change', (event) => {
+    const id = Number(event.target.dataset.incomingId);
+    if (event.target.checked) selectedIncoming.add(id); else selectedIncoming.delete(id);
+    renderBuildControls();
+  });
+  $('buildFillQueue').addEventListener('click', () => actOnBuild('fill_queue', { queueItemIds: [...selectedIncoming] }));
+  $('buildParts').addEventListener('click', (event) => {
+    const button = event.target.closest('[data-overstock-remove]');
+    if (button) actOnBuild('remove_overstock', { sku: button.dataset.overstockRemove });
+  });
+  loadSavedBuild(); loadStockCatalog();
+  window.addEventListener('focus', () => { if (!buildBusy) refreshBuildRecovery(true); });
+  window.addEventListener('storage', (event) => { if (event.key === 'printModelOrientationUpdatedAt' && !buildBusy) refreshBuildRecovery(true); });
+  window.setInterval(() => { if (!buildBusy && !document.hidden) refreshBuildRecovery(); }, 30000);
+});

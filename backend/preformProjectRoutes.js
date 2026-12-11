@@ -1,0 +1,203 @@
+const express = require('express');
+const fs = require('fs');
+const path = require('path');
+const { getBuildReadiness, projectError } = require('./preformProjects');
+
+function serializePreformProject(project) {
+  const manifest = project.manifest;
+  return {
+    id: project.id, revision: project.revision, createdAt: project.createdAt, updatedAt: project.updatedAt,
+    reviewUrl: `/print_build.html?project=${encodeURIComponent(project.id)}`,
+    reviewDownloadUrl: manifest.preformFormFilePath ? `/api/preform-projects/${encodeURIComponent(project.id)}/review` : null,
+    exportUrl: manifest.exportFilePath ? `/api/preform-projects/${encodeURIComponent(project.id)}/export` : null,
+    missingFiles: manifest.missingFiles || [], skippedCustomItems: manifest.skippedCustomItems || [],
+    hasIssues: Boolean(manifest.missingFiles?.length || manifest.skippedCustomItems?.length),
+    builds: (manifest.preformBuilds || []).map((build, index) => ({
+      key: build.buildId, index: index + 1, releasedAt: build.releasedAt || null,
+      readiness: getBuildReadiness(build), parts: build.parts,
+      count: build.importedCount, buildHeightMm: build.buildHeightMm, dimensions: build.buildDimensions,
+      hasNativeFormParts: (build.jobs || []).some((job) => job.nativeForm || /\.form$/i.test(job.localPath || '')),
+      previewWarnings: build.previewWarnings || [],
+      previews: Object.fromEntries(Object.keys(build.previews || {}).map((purpose) => [purpose,
+        `/api/preform-projects/${encodeURIComponent(project.id)}/scenes/${encodeURIComponent(build.buildId)}/preview/${purpose}?revision=${project.revision}`])),
+    })),
+  };
+}
+
+function savePreparedPreformProject({ store, shop, userId, items, buildResult }) {
+  if (!buildResult.preform?.formFilePath) return null;
+  buildResult.manifest.sourceQueueItems = items;
+  return store.savePreformProjectRecord({
+    shop, id: buildResult.manifest.buildId, manifest: buildResult.manifest, createdBy: String(userId || ''),
+  });
+}
+
+function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatalog, service }) {
+  const router = express.Router();
+  const updating = new Set();
+  const recoveryChecks = new Map();
+  function load(shop, id) {
+    const project = store.getPreformProject({ shop, id });
+    if (!project) throw projectError('Saved build project not found.', 404);
+    return project;
+  }
+  function safeFile(manifest, file) {
+    if (!file || !path.resolve(file).startsWith(`${path.resolve(manifest.buildDir)}${path.sep}`) || !fs.existsSync(file)) {
+      throw projectError('Saved build file not found.', 404);
+    }
+    return file;
+  }
+  async function checkRecovery(shop, project, force = false) {
+    const settings = store.getPrintQueueSettings({ shop });
+    const pending = service.getPendingPreformProjectParts(project.manifest);
+    const skus = service.getPrintQueueOrientationKeys(pending.map((part) => ({ ...part,
+      sourceType: part.sourceType || (part.customFileUrl ? 'custom' : 'catalog'),
+    })));
+    settings.partOrientations = store.getPrintPartOrientationsForSkus({ shop, skus });
+    const cacheKey = JSON.stringify([shop, project.id]);
+    const signature = JSON.stringify([project.revision, settings]);
+    const previous = recoveryChecks.get(cacheKey);
+    if (previous?.signature === signature) {
+      if (previous.promise) return previous.promise;
+      if (!force && Date.now() - previous.completedAt < 15000) return previous.value;
+    }
+    const entry = { signature };
+    recoveryChecks.set(cacheKey, entry);
+    entry.promise = service.getPreformProjectRecoveryStatus({ manifest: project.manifest, settings });
+    try {
+      entry.value = await entry.promise;
+      entry.completedAt = Date.now();
+      return entry.value;
+    } catch (err) {
+      if (recoveryChecks.get(cacheKey) === entry) recoveryChecks.delete(cacheKey);
+      throw err;
+    } finally { entry.promise = null; }
+  }
+  function fail(res, err, auth) {
+    if (err.code === 'PRINT_ORIENTATION_REQUIRED' && auth) {
+      const requirements = store.flagPrintOrientationRequests({ shop: auth.shop, requirements: err.orientationRequired || [], requestedBy: auth.userId });
+      return res.status(409).json({ success: false, code: err.code, error: err.message, orientationRequired: requirements });
+    }
+    return res.status(err.status || 500).json({ success: false, error: err.message || 'Saved build operation failed.' });
+  }
+  router.get('/api/preform-projects', (req, res) => {
+    try {
+      const auth = resolveAuth(req, res);
+      if (!auth) return;
+      return res.json({ success: true, projects: store.listPreformProjects({ shop: auth.shop }) });
+    } catch (err) { return fail(res, err); }
+  });
+  router.get('/api/preform-projects/:id', (req, res) => {
+    try {
+      const auth = resolveAuth(req, res);
+      if (!auth) return;
+      return res.json({ success: true, project: serializePreformProject(load(auth.shop, req.params.id)) });
+    } catch (err) { return fail(res, err); }
+  });
+  router.get('/api/preform-projects/:id/manifest', (req, res) => {
+    try {
+      const auth = resolveAuth(req, res);
+      if (!auth) return;
+      const project = load(auth.shop, req.params.id);
+      res.setHeader('Content-Disposition', `attachment; filename="${project.id}-manifest.json"`);
+      return res.json(project.manifest);
+    } catch (err) { return fail(res, err); }
+  });
+  router.get('/api/preform-projects/:id/recovery', async (req, res) => {
+    try {
+      const auth = resolveAuth(req, res);
+      if (!auth) return;
+      const project = load(auth.shop, req.params.id);
+      const recovery = await checkRecovery(auth.shop, project, req.query.refresh === '1');
+      res.setHeader('Cache-Control', 'private, no-store');
+      return res.json({ success: true, revision: project.revision, recovery });
+    } catch (err) { return fail(res, err); }
+  });
+  router.get('/api/preform-projects/:id/export', (req, res) => {
+    try {
+      const auth = resolveAuth(req, res);
+      if (!auth) return;
+      const project = load(auth.shop, req.params.id);
+      if (!project.manifest.exportFilePath) throw projectError('Review and release a full build before downloading a print project.');
+      return res.download(safeFile(project.manifest, project.manifest.exportFilePath), `${project.id}-ready.form`);
+    } catch (err) { return fail(res, err); }
+  });
+  router.get('/api/preform-projects/:id/review', (req, res) => {
+    try {
+      const auth = resolveAuth(req, res);
+      if (!auth) return;
+      const project = load(auth.shop, req.params.id);
+      res.setHeader('Cache-Control', 'private, no-store');
+      return res.download(safeFile(project.manifest, project.manifest.preformFormFilePath), `${project.id}-review.form`);
+    } catch (err) { return fail(res, err); }
+  });
+  router.get('/api/preform-projects/:id/scenes/:scene/preview/:purpose', (req, res) => {
+    try {
+      const auth = resolveAuth(req, res);
+      if (!auth) return;
+      const project = load(auth.shop, req.params.id);
+      if (req.query.revision && Number(req.query.revision) !== project.revision) throw projectError('This build changed. Refresh the 3D view.');
+      const build = project.manifest.preformBuilds.find((entry) => entry.buildId === req.params.scene);
+      if (!build || !['queued', 'overstock'].includes(req.params.purpose)) throw projectError('Preview not found.', 404);
+      res.setHeader('Cache-Control', 'private, no-store');
+      return res.sendFile(safeFile(project.manifest, build.previews?.[req.params.purpose]));
+    } catch (err) { return fail(res, err); }
+  });
+  router.post('/api/preform-projects/:id/actions', async (req, res) => {
+    let auth;
+    let lock;
+    try {
+      auth = resolveAuth(req, res, { requireUser: true });
+      if (!auth) return;
+      const project = load(auth.shop, req.params.id);
+      if (Number(req.body?.revision) !== project.revision) throw projectError('This build changed in another session. Refresh it before trying again.');
+      lock = `${auth.shop}:${project.id}`;
+      if (updating.has(lock)) { lock = null; throw projectError('This build is already being updated. Wait for it to finish.'); }
+      updating.add(lock);
+      const operation = String(req.body?.operation || '');
+      const settings = store.getPrintQueueSettings({ shop: auth.shop });
+      let parts = [];
+      let queueItems = [];
+      if (operation === 'overstock') {
+        const requested = Array.isArray(req.body.parts) ? req.body.parts : [];
+        if (!requested.length || requested.length > 100) throw projectError('Choose the overstock parts to add.', 400);
+        const sheet = await fetchSheet();
+        const catalog = new Map(buildCatalog({ skuMap: sheet.skuMap, queueKey: 'sls' }).map((item) => [item.sku, item]));
+        parts = requested.map((entry) => {
+          const sku = String(entry.sku || '').trim().toUpperCase();
+          const fillRemaining = entry.fillRemaining === true;
+          const quantity = fillRemaining ? 1 : Number(entry.quantity);
+          const item = catalog.get(sku);
+          if (!item || !Number.isInteger(quantity) || quantity < 1 || quantity > 1000) throw projectError('Choose an SLS catalog part and a valid quantity.', 400);
+          return { sku, quantity, ...(fillRemaining ? { fillRemaining: true } : {}), title: item.title || sku, typeRaw: item.typeRaw };
+        });
+        if (parts.filter((part) => part.fillRemaining).length > 1) throw projectError('Choose one overstock part to fill the remaining space.', 400);
+        if (parts.filter((part) => !part.fillRemaining).reduce((sum, item) => sum + item.quantity, 0) > 1000) throw projectError('Add at most 1000 overstock parts in one packing attempt.', 400);
+      } else if (operation === 'remove_overstock') {
+        parts = [{ sku: String(req.body?.sku || '').trim().toUpperCase() }];
+      } else if (operation === 'fill_queue') {
+        const reservations = store.getPrintBuildReservations({ shop: auth.shop });
+        const requestedIds = Array.isArray(req.body.queueItemIds) ? new Set(req.body.queueItemIds.map(Number)) : null;
+        queueItems = store.getActivePrintQueueItems({ shop: auth.shop, queueKey: 'sls' })
+          .filter((item) => item.stageKey === 'needs_printed' && !reservations[item.id] && (!requestedIds || requestedIds.has(Number(item.id))));
+        if (!queueItems.length) throw projectError('There are no unallocated queued jobs to add to this build.', 400);
+      } else if (!['release', 'rebuild', 'repack'].includes(operation)) throw projectError('Unknown build operation.', 400);
+      const skus = new Set([
+        ...parts.map((part) => part.sku),
+        ...service.getPrintQueueOrientationKeys(operation === 'rebuild' ? project.manifest.sourceQueueItems : queueItems),
+        ...(operation === 'rebuild' ? (project.manifest.missingFiles || []).filter((part) => part.purpose === 'overstock').map((part) => part.sku) : []),
+      ]);
+      settings.partOrientations = store.getPrintPartOrientationsForSkus({ shop: auth.shop, skus: [...skus] });
+      const result = await service.updateSavedPreformProject({ project, sceneKey: String(req.body.sceneKey || ''), operation, parts, queueItems, settings });
+      const updated = store.savePreformProjectRecord({ shop: auth.shop, id: project.id, manifest: result.manifest, expectedRevision: project.revision });
+      return res.json({ success: true, project: serializePreformProject(updated), repackedBuildCount: result.repackedBuildCount || 0, addedCount: result.addedCount || 0,
+        notFitCount: result.notFitCount || 0, createdBuildCount: result.createdBuildCount || 0,
+        acceptedParts: result.acceptedParts || [], notFitParts: result.notFitParts || [],
+        unavailableParts: result.unavailableParts || [], recoveredParts: result.recoveredParts || [] });
+    } catch (err) { return fail(res, err, auth); }
+    finally { if (lock) updating.delete(lock); }
+  });
+  return router;
+}
+
+module.exports = { createPreformProjectRouter, serializePreformProject, savePreparedPreformProject };

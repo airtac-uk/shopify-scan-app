@@ -46,13 +46,19 @@ const {
 } = require('./printQueueService');
 const {
   preparePreformBuildFromQueueItems,
+  getPendingPreformProjectParts,
+  getPreformProjectRecoveryStatus,
   getDriveModelFileForSku,
+  getPrintQueueOrientationKeys,
+  getPrintPartOrientationStatus: getOrientationFileStatus,
   openDriveModelFileStreamForSku,
   openDriveQcPdfStreamForSku,
   readPreformBuildManifest,
   resolvePreformBuildArtifact,
   transformStlBufferOrientation,
+  updateSavedPreformProject,
 } = require('./preformBuildService');
+const { createPreformProjectRouter, serializePreformProject, savePreparedPreformProject } = require('./preformProjectRoutes');
 const {
   getShipmentRatesDetailed,
   getShipmentById,
@@ -2631,6 +2637,10 @@ function getPreformBuildDownloadUrl(buildId, artifact) {
 }
 
 function getPreformBuildDownloads(buildResult) {
+  if (buildResult.savedProject) {
+    const id = encodeURIComponent(buildResult.savedProject.id);
+    return { reviewForm: `/api/preform-projects/${id}/review`, review: `/print_build.html?project=${id}`, manifest: `/api/preform-projects/${id}/manifest` };
+  }
   const buildId = String(buildResult?.manifest?.buildId || '').trim();
   if (!buildId) return {};
 
@@ -2641,30 +2651,17 @@ function getPreformBuildDownloads(buildResult) {
   const buildCount = Array.isArray(buildResult?.preform?.builds)
     ? buildResult.preform.builds.length
     : 0;
-  if (buildCount > 0 || buildResult?.preform?.formFilePath) {
+  if (buildResult?.manifest?.preformFormFilePath) {
+    downloads.form = getPreformBuildDownloadUrl(buildId, 'form');
+  } else if (buildCount > 0 || buildResult?.preform?.formFilePath) {
     downloads.zip = getPreformBuildDownloadUrl(buildId, 'zip');
   }
 
   return downloads;
 }
 
-function getOrientationFileStatus(orientation, driveFile) {
-  if (!orientation) return 'missing';
-  if (!driveFile?.id) return 'file_missing';
-  if (orientation.driveFileId && orientation.driveFileId !== String(driveFile.id || '').trim()) return 'stale';
-  if (
-    orientation.driveModifiedTime
-    && orientation.driveModifiedTime !== String(driveFile.modifiedTime || '').trim()
-  ) {
-    return 'stale';
-  }
-  return 'current';
-}
-
 async function findPrintQueueOrientationRequirements({ shop, items, settings }) {
-  const skus = Array.from(new Set((Array.isArray(items) ? items : [])
-    .flatMap(collectPrintQueueSkus)
-    .filter(Boolean)));
+  const skus = getPrintQueueOrientationKeys(items);
   const requirements = [];
 
   for (const sku of skus) {
@@ -2673,7 +2670,11 @@ async function findPrintQueueOrientationRequirements({ shop, items, settings }) 
 
     const orientation = sessionsStore.getPrintPartOrientation({ shop, sku });
     const status = getOrientationFileStatus(orientation, driveFile);
-    if (status === 'current') continue;
+    if (status === 'current') {
+      const pending = sessionsStore.getPrintOrientationRequest({ shop, sku });
+      if (pending) sessionsStore.resolvePrintOrientationRequest({ shop, sku, expectedRequest: pending });
+      continue;
+    }
 
     requirements.push({
       sku,
@@ -2700,6 +2701,11 @@ function getExistingPreformBuildArtifacts(buildId) {
   }
 
   const manifest = readPreformBuildManifest(buildId);
+  if (manifest?.preformFormFilePath) {
+    const formInfo = resolvePreformBuildArtifact(buildId, 'form');
+    if (formInfo?.filePath && fs.existsSync(formInfo.filePath)) artifacts.push(formInfo);
+    return artifacts;
+  }
   const preformBuilds = Array.isArray(manifest?.preformBuilds)
     ? manifest.preformBuilds
     : [];
@@ -5652,13 +5658,14 @@ router.get('/api/print-queue', async (req, res) => {
       shop: auth.shop,
       items,
     });
+    const reservations = sessionsStore.getPrintBuildReservations({ shop: auth.shop });
 
     return res.json({
       success: true,
       queueKey,
       queue: queueConfig,
       stages: getPrintQueueStages(queueKey),
-      items: itemsWithAwaitingParts,
+      items: itemsWithAwaitingParts.map((item) => ({ ...item, savedBuild: reservations[item.id] || null })),
     });
   } catch (err) {
     console.error('Error in /api/print-queue:', err);
@@ -5828,7 +5835,7 @@ router.post('/api/print-queue/settings', async (req, res) => {
     const driveFolderIds = normalizeGoogleDriveFolderIds(
       req.body?.driveFolderIds || req.body?.driveFolderValue || req.body?.driveFolderId
     );
-    const stlExtensions = String(req.body?.stlExtensions || 'stl,3mf').trim();
+    const stlExtensions = String(req.body?.stlExtensions || 'form,stl,3mf').trim();
 
     const settings = sessionsStore.updatePrintQueueSettings({
       shop: auth.shop,
@@ -5847,6 +5854,20 @@ router.post('/api/print-queue/settings', async (req, res) => {
       success: false,
       error: err.message || 'Server error',
     });
+  }
+});
+
+router.get('/api/print-queue/orientation-requests', async (req, res) => {
+  try {
+    const auth = resolveAuthenticatedRequest(req, res);
+    if (!auth) return;
+    return res.json({
+      success: true,
+      requirements: sessionsStore.listPrintOrientationRequests({ shop: auth.shop }),
+    });
+  } catch (err) {
+    console.error('Error loading urgent print orientations:', err);
+    return res.status(500).json({ success: false, error: 'Could not load urgent orientations.' });
   }
 });
 
@@ -5881,9 +5902,16 @@ router.get('/api/print-queue/orientations/:sku', async (req, res) => {
       });
     }
 
+    const pending = sessionsStore.getPrintOrientationRequest({ shop: auth.shop, sku });
     const printQueueSettings = sessionsStore.getPrintQueueSettings({ shop: auth.shop });
     const driveFile = await getDriveModelFileForSku(sku, printQueueSettings);
     const orientation = sessionsStore.getPrintPartOrientation({ shop: auth.shop, sku });
+    const status = getOrientationFileStatus(orientation, driveFile);
+    if (pending && status === 'current') {
+      sessionsStore.resolvePrintOrientationRequest({ shop: auth.shop, sku, expectedRequest: pending });
+    } else if (pending && driveFile) {
+      sessionsStore.flagPrintOrientationRequests({ shop: auth.shop, requirements: [{ sku, status, driveFile }] });
+    }
 
     return res.json({
       success: true,
@@ -5895,8 +5923,10 @@ router.get('/api/print-queue/orientations/:sku', async (req, res) => {
         size: driveFile.size || '',
         webViewLink: driveFile.webViewLink || '',
       } : null,
-      orientation,
-      status: getOrientationFileStatus(orientation, driveFile),
+      orientation: /\.form$/i.test(driveFile?.name || '') ? null : orientation,
+      orientationSource: /\.form$/i.test(driveFile?.name || '') ? 'form' : 'library',
+      status,
+      orientationRequests: sessionsStore.listPrintOrientationRequests({ shop: auth.shop }),
     });
   } catch (err) {
     console.error('Error in /api/print-queue/orientations/:sku:', err);
@@ -5920,12 +5950,38 @@ router.post('/api/print-queue/orientations/:sku', async (req, res) => {
       });
     }
 
+    const pending = sessionsStore.getPrintOrientationRequest({ shop: auth.shop, sku });
     const printQueueSettings = sessionsStore.getPrintQueueSettings({ shop: auth.shop });
     const driveFile = await getDriveModelFileForSku(sku, printQueueSettings);
     if (!driveFile) {
       return res.status(404).json({
         success: false,
-        error: `No STL/3MF file found for ${sku}`,
+        error: `No FORM/STL/3MF file found for ${sku}`,
+      });
+    }
+
+    if (/\.form$/i.test(driveFile.name)) {
+      if (pending) sessionsStore.resolvePrintOrientationRequest({ shop: auth.shop, sku, expectedRequest: pending });
+      return res.json({
+        success: true, sku, driveFile, orientation: null, orientationSource: 'form', status: 'current',
+        orientationRequests: sessionsStore.listPrintOrientationRequests({ shop: auth.shop }),
+      });
+    }
+
+    if (!['x', 'y', 'z'].every((axis) => typeof req.body?.orientation?.[axis] === 'number'
+      && Number.isFinite(req.body.orientation[axis]))) {
+      return res.status(400).json({ success: false, error: 'Select the downward face before saving an orientation.' });
+    }
+    if (req.body?.driveFileId !== driveFile.id
+      || String(req.body?.driveModifiedTime || '') !== String(driveFile.modifiedTime || '')) {
+      const orientationRequired = sessionsStore.flagPrintOrientationRequests({
+        shop: auth.shop, requestedBy: auth.userId,
+        requirements: [{ sku, status: 'stale', driveFile }],
+      });
+      return res.status(409).json({
+        success: false, code: 'PRINT_ORIENTATION_FILE_CHANGED',
+        error: 'The model file changed. Reload it and select the downward face again.',
+        orientationRequired,
       });
     }
 
@@ -5937,6 +5993,7 @@ router.post('/api/print-queue/orientations/:sku', async (req, res) => {
       lockMode: 'LOCKED_XY_ROTATION_FREE_TRANSLATION',
       updatedBy: auth.userId,
     });
+    sessionsStore.resolvePrintOrientationRequest({ shop: auth.shop, sku, expectedRequest: pending });
 
     return res.json({
       success: true,
@@ -5950,6 +6007,7 @@ router.post('/api/print-queue/orientations/:sku', async (req, res) => {
       },
       orientation,
       status: getOrientationFileStatus(orientation, driveFile),
+      orientationRequests: sessionsStore.listPrintOrientationRequests({ shop: auth.shop }),
     });
   } catch (err) {
     console.error('Error in POST /api/print-queue/orientations/:sku:', err);
@@ -5974,21 +6032,36 @@ router.get('/api/print-queue/stl/:sku/download', async (req, res) => {
     }
 
     const printQueueSettings = sessionsStore.getPrintQueueSettings({ shop: auth.shop });
-    const download = await openDriveModelFileStreamForSku(sku, printQueueSettings);
+    const previewRequested = ['1', 'true'].includes(String(req.query?.preview || '').toLowerCase());
+    const download = await openDriveModelFileStreamForSku(sku, printQueueSettings, { preview: previewRequested });
     if (!download) {
       return res.status(404).json({
         success: false,
-        error: `No STL/3MF file found for ${sku}`,
+        error: `No FORM/STL/3MF file found for ${sku}`,
       });
     }
 
     const filename = String(download.file?.name || `${sku}.stl`).replace(/[\r\n"]/g, '_');
+    res.setHeader('Cache-Control', 'private, no-store');
     const fileExtension = path.extname(filename).replace(/^\./, '').toLowerCase();
     const rawRequested = ['1', 'true', 'source', 'raw'].includes(
       String(req.query?.raw || req.query?.orientation || '').trim().toLowerCase()
     );
     const savedOrientation = sessionsStore.getPrintPartOrientation({ shop: auth.shop, sku });
     const orientationStatus = getOrientationFileStatus(savedOrientation, download.file);
+    if (download.previewFile) {
+      const source = fs.readFileSync(download.previewFile);
+      const oriented = fileExtension !== 'form' && !rawRequested && orientationStatus === 'current';
+      const buffer = oriented ? transformStlBufferOrientation(source, savedOrientation.orientation) : source;
+      res.setHeader('Content-Type', 'model/stl');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename.replace(/\.form$/i, '.stl')}"`);
+      res.setHeader('Content-Length', buffer.length);
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('X-Drive-File-Id', String(download.file.id));
+      res.setHeader('X-Print-Preview', 'base-mesh');
+      res.setHeader('X-Print-Orientation-Applied', String(oriented));
+      return res.send(buffer);
+    }
     const contentType = download.response.headers.get('content-type') || 'application/octet-stream';
     const contentLength = download.response.headers.get('content-length') || download.file?.size || '';
 
@@ -6087,6 +6160,13 @@ router.get('/api/print-queue/preform-builds/:buildId/:artifact/download', async 
 
     const buildId = String(req.params.buildId || '').trim();
     const artifact = String(req.params.artifact || '').trim().toLowerCase();
+    const saved = sessionsStore.getPreformProjectForArtifact({ shop: auth.shop, buildId });
+    if (saved) {
+      if (artifact === 'manifest') return res.json(saved.manifest);
+      return res.status(409).json({ success: false,
+        error: 'This project is held for review. Download released builds from its review page.',
+        reviewUrl: `/print_build.html?project=${encodeURIComponent(saved.id)}` });
+    }
 
     if (artifact === 'zip') {
       const artifacts = getExistingPreformBuildArtifacts(buildId);
@@ -6159,8 +6239,9 @@ router.get('/api/print-queue/preform-builds/:buildId/:artifact/download', async 
 });
 
 router.post('/api/print-queue/preform-build', async (req, res) => {
+  let auth = null;
   try {
-    const auth = resolveAuthenticatedRequest(req, res, { requireUser: true });
+    auth = resolveAuthenticatedRequest(req, res, { requireUser: true });
     if (!auth) return;
 
     const queueKey = getPrintQueueKeyFromRequest(req);
@@ -6175,11 +6256,12 @@ router.post('/api/print-queue/preform-build', async (req, res) => {
       shop: auth.shop,
       queueKey,
     });
-    const needsPrintedItems = queueItems.filter((item) => item.stageKey === DEFAULT_PRINT_QUEUE_STAGE);
+    const reservations = sessionsStore.getPrintBuildReservations({ shop: auth.shop });
+    const needsPrintedItems = queueItems.filter((item) => item.stageKey === DEFAULT_PRINT_QUEUE_STAGE && !reservations[item.id]);
     if (!needsPrintedItems.length) {
       return res.status(400).json({
         success: false,
-        error: 'No jobs are currently in Needs Printed',
+        error: 'No unallocated jobs are in Needs Printed. Review your saved builds to top them up.',
       });
     }
 
@@ -6190,38 +6272,31 @@ router.post('/api/print-queue/preform-build', async (req, res) => {
       settings: printQueueSettings,
     });
     if (orientationRequired.length > 0) {
+      const flagged = sessionsStore.flagPrintOrientationRequests({
+        shop: auth.shop, requirements: orientationRequired, requestedBy: auth.userId,
+      });
       return res.status(409).json({
         success: false,
         code: 'PRINT_ORIENTATION_REQUIRED',
-        error: 'Every STL must be manually oriented before preparing a PreForm build.',
-        orientationRequired,
+        error: 'Urgent model orientations are required before preparing this build.',
+        orientationRequired: flagged,
       });
     }
 
-    const orientationSkus = Array.from(new Set(needsPrintedItems.flatMap(collectPrintQueueSkus)));
+    const orientationSkus = getPrintQueueOrientationKeys(needsPrintedItems);
     printQueueSettings.partOrientations = sessionsStore.getPrintPartOrientationsForSkus({
       shop: auth.shop,
       skus: orientationSkus,
     });
     const buildResult = await preparePreformBuildFromQueueItems(needsPrintedItems, printQueueSettings);
+    const project = savePreparedPreformProject({
+      store: sessionsStore, shop: auth.shop, userId: auth.userId, items: needsPrintedItems, buildResult,
+    });
+    buildResult.savedProject = project;
     const movedItemIds = [];
     const hasBuildIssues = Boolean(buildResult.hasBuildIssues)
       || Number(buildResult.manifest?.missingFiles?.length || 0) > 0
       || Number(buildResult.manifest?.skippedCustomItems?.length || 0) > 0;
-
-    if (buildResult.preform?.formFilePath && req.body?.moveToInBuild !== false && !hasBuildIssues) {
-      const queueItemIds = Array.isArray(buildResult.manifest?.queueItemIds)
-        ? buildResult.manifest.queueItemIds
-        : [];
-      queueItemIds.forEach((id) => {
-        const updatedItem = sessionsStore.updatePrintQueueItemStage({
-          shop: auth.shop,
-          id: Number(id),
-          stageKey: 'in_build',
-        });
-        if (updatedItem) movedItemIds.push(updatedItem.id);
-      });
-    }
 
     return res.json({
       success: true,
@@ -6233,10 +6308,22 @@ router.post('/api/print-queue/preform-build', async (req, res) => {
       partialBuild: Boolean(buildResult.partialBuild),
       downloads: getPreformBuildDownloads(buildResult),
       movedItemIds,
+      project: project ? serializePreformProject(project) : null,
     });
   } catch (err) {
     console.error('Error in /api/print-queue/preform-build:', err);
-    return res.status(500).json({
+    if (err.code === 'PRINT_ORIENTATION_REQUIRED' && auth) {
+      const flagged = sessionsStore.flagPrintOrientationRequests({
+        shop: auth.shop, requirements: err.orientationRequired || [], requestedBy: auth.userId,
+      });
+      return res.status(409).json({
+        success: false,
+        code: err.code,
+        error: err.message,
+        orientationRequired: flagged,
+      });
+    }
+    return res.status(err.status === 409 ? 409 : 500).json({
       success: false,
       error: err.message || 'Server error',
     });
@@ -6276,7 +6363,7 @@ router.post('/api/print-queue/:id/quantity', async (req, res) => {
     });
   } catch (err) {
     console.error('Error in /api/print-queue/:id/quantity:', err);
-    return res.status(500).json({
+    return res.status(err.status || 500).json({
       success: false,
       error: err.message || 'Server error',
     });
@@ -6334,7 +6421,7 @@ router.post('/api/print-queue/:id/stage', async (req, res) => {
     });
   } catch (err) {
     console.error('Error in /api/print-queue/:id/stage:', err);
-    return res.status(500).json({
+    return res.status(err.status || 500).json({
       success: false,
       error: err.message || 'Server error',
     });
@@ -6373,7 +6460,7 @@ router.delete('/api/print-queue/:id', async (req, res) => {
     });
   } catch (err) {
     console.error('Error in DELETE /api/print-queue/:id:', err);
-    return res.status(500).json({
+    return res.status(err.status || 500).json({
       success: false,
       error: err.message || 'Server error',
     });
@@ -8319,5 +8406,11 @@ router.get('/track/:token', (req, res) => {
   res.sendFile(path.join(__dirname, '..', 'frontend/public', 'order_tracker.html'));
 });
 
+
+router.use(createPreformProjectRouter({
+  store: sessionsStore, resolveAuth: resolveAuthenticatedRequest,
+  fetchSheet: fetchPickListSheet, buildCatalog: buildPrintCatalogFromSheet,
+  service: { updateSavedPreformProject, getPrintQueueOrientationKeys, getPendingPreformProjectParts, getPreformProjectRecoveryStatus },
+}));
 
 module.exports = router;

@@ -4,6 +4,8 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const { createOrderSummaryStore } = require('./orderPageSummaryService');
+const { createPrintOrientationRequestStore } = require('./printOrientationRequests');
+const { createPreformProjectStore } = require('./preformProjects');
 
 function resolveSessionDbPath() {
   const configuredPath = String(process.env.SESSION_DB || '').trim();
@@ -22,6 +24,8 @@ if (!fs.existsSync(path.dirname(dbPath))) {
 
 // Open database
 const db = new Database(dbPath);
+const printOrientationRequestStore = createPrintOrientationRequestStore(db);
+const preformProjectStore = createPreformProjectStore(db);
 console.log('Better-SQLite3 DB connected at', dbPath);
 
 function normalizePrintQueueKey(value) {
@@ -1003,11 +1007,13 @@ function buildPrintQueueItemRecord(row) {
 }
 
 function normalizePrintQueueSettings(row) {
+  const extensions = String(row?.stlExtensions || 'form,stl,3mf').split(',')
+    .map((ext) => ext.trim().replace(/^\./, '').toLowerCase()).filter(Boolean);
   return {
     driveFolderIds: safeJsonParse(row?.driveFolderIdsJson || '[]', [])
       .map((folderId) => String(folderId || '').trim())
       .filter(Boolean),
-    stlExtensions: String(row?.stlExtensions || 'stl,3mf').trim() || 'stl,3mf',
+    stlExtensions: [...new Set([...extensions, 'form'])].join(','),
     updatedBy: String(row?.updatedBy || '').trim(),
     updatedAt: row?.updatedAt || null,
   };
@@ -1251,6 +1257,8 @@ function addKnownUsersFromColumn(users, { table, column, shop = null } = {}) {
 }
 
 module.exports = {
+  ...printOrientationRequestStore,
+  ...preformProjectStore,
   /**
    * Save session for a shop
    * @param {string} shop 
@@ -2709,7 +2717,7 @@ module.exports = {
     return normalizePrintQueueSettings(row);
   },
 
-  updatePrintQueueSettings({ shop, driveFolderIds = [], stlExtensions = 'stl,3mf', updatedBy = null } = {}) {
+  updatePrintQueueSettings({ shop, driveFolderIds = [], stlExtensions = 'form,stl,3mf', updatedBy = null } = {}) {
     const normalizedShop = String(shop || '').trim();
     if (!normalizedShop) {
       return normalizePrintQueueSettings(null);
@@ -2718,11 +2726,11 @@ module.exports = {
     const normalizedFolderIds = Array.from(new Set((Array.isArray(driveFolderIds) ? driveFolderIds : [])
       .map((folderId) => String(folderId || '').trim())
       .filter(Boolean)));
-    const normalizedExtensions = String(stlExtensions || 'stl,3mf')
+    const normalizedExtensions = String(stlExtensions || 'form,stl,3mf')
       .split(',')
       .map((extension) => extension.trim().replace(/^\./, '').toLowerCase())
       .filter(Boolean)
-      .join(',') || 'stl,3mf';
+      .join(',') || 'form,stl,3mf';
     const nowIso = new Date().toISOString();
 
     db.prepare(`
@@ -3305,6 +3313,7 @@ module.exports = {
   },
 
   updatePrintQueueItemStage({ shop, id, stageKey }) {
+    preformProjectStore.assertPrintQueueItemUnreserved({ shop, id });
     const normalizedShop = String(shop || '').trim();
     const normalizedId = Number(id);
     const normalizedStageKey = String(stageKey || '').trim().toLowerCase();
@@ -3341,6 +3350,7 @@ module.exports = {
   },
 
   updatePrintQueueItemQuantity({ shop, id, quantity }) {
+    preformProjectStore.assertPrintQueueItemUnreserved({ shop, id });
     const normalizedShop = String(shop || '').trim();
     const normalizedId = Number(id);
     const safeQuantity = Math.max(1, Math.floor(Number(quantity) || 0));
@@ -3459,6 +3469,7 @@ module.exports = {
   },
 
   removePrintQueueItem({ shop, id, removedBy = null, removedAt = null } = {}) {
+    preformProjectStore.assertPrintQueueItemUnreserved({ shop, id });
     const normalizedShop = String(shop || '').trim();
     const normalizedId = Number(id);
     if (!normalizedShop || !Number.isInteger(normalizedId) || normalizedId <= 0) {

@@ -26,11 +26,11 @@
         <a href="/awaiting_parts.html" class="pick-list-link">Awaiting Parts Queue</a>
         <a href="/putting_away.html" class="pick-list-link">Part Explorer</a>
       </nav>
-      <h1>Print Config</h1>
-      <p>Configure where print queue tools find SKU-named STL and 3MF files.</p>
+      <h1 id="printConfigPageTitle">Print Config</h1>
+      <p id="printConfigPageDescription">Configure where print queue tools find SKU-named STL and 3MF files.</p>
     </header>
 
-    <section class="print-queue-controls">
+    <section id="printConfigSourceControls" class="print-queue-controls">
       <div>
         <p class="print-queue-eyebrow">STL / 3MF Source</p>
         <p id="printSettingsStatus" class="print-queue-muted">Loading print settings...</p>
@@ -41,11 +41,28 @@
       <p id="printSettingsMessage" class="print-queue-status" data-type="info">Ready.</p>
     </section>
 
-    <section class="print-queue-panel print-config-panel">
+    <section id="printUrgentOrientationPanel" class="print-queue-panel print-orientation-urgent" hidden aria-labelledby="printUrgentOrientationTitle">
+      <span class="print-orientation-urgent__badge">Urgent</span>
+      <h2 id="printUrgentOrientationTitle" class="pick-list-section-title">STLs waiting for orientation</h2>
+      <p id="printUrgentOrientationProgress" aria-live="polite"></p>
+      <p id="printUrgentOrientationMessage" role="status"></p>
+      <ol id="printOrientationWalkthroughSteps" class="print-orientation-steps" hidden>
+        <li>Drag to rotate the model. Scroll to zoom.</li>
+        <li>Click the face that should point down. Check the highlighted face and new pose.</li>
+        <li>Choose <strong>Save &amp; next</strong> to save the orientation and open the next flagged file.</li>
+      </ol>
+      <div class="print-orientation-actions">
+        <button id="printOrientationStartBtn" type="button">Start orientation walkthrough</button>
+        <button id="printOrientationRefreshBtn" type="button">Refresh urgent list</button>
+        <a id="printOrientationReturnBtn" class="print-queue-status-action" href="/print_queue.html?orientationReady=1" hidden>Back to Prepare SLS Builds</a>
+      </div>
+    </section>
+
+    <section id="printConfigSourcePanel" class="print-queue-panel print-config-panel">
       <div class="print-queue-panel__head">
         <div>
           <h2 class="pick-list-section-title">Google Drive Model Folder</h2>
-          <p>Used by Print Queue and FDM Print Queue. Files can be named exactly like the SKU, or include the SKU in the filename for 3MF files.</p>
+          <p>Used by Print Queue and FDM Print Queue. Name files after the SKU. Matching FORM files are preferred, followed by 3MF and STL.</p>
         </div>
       </div>
       <form id="printSettingsForm" class="print-settings-form">
@@ -55,8 +72,9 @@
         </label>
         <label>
           <span>File types</span>
-          <input id="printStlExtensions" type="text" autocomplete="off" value="stl,3mf" />
+          <input id="printStlExtensions" type="text" autocomplete="off" value="form,stl,3mf" />
         </label>
+        <p>Matching FORM files take priority and retain textures and PreForm edits. Use one part per file, or name the intended model to match its SKU.</p>
         <button type="submit">Save Model Source</button>
       </form>
     </section>
@@ -64,8 +82,8 @@
     <section class="print-queue-panel print-config-panel print-orientation-panel">
       <div class="print-queue-panel__head">
         <div>
-          <h2 class="pick-list-section-title">Part Orientation Library</h2>
-          <p>Select the face that should point down. The saved orientation is reused when PreForm builds are prepared.</p>
+          <h2 id="printOrientationTitle" class="pick-list-section-title">Part Orientation Library</h2>
+          <p>For STL and 3MF files, select the face that should point down and save it. FORM files use their embedded orientation automatically.</p>
         </div>
       </div>
       <form id="printOrientationLookupForm" class="print-settings-form print-orientation-form">
@@ -73,7 +91,7 @@
           <span>SKU</span>
           <input id="printOrientationSku" type="text" autocomplete="off" autocapitalize="characters" placeholder="ABC-123" />
         </label>
-        <button type="submit">Load STL</button>
+        <button type="submit">Load Model</button>
       </form>
       <div id="printOrientationWorkspace" class="print-orientation-workspace" hidden>
         <div class="print-orientation-viewer">
@@ -85,7 +103,9 @@
           <div class="print-orientation-actions">
             <button id="printOrientationResetBtn" type="button">Reset View</button>
             <button id="printOrientationSaveBtn" type="button" disabled>Save Orientation</button>
+            <button id="printOrientationSkipBtn" type="button" hidden>Do this later</button>
           </div>
+          <div id="printOrientationWalkthroughList" class="print-orientation-list" hidden></div>
           <div id="printOrientationSavedList" class="print-orientation-list"></div>
         </div>
       </div>

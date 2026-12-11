@@ -1,0 +1,169 @@
+const FULL_HEIGHT_RATIO = 0.9;
+const MIN_PACKING_DENSITY = 0.2;
+const IDEAL_PACKING_DENSITY = 0.3;
+
+function getBuildReadiness(build) {
+  const heightRatio = Number(build.heightRatio) || 0;
+  const density = Number(build.massPackingDensity ?? build.buildDensity) || 0;
+  return {
+    heightRatio, density,
+    minimumHeightRatio: FULL_HEIGHT_RATIO,
+    minimumDensity: MIN_PACKING_DENSITY,
+    idealDensity: IDEAL_PACKING_DENSITY,
+    eligible: heightRatio >= FULL_HEIGHT_RATIO && density >= MIN_PACKING_DENSITY,
+  };
+}
+
+function getReleasedQueueItemIds(manifest) {
+  const pending = new Set();
+  const released = new Set();
+  for (const build of manifest.preformBuilds || []) {
+    for (const part of build.parts || []) {
+      for (const id of part.queueItemIds || []) (build.releasedAt ? released : pending).add(Number(id));
+    }
+  }
+  for (const issue of [...(manifest.missingFiles || []), ...(manifest.skippedCustomItems || [])]) {
+    let ids = issue.queueItemIds;
+    if (!Array.isArray(ids)) {
+      const sku = String(issue.sku || '').trim().toUpperCase();
+      const sources = manifest.sourceQueueItems || [];
+      ids = sources.filter((item) => sku
+        ? [item, ...(item.childItems || [])].some((part) => String(part.sku || '').trim().toUpperCase() === sku)
+        : item.sourceType === 'custom' && (issue.customFileUrl
+          ? item.customFileUrl === issue.customFileUrl
+          : Boolean(issue.title) && [item.title, item.customFileName].includes(issue.title))).map((item) => item.id);
+      // Older warnings without source metadata cannot prove a queue card is
+      // complete. They still do not prevent exporting the available builds.
+      if (!ids.length && (!sources.length || (!sku && !issue.title && !issue.customFileUrl))) ids = [...released];
+    }
+    ids.forEach((id) => pending.add(Number(id)));
+  }
+  return [...released].filter((id) => !pending.has(id));
+}
+
+function summarizeProject(manifest) {
+  const builds = (manifest.preformBuilds || []).map((build, index) => ({
+    key: build.buildId,
+    index: index + 1,
+    state: build.releasedAt ? 'released' : (getBuildReadiness(build).eligible ? 'ready' : 'open'),
+    readiness: getBuildReadiness(build),
+    count: build.importedCount,
+  }));
+  return { builds, hasIssues: Boolean(manifest.missingFiles?.length || manifest.skippedCustomItems?.length) };
+}
+
+function projectError(message, status = 409) {
+  const error = new Error(message);
+  error.status = status;
+  return error;
+}
+
+function createPreformProjectStore(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS preform_projects (
+      id TEXT NOT NULL, shop TEXT NOT NULL, revision INTEGER NOT NULL,
+      manifestJson TEXT NOT NULL, summaryJson TEXT NOT NULL,
+      status TEXT NOT NULL, createdBy TEXT, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL,
+      PRIMARY KEY (shop, id)
+    );
+    CREATE TABLE IF NOT EXISTS preform_project_items (
+      shop TEXT NOT NULL, queueItemId INTEGER NOT NULL, projectId TEXT NOT NULL,
+      PRIMARY KEY (shop, queueItemId)
+    );
+    CREATE TABLE IF NOT EXISTS preform_project_artifacts (
+      shop TEXT NOT NULL, buildId TEXT NOT NULL, projectId TEXT NOT NULL,
+      PRIMARY KEY (shop, buildId)
+    );
+    CREATE INDEX IF NOT EXISTS idx_preform_projects_shop_status ON preform_projects (shop, status, updatedAt);
+  `);
+  const read = (shop, id) => {
+    const row = db.prepare('SELECT * FROM preform_projects WHERE shop = ? AND id = ?').get(shop, id);
+    return row ? { id: row.id, revision: row.revision, createdAt: row.createdAt, updatedAt: row.updatedAt, manifest: JSON.parse(row.manifestJson) } : null;
+  };
+  const getReservation = ({ shop, id }) => db.prepare('SELECT projectId FROM preform_project_items WHERE shop = ? AND queueItemId = ?').get(shop, Number(id)) || null;
+  const guard = (args) => {
+    const reservation = getReservation(args);
+    if (reservation) throw projectError(`This queue card is saved in build ${reservation.projectId}. Review that build before changing the card.`);
+  };
+
+  return {
+    getPreformProject({ shop, id }) { return read(shop, id); },
+    getPreformProjectForArtifact({ shop, buildId }) {
+      const row = db.prepare('SELECT projectId FROM preform_project_artifacts WHERE shop = ? AND buildId = ?').get(shop, buildId);
+      return row ? read(shop, row.projectId) : null;
+    },
+    getPrintBuildReservation: getReservation,
+    assertPrintQueueItemUnreserved: guard,
+    getPrintBuildReservations({ shop }) {
+      return Object.fromEntries(db.prepare('SELECT queueItemId, projectId FROM preform_project_items WHERE shop = ?').all(shop)
+        .map((row) => [row.queueItemId, { projectId: row.projectId }]));
+    },
+    listPreformProjects({ shop }) {
+      return db.prepare(`SELECT id, revision, createdAt, updatedAt, summaryJson FROM preform_projects
+        WHERE shop = ? AND (status != 'released' OR id IN (
+          SELECT id FROM preform_projects WHERE shop = ? AND status = 'released' ORDER BY updatedAt DESC LIMIT 25
+        )) ORDER BY status = 'released', updatedAt DESC`).all(shop, shop).map((row) => ({
+          id: row.id, revision: row.revision, createdAt: row.createdAt, updatedAt: row.updatedAt, ...JSON.parse(row.summaryJson),
+        }));
+    },
+    savePreformProjectRecord({ shop, id, manifest, expectedRevision = null, createdBy = null }) {
+      return db.transaction(() => {
+        const existing = read(shop, id);
+        if (expectedRevision == null ? Boolean(existing) : !existing || existing.revision !== expectedRevision) {
+          throw projectError('This saved build changed in another session. Refresh it before trying again.');
+        }
+        const now = new Date().toISOString();
+        const revision = (existing?.revision || 0) + 1;
+        for (const build of manifest.preformBuilds || []) {
+          if (build.releasedAt && !getBuildReadiness(build).eligible) {
+            throw projectError('Only complete builds meeting the height and density requirements can be released.');
+          }
+        }
+        const sourceItems = manifest.sourceQueueItems || [];
+        const previouslyReleased = new Set(existing ? [
+          ...(existing.manifest.releasedQueueItemIds || []), ...getReleasedQueueItemIds(existing.manifest),
+        ] : []);
+        const releasedNow = getReleasedQueueItemIds(manifest);
+        for (const item of sourceItems) {
+          const row = db.prepare('SELECT stageKey, removedAt, sku, quantity, childItemsJson FROM print_queue_items WHERE shop = ? AND id = ?').get(shop, Number(item.id));
+          const reservation = getReservation({ shop, id: item.id });
+          const wasReleased = previouslyReleased.has(Number(item.id));
+          if (!wasReleased && reservation && reservation.projectId !== id) throw projectError('Some queue items are already saved in another build. Refresh the queue.');
+          if (!wasReleased && (!row || row.removedAt || row.stageKey !== 'needs_printed')) {
+            throw projectError('A source queue card changed while the build was being prepared. Refresh the queue.');
+          }
+          const signature = (sku, quantity, children) => JSON.stringify({
+            sku: String(sku || ''), quantity: Number(quantity),
+            children: (children || []).map((child) => ({ sku: child.sku, quantity: Number(child.quantity) })),
+          });
+          if (!wasReleased && signature(row.sku, row.quantity, JSON.parse(row.childItemsJson || '[]'))
+            !== signature(item.sku, item.quantity, item.childItems || [])) {
+            throw projectError('Queue quantities changed during preparation. Refresh and prepare the build again.');
+          }
+          if (!wasReleased) db.prepare('INSERT OR IGNORE INTO preform_project_items (shop, queueItemId, projectId) VALUES (?, ?, ?)').run(shop, Number(item.id), id);
+        }
+        // Repacking resets scene approvals, while source queue cards that were
+        // already released stay in their current production stage. Keep this
+        // history across subsequent reviews, top-ups and repacks.
+        manifest.releasedQueueItemIds = [...new Set([...previouslyReleased, ...releasedNow])];
+        const summary = summarizeProject(manifest);
+        const status = !summary.hasIssues && summary.builds.length && summary.builds.every((build) => build.state === 'released') ? 'released' : 'open';
+        db.prepare(`INSERT INTO preform_projects (shop, id, revision, manifestJson, summaryJson, status, createdBy, createdAt, updatedAt)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(shop, id) DO UPDATE SET revision = excluded.revision, manifestJson = excluded.manifestJson,
+            summaryJson = excluded.summaryJson, status = excluded.status, updatedAt = excluded.updatedAt`)
+          .run(shop, id, revision, JSON.stringify(manifest), JSON.stringify(summary), status, createdBy, existing?.createdAt || now, now);
+        db.prepare('INSERT OR IGNORE INTO preform_project_artifacts (shop, buildId, projectId) VALUES (?, ?, ?)').run(shop, manifest.buildId, id);
+        for (const queueItemId of releasedNow) {
+          if (previouslyReleased.has(queueItemId)) continue;
+          db.prepare(`UPDATE print_queue_items SET stageKey = 'in_build', updatedAt = ?, completedAt = NULL
+            WHERE shop = ? AND id = ? AND stageKey = 'needs_printed' AND removedAt IS NULL`).run(now, shop, queueItemId);
+          db.prepare('DELETE FROM preform_project_items WHERE shop = ? AND queueItemId = ? AND projectId = ?').run(shop, queueItemId, id);
+        }
+        return read(shop, id);
+      })();
+    },
+  };
+}
+
+module.exports = { createPreformProjectStore, getBuildReadiness, getReleasedQueueItemIds, summarizeProject, projectError };

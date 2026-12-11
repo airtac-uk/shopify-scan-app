@@ -36,6 +36,7 @@ const protectedEmployeePages = new Set([
   '/print_queue.html',
   '/fdm_print_queue.html',
   '/print_config.html',
+  '/print_build.html',
 ]);
 
 function isAuthenticatedPageRequest(req) {

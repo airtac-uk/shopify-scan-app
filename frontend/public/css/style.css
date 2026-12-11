@@ -13081,3 +13081,105 @@ html.theme-light .hyp-queue-card .hyp-b2b-detail {
     border-right: 0;
   }
 }
+
+.print-orientation-urgent {
+  margin: 16px 0;
+  padding: 16px 18px;
+  border-color: #cc6b43;
+  border-left: 4px solid #ed8b59;
+}
+.print-orientation-urgent__badge {
+  display: inline-block;
+  margin-bottom: 8px;
+  padding: 3px 8px;
+  border-radius: 4px;
+  background: #913b21;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+.print-orientation-urgent h2 { margin-top: 0; }
+.print-orientation-urgent details { margin-top: 12px; }
+.print-orientation-urgent summary { cursor: pointer; font-weight: 700; }
+.print-orientation-urgent__files {
+  display: grid;
+  gap: 8px;
+  padding-left: 20px;
+}
+.print-orientation-urgent__files li,
+#printOrientationTitle,
+#printOrientationMeta { overflow-wrap: anywhere; }
+.print-orientation-urgent__files a { color: inherit; }
+.print-orientation-steps { padding-left: 22px; line-height: 1.6; }
+#printOrientationWalkthroughList { max-height: 360px; overflow-y: auto; }
+.print-orientation-saved[aria-current="step"] { border-color: #ed8b59; }
+.print-orientation-urgent[data-complete="true"] { border-color: #47a87b; }
+.print-orientation-urgent[data-complete="true"] .print-orientation-urgent__badge { background: #246744; }
+#printUrgentOrientationMessage[data-type="error"] { color: #ff7b72; }
+html.theme-light #printUrgentOrientationMessage[data-type="error"] { color: #a42720; }
+.print-queue-page [hidden] { display: none !important; }
+.print-orientation-urgent .print-orientation-actions { align-items: center; }
+.print-orientation-saved:disabled { opacity: .6; cursor: wait; }
+.print-orientation-saved { min-width: 0; overflow-wrap: anywhere; }
+
+.print-saved-builds { margin: 16px 0; padding: 16px 18px; }
+.print-saved-build-row { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 12px 0; border-top: 1px solid #2b3644; }
+.print-saved-build-row p { margin: 5px 0 0; font-size: 13px; }
+.print-saved-build-row .print-build-recovery-notice { color: #efbc68; font-weight: 600; }
+html.theme-light .print-saved-build-row .print-build-recovery-notice { color: #835400; }
+#buildIssues[data-recovered="true"] { border-color: #d8a354; }
+.print-build-reservation { font-size: 13px; font-weight: 700; }
+.print-build-reservation a { color: #f0bc76; }
+.print-build-selectors { display: flex; flex-wrap: wrap; gap: 12px; }
+.print-build-selectors label { display: grid; gap: 5px; min-width: 240px; }
+.print-build-selectors select { width: 100%; padding: 9px; border-radius: 6px; }
+.print-build-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin: 16px 0; }
+.print-build-metrics .print-queue-stat { display: grid; gap: 7px; padding: 14px; }
+.print-build-metrics strong { font-size: 23px; }
+.print-build-metrics small { font-size: 12px; }
+.print-build-columns { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(300px, 1fr); gap: 16px; }
+.print-build-columns > section { min-width: 0; padding: 16px; }
+.print-build-columns h2 { margin-top: 0; }
+.print-build-viewer { position: relative; background: #101820; border: 1px solid #2b3644; border-radius: 8px; overflow: hidden; }
+#buildCanvas { width: 100%; height: 520px; display: block; }
+#buildViewerStatus { position: absolute; left: 8px; right: 8px; bottom: 8px; background: #101820dd; color: #dbeafe; padding: 6px; margin: 0; font-size: 12px; }
+.print-build-release-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0; }
+.print-build-layout button { width: auto; margin: 0; padding: 9px 12px; font-size: 13px; border-radius: 7px; background: #2a7dff; }
+.print-build-layout button:disabled { opacity: .45; cursor: not-allowed; }
+.print-build-parts { width: 100%; border-collapse: collapse; font-size: 13px; }
+.print-build-parts th, .print-build-parts td { padding: 9px 5px; border-bottom: 1px solid #2b3644; text-align: left; overflow-wrap: anywhere; }
+.print-build-parts small { display: block; margin-top: 4px; }
+.print-build-contents-scope, .print-build-part-locations { display: flex; flex-wrap: wrap; gap: 6px; }
+.print-build-layout .print-build-contents-scope button { background: #223043; border: 1px solid #3a4c62; }
+.print-build-layout .print-build-contents-scope button[aria-pressed="true"] { background: #2a7dff; border-color: #75aaff; }
+.print-build-layout .print-build-part-locations button { padding: 5px 7px; font-size: 12px; }
+html.theme-light .print-build-contents-scope button[aria-pressed="false"] { background: #edf3fa; color: #172c41; }
+.print-build-topup > p { font-size: 13px; line-height: 1.5; }
+.print-build-topup > button { margin: 12px 0; }
+#printBuildStockSearch, #buildStockSearch { width: 100%; box-sizing: border-box; margin: 8px 0; }
+.print-build-search-results { display: grid; gap: 5px; max-height: 250px; overflow-y: auto; }
+.print-build-search-results button { display: grid; gap: 4px; text-align: left; background: #223043; border: 1px solid #3a4c62; overflow-wrap: anywhere; }
+.print-build-search-results button[aria-selected="true"] { border-color: #75aaff; }
+.print-build-cart-row { display: grid; grid-template-columns: minmax(0, 1fr) 75px auto; align-items: center; gap: 8px; margin: 8px 0; font-size: 13px; }
+.print-build-cart-row strong { overflow-wrap: anywhere; }
+.print-build-cart-row input { width: 100%; min-width: 0; box-sizing: border-box; padding: 6px; }
+.print-build-fill-choice { grid-column: 1 / -1; display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.print-build-cart-row .print-build-fill-choice input { width: auto; margin: 0; }
+.print-build-incoming { display: flex; align-items: start; gap: 8px; margin: 10px 0; font-size: 13px; }
+.print-build-incoming input { width: auto; margin: 2px 0 0; }
+.print-build-topup hr { margin: 20px 0; border: 0; border-top: 1px solid #3a4c62; }
+html.theme-light .print-build-search-results button { background: #edf3fa; color: #172c41; }
+html.theme-light .print-build-reservation a { color: #78501b; }
+@media (max-width: 900px) {
+  .print-build-columns { grid-template-columns: 1fr; }
+  .print-build-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #buildCanvas { height: 400px; }
+}
+@media (max-width: 500px) {
+  .print-build-selectors, .print-build-selectors label { width: 100%; min-width: 0; }
+  .print-build-metrics strong { font-size: 18px; }
+  .print-saved-build-row { flex-wrap: wrap; }
+  .print-build-parts { table-layout: fixed; }
+}
