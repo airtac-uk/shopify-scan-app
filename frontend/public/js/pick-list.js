@@ -4878,6 +4878,20 @@ function renderLineCards(lineItems) {
     subtitle.textContent = `${line.title || ''}${line.variantTitle ? ` - ${line.variantTitle}` : ''}`;
     header.appendChild(title);
     header.appendChild(subtitle);
+    if (line.selectedGrip && line.selectedGrip.status !== 'none') {
+      const grip = document.createElement('p');
+      const selection = line.selectedGrip;
+      if (selection.status === 'matched') {
+        grip.textContent = `Grip: ${selection.value} → ${selection.sku} x${line.quantity} (parts listed below)`;
+      } else {
+        grip.className = 'pick-variant-progress-note';
+        grip.setAttribute('role', 'alert');
+        grip.textContent = selection.status === 'missing'
+          ? `Check grip: ${selection.value} → ${selection.sku}. SKU is missing from the pick sheet; its subparts could not be loaded.`
+          : `Check grip: ${selection.value}. ${selection.status === 'ambiguous' ? 'More than one grip SKU matches' : 'No reliable grip SKU match'}; pick the grip and its subparts manually.`;
+      }
+      header.appendChild(grip);
+    }
     if (bundleGroupId) {
       const bundleMeta = document.createElement('p');
       bundleMeta.className = 'pick-list-card-bundle-meta';

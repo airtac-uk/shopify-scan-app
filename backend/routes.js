@@ -2493,6 +2493,10 @@ function buildCurrentOrderLineItems(edges = []) {
         quantity,
         variantId: String(node.variant?.id || '').trim(),
         variantTitle: node.variantTitle || '',
+        selectedOptions: (node.variant?.selectedOptions || []).map((option) => ({
+          name: String(option.name || '').trim(),
+          value: String(option.value || '').trim(),
+        })),
         productId: node.product?.id || node.variant?.product?.id || '',
         upc: node.variant?.barcode || '',
         imageUrl: image.url,
@@ -4275,6 +4279,10 @@ function getPickListOrderQuery({ includeBundleGroup, includePurchasingEntity = f
                     variant {
                       id
                       barcode
+                      selectedOptions {
+                        name
+                        value
+                      }
                       product {
                         id
                         ${includeProductImages ? `

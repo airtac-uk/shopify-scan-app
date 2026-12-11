@@ -93,8 +93,11 @@ function createOrderSummaryStore(db) {
       `).get({ shop, staff: String(staff || '').trim(), start: day.start, end: day.end });
 
       const qc = db.prepare(`
-        SELECT COUNT(DISTINCT orderId) AS checkedToday FROM order_tracker_events
-        WHERE shop = ? AND stageKey IN ('passed_qc', 'rebuild') AND createdAt >= ? AND createdAt < ?
+        SELECT
+          COUNT(DISTINCT CASE WHEN stageKey IN ('passed_qc', 'rebuild') THEN orderId END) AS checkedToday,
+          COUNT(DISTINCT CASE WHEN stageKey = 'quality_check' THEN orderId END) AS waitingQcToday
+        FROM order_tracker_events
+        WHERE shop = ? AND stageKey IN ('quality_check', 'passed_qc', 'rebuild') AND createdAt >= ? AND createdAt < ?
       `).get(shop, day.start, day.end);
 
       const trackers = db.prepare(`
@@ -210,6 +213,7 @@ function mergeOrderPageSummary({ day, builds, qc, trackers }, orders, now = new 
     generatedAt: now.toISOString(), day, builds,
     orders: {
       awaitingQc: [...stages.values()].filter((stage) => stage === 'quality_check').length,
+      waitingQcToday: qc.waitingQcToday,
       qcdToday: qc.checkedToday,
       awaitingShipping: [...stages.values()].filter((stage) => stage === 'packaged').length,
       shippedToday,

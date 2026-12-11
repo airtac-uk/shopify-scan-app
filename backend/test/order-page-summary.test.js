@@ -80,11 +80,38 @@ test('QC counts distinct checked orders, including failures and later passes, fo
     ['shop-b', '5', 'passed_qc', now.toISOString()],
   ]) add.run(shop, id, stage, date);
   assert.equal(summary().qc.checkedToday, 2);
+  assert.equal(summary().qc.waitingQcToday, 1);
+});
+
+test('waiting QC today counts each order once regardless of later stages, scoped to shop and UK day', (t) => {
+  const { db, summary } = fixture(t);
+  const add = db.prepare('INSERT INTO order_tracker_events VALUES (?, ?, ?, ?)');
+  for (const [shop, id, stage, date] of [
+    ['shop-a', '1', 'quality_check', '2026-06-30T23:00:00.000Z'],
+    ['shop-a', '1', 'quality_check', '2026-07-01T12:00:00.000Z'],
+    ['shop-a', '1', 'passed_qc', '2026-07-01T13:00:00.000Z'],
+    ['shop-a', '1', 'packaged', '2026-07-01T14:00:00.000Z'],
+    ['shop-a', '2', 'quality_check', '2026-07-01T22:59:59.999Z'],
+    ['shop-a', '3', 'quality_check', '2026-06-30T22:59:59.999Z'],
+    ['shop-a', '4', 'quality_check', '2026-07-01T23:00:00.000Z'],
+    ['shop-b', '5', 'quality_check', '2026-07-01T12:00:00.000Z'],
+    ['shop-a', '6', 'building', '2026-07-01T12:00:00.000Z'],
+  ]) add.run(shop, id, stage, date);
+  const result = summary({ now: new Date('2026-07-01T15:00:00.000Z') });
+  assert.equal(result.qc.waitingQcToday, 2);
+  assert.equal(result.qc.checkedToday, 1);
+  assert.equal(mergeOrderPageSummary(result, []).orders.waitingQcToday, 2);
+  assert.equal(mergeOrderPageSummary(result, []).orders.awaitingQc, 0);
+});
+
+test('waiting QC today starts at zero when no orders have entered QC today', (t) => {
+  const { summary } = fixture(t);
+  assert.equal(mergeOrderPageSummary(summary(), []).orders.waitingQcToday, 0);
 });
 
 test('live queues merge Shopify with local actions; old shipments edited today do not count as shipped today', () => {
   const local = {
-    day: getOrderSummaryDay(now), builds: {}, qc: { checkedToday: 4 },
+    day: getOrderSummaryDay(now), builds: {}, qc: { checkedToday: 4, waitingQcToday: 6 },
     trackers: [
       { orderId: 'new-action', currentStageKey: 'packaged', updatedAt: now.toISOString() },
       { orderId: 'just-shipped', currentStageKey: 'packaged', updatedAt: now.toISOString() },
@@ -105,7 +132,7 @@ test('live queues merge Shopify with local actions; old shipments edited today d
     order('voided-label', { fulfillments: [{ status: 'CANCELLED', createdAt: now.toISOString() }] }),
     order('cancelled-remote', { tags: ['packaged'], cancelledAt: now.toISOString() }),
   ], now);
-  assert.deepEqual(result.orders, { awaitingQc: 2, qcdToday: 4, awaitingShipping: 1, shippedToday: 2 });
+  assert.deepEqual(result.orders, { awaitingQc: 2, waitingQcToday: 6, qcdToday: 4, awaitingShipping: 1, shippedToday: 2 });
 });
 
 test('Shopify loader paginates, shares concurrent reads, caches per shop/day and invalidates after actions', async () => {

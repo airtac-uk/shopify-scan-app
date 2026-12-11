@@ -1,5 +1,6 @@
 const fetch = require('node-fetch');
 const { isHypArLineItem } = require('./hypArProductionService');
+const { resolveHypGrip } = require('./hypGripService');
 
 const DEFAULT_SHEET_ID = '12rubfiCDcpz2Vb5AFxaHuXwu0b-ac6Gpu_18iu3IxRQ';
 const DEFAULT_GID = '0';
@@ -598,12 +599,6 @@ function buildPickListForOrder({ skuMap, lineItems }) {
       stackSet: new Set(),
     });
 
-    for (const [key, entry] of lineCounts.entries()) {
-      const existing = totalCounts.get(key);
-      totalCounts.set(key, { ...entry, quantity: (existing?.quantity || 0) + entry.quantity });
-    }
-
-    const grouped = mapCountsToDisplayRows({ skuMap, counts: lineCounts });
     const builderCounts = new Map();
     expandSkuRecursively({
       skuMap,
@@ -613,6 +608,23 @@ function buildPickListForOrder({ skuMap, lineItems }) {
       stackSet: new Set(),
       includeHidden: true,
     });
+    const selectedGrip = resolveHypGrip({ item, skuMap });
+    // A grip already in the receiver BOM includes its descendants, even when hidden.
+    const gripAlreadyIncluded = selectedGrip?.sku
+      && [...builderCounts.values()].some((entry) => entry.sku === selectedGrip.sku);
+    if (selectedGrip?.sku && !gripAlreadyIncluded) {
+      for (const [counts, includeHidden] of [[lineCounts, false], [builderCounts, true]]) {
+        expandSkuRecursively({
+          skuMap, sku: selectedGrip.sku, quantity, outCounts: counts,
+          stackSet: new Set(), includeHidden,
+        });
+      }
+    }
+    for (const [key, entry] of lineCounts.entries()) {
+      const existing = totalCounts.get(key);
+      totalCounts.set(key, { ...entry, quantity: (existing?.quantity || 0) + entry.quantity });
+    }
+    const grouped = mapCountsToDisplayRows({ skuMap, counts: lineCounts });
     const builderGrouped = mapCountsToDisplayRows({ skuMap, counts: builderCounts });
     const builderItems = [
       ...builderGrouped.mustPick,
@@ -651,6 +663,7 @@ function buildPickListForOrder({ skuMap, lineItems }) {
       orderLineId: String(item.id || '').trim(),
       variantId: String(item.variantId || '').trim(),
       isHypArReceiver: isHypArLineItem(item),
+      selectedGrip,
       title: item.title,
       variantTitle: item.variantTitle,
       sku,
@@ -713,6 +726,7 @@ function buildPickListForOrder({ skuMap, lineItems }) {
     orderLineId: line.orderLineId,
     variantId: line.variantId,
     isHypArReceiver: line.isHypArReceiver,
+    selectedGrip: line.selectedGrip,
     title: line.title,
     variantTitle: line.variantTitle,
     sku: line.sku,

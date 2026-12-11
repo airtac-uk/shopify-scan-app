@@ -38,6 +38,7 @@ async function loadSheet(rows) {
     module: { exports: {} },
     require: (name) => {
       if (name === './hypArProductionService') return { isHypArLineItem };
+      if (name === './hypGripService') return require('../hypGripService');
       if (name === 'node-fetch') return async (url) => ({
         ok: true,
         text: async () => `google.visualization.Query.setResponse(${JSON.stringify({ table })});`,

@@ -3,6 +3,7 @@
     { key: 'personalToday', group: 'builds', label: 'Your builds', detail: 'adapters / wholesale', legacy: 'personalLegacyOrders' },
     { key: 'teamToday', group: 'builds', label: 'Team builds', detail: 'adapters / wholesale', legacy: 'teamLegacyOrders' },
     { key: 'awaitingQc', group: 'orders', label: 'Awaiting QC', detail: 'orders waiting' },
+    { key: 'waitingQcToday', group: 'orders', label: 'Waiting QC today', detail: 'distinct orders marked waiting QC today, including orders that have since moved on' },
     { key: 'qcdToday', group: 'orders', label: 'QC’d today', detail: 'orders checked' },
     { key: 'awaitingShipping', group: 'orders', label: 'Packaged', detail: 'awaiting shipping' },
     { key: 'shippedToday', group: 'orders', label: 'Shipped today', detail: 'orders shipped' },
@@ -16,7 +17,7 @@
     bar.className = 'order-summary';
     bar.setAttribute('aria-label', 'Today’s order summary, UK time');
     bar.tabIndex = 0;
-    bar.title = 'Daily totals use UK time. Awaiting QC and packaged figures show current queues. Scroll sideways to see all stats on smaller screens.';
+    bar.title = 'Daily totals use UK time. Waiting QC today counts orders marked waiting QC today, even after they move on. Awaiting QC and packaged figures show current queues. Scroll sideways to see all stats on smaller screens.';
     bar.dataset.state = 'loading';
 
     const caption = document.createElement('div');
