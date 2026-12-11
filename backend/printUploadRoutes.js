@@ -4,7 +4,7 @@ const crypto = require('crypto');
 const { projectError } = require('./preformProjects');
 
 const MAX_FILE_BYTES = 100 * 1024 * 1024;
-const EXTENSIONS = ['stl', '3mf', 'form'];
+const EXTENSIONS = ['stl', '3mf', 'form', 'step', 'stp'];
 const validId = (id) => /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(String(id || ''));
 
 function createPrintUploadRouter({ store, resolveAuth, service }) {
@@ -33,7 +33,7 @@ function createPrintUploadRouter({ store, resolveAuth, service }) {
       const quantity = Number(body.quantity);
       const extension = path.extname(fileName).slice(1).toLowerCase();
       if (!validId(body.id) || !fileName || fileName.length > 255 || /[\\/\x00-\x1f\x7f]/.test(fileName) || !EXTENSIONS.includes(extension)) {
-        throw projectError('Choose an STL, 3MF or FORM file with a valid filename.', 400);
+        throw projectError('Choose an STL, 3MF, FORM, STEP or STP file with a valid filename.', 400);
       }
       if (!Number.isInteger(size) || size < 1 || size > MAX_FILE_BYTES) throw projectError('Files must be non-empty and no larger than 100 MB.', 400);
       if (!title || title.length > 200 || notes.length > 4000 || !Number.isInteger(quantity) || quantity < 1 || quantity > 1000) {
@@ -77,7 +77,7 @@ function createPrintUploadRouter({ store, resolveAuth, service }) {
           quantity: metadata.quantity, notes: metadata.notes, customFileName: metadata.fileName,
           customFileUrl: file.webViewLink || `https://drive.google.com/file/d/${encodeURIComponent(file.id)}/view`, stageKey: 'needs_printed',
         }] });
-        if (metadata.queueKey === 'sls' && path.extname(metadata.fileName).toLowerCase() !== '.form') {
+        if (metadata.queueKey === 'sls' && !['.form', '.step', '.stp'].includes(path.extname(metadata.fileName).toLowerCase())) {
           const sku = `DRIVEFILE:${Buffer.from(file.id).toString('hex').toUpperCase()}`;
           store.flagPrintOrientationRequests({ shop, requestedBy: userId, requirements: [{ sku, status: 'missing', driveFile: file }] });
         }

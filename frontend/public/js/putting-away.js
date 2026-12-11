@@ -312,7 +312,7 @@ function getCatalogSearchValues(item, field) {
     sku: [item.sku],
     type: [item.typeRaw, item.type],
     pick: [item.pickType],
-    location: [item.location],
+    location: [item.location, item.secondaryLocation],
     note: [item.note],
     title: [item.title],
   };
@@ -329,6 +329,7 @@ function getCatalogSearchValues(item, field) {
     item.type,
     item.pickType,
     item.location,
+    item.secondaryLocation,
     item.note,
     item.rsq ? `RSQ ${item.rsq}` : '',
     children > 0 ? `CHILDREN ${children}` : '',
@@ -471,6 +472,7 @@ function renderPartExplorerCatalog() {
                 ${item.rsq ? `<span>RSQ ${escapeHtml(item.rsq)}</span>` : ''}
                 ${childCount > 0 ? `<span>${escapeHtml(childCount)} child${childCount === 1 ? '' : 'ren'}</span>` : ''}
                 ${item.location ? `<span>${escapeHtml(item.location)}</span>` : ''}
+                ${item.secondaryLocation ? `<span>Secondary: ${escapeHtml(item.secondaryLocation)}</span>` : ''}
                 ${showPickLabel}
               </span>
               ${item.note ? `<span class="print-catalog-result__note">${escapeHtml(item.note)}</span>` : ''}
@@ -504,6 +506,12 @@ function renderComponentList(components) {
 
     const locationWrap = document.createElement('div');
     locationWrap.appendChild(renderLocation(component.location));
+    if (component.secondaryLocation) {
+      const secondary = document.createElement('p');
+      secondary.className = 'put-away-note';
+      secondary.textContent = `Secondary: ${component.secondaryLocation}`;
+      locationWrap.appendChild(secondary);
+    }
 
     const meta = document.createElement('div');
     meta.className = 'put-away-component__meta';
@@ -585,6 +593,23 @@ function renderScannedItems() {
     locationTitle.textContent = 'Location';
     locationPanel.appendChild(locationTitle);
     locationPanel.appendChild(renderLocation(item.location));
+    const secondaryTitle = document.createElement('p');
+    secondaryTitle.className = 'put-away-panel__label';
+    secondaryTitle.textContent = 'Secondary location';
+    const secondary = document.createElement('p');
+    secondary.className = 'put-away-note';
+    secondary.textContent = item.secondaryLocation || 'Not set';
+    const editSecondary = document.createElement('button');
+    editSecondary.type = 'button';
+    editSecondary.textContent = item.secondaryLocation ? 'Edit secondary location' : 'Add secondary location';
+    editSecondary.addEventListener('click', async () => {
+      editSecondary.disabled = true;
+      try {
+        await window.SecondaryLocations.edit(item.sku);
+      } catch (err) { setStatus(err.message, 'error'); }
+      finally { editSecondary.disabled = false; }
+    });
+    locationPanel.append(secondaryTitle, secondary, editSecondary);
 
     const notePanel = document.createElement('section');
     notePanel.className = 'put-away-panel put-away-panel--note';
@@ -609,6 +634,19 @@ function renderScannedItems() {
   updateSummary();
   setLoading(false);
 }
+
+window.addEventListener('secondary-location-updated', (event) => {
+  const { sku, location } = event.detail;
+  for (const entry of scannedItems.values()) {
+    for (const item of [entry.item, ...(entry.item.components || [])]) {
+      if (normalizeSku(item.sku) === sku) item.secondaryLocation = location;
+    }
+  }
+  for (const item of partExplorerCatalogItems) {
+    if (normalizeSku(item.sku) === sku) item.secondaryLocation = location;
+  }
+  renderScannedItems();
+});
 
 function addScannedItem(item) {
   const sku = normalizeSku(item?.sku);

@@ -135,13 +135,16 @@ function isPrintableSheetType(type, queueKey = DEFAULT_PRINT_QUEUE_KEY) {
 }
 
 function isPrintableSheetRow(row, queueKey = DEFAULT_PRINT_QUEUE_KEY) {
-  return isPrintableSheetType(row?.type || row?.pickType, queueKey);
+  const type = row?.type || row?.pickType;
+  return isPrintableSheetType(type, queueKey) || (canReworkSheetRow(row)
+    && normalizePrintQueueKey(queueKey) === (isPrintableSheetType(type, 'fdm') ? 'fdm' : 'sls'));
 }
 
 function getPrintQueueKeyForSheetRow(row) {
   const type = row?.type || row?.pickType;
   if (isPrintableSheetType(type, 'fdm')) return 'fdm';
   if (isPrintableSheetType(type, 'sls')) return 'sls';
+  if (canReworkSheetRow(row)) return 'sls';
   return '';
 }
 
@@ -198,6 +201,7 @@ function serializeSheetRow({ skuMap, sku, parentSku = '', rootSku = '', queueKey
     sku: normalizedSku,
     title: String(row?.title || '').trim(),
     typeRaw: typeRaw || 'UNKNOWN',
+    isRework: canReworkSheetRow(row),
     pickType: String(row?.pickType || '').trim().toUpperCase(),
     location: String(row?.location || '').trim(),
     note,
@@ -309,6 +313,7 @@ function buildPrintQueueItemsForCatalogSku({ skuMap, sku, quantity = null, queue
     parentSku: rootRow.parentSku,
     title: rootRow.title || rootRow.sku,
     typeRaw: rootRow.typeRaw,
+    isRework: rootRow.isRework,
     location: rootRow.location,
     quantity: rootRow.printQuantity,
     rsq: rootRow.rsq || null,
@@ -318,6 +323,7 @@ function buildPrintQueueItemsForCatalogSku({ skuMap, sku, quantity = null, queue
       parentSku: row.parentSku,
       title: row.title || row.sku,
       typeRaw: row.typeRaw,
+      isRework: row.isRework,
       location: row.location,
       quantity: row.printQuantity,
       rsq: row.rsq || null,
@@ -326,6 +332,27 @@ function buildPrintQueueItemsForCatalogSku({ skuMap, sku, quantity = null, queue
     })),
     stageKey: DEFAULT_PRINT_QUEUE_STAGE,
   }];
+}
+
+function canReworkSheetRow(row) {
+  const value = String(row?.rework ?? '').trim();
+  return /^yes$/i.test(value);
+}
+
+function isPreformQueueItemEligible(item) {
+  return !isManualCadQueueItem(item) && (!item?.isRework || (item.childItems || []).some((child) => !child.isRework));
+}
+
+function isManualCadQueueItem(item) {
+  return item?.sourceType === 'custom' && /\.(step|stp)$/i.test(String(item.customFileName || ''));
+}
+
+function applySheetReworkFlags({ items, skuMap }) {
+  const flagPart = (part) => {
+    const row = skuMap.get(normalizeSku(part.sku));
+    return { ...part, isRework: row ? canReworkSheetRow(row) : Boolean(part.isRework) };
+  };
+  return items.map((item) => ({ ...flagPart(item), childItems: (item.childItems || []).map(flagPart) }));
 }
 
 module.exports = {
@@ -343,5 +370,9 @@ module.exports = {
   getPrintQueueKeyForSheetRow,
   buildPrintCatalogFromSheet,
   buildPrintQueueItemsForCatalogSku,
+  canReworkSheetRow,
+  isPreformQueueItemEligible,
+  isManualCadQueueItem,
+  applySheetReworkFlags,
   parsePositiveInteger,
 };

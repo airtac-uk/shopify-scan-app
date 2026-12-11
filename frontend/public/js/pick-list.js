@@ -2394,6 +2394,78 @@ async function loadNewOrderQueueOrder(index) {
   renderNewOrderQueuePanel();
 }
 
+function showHypLabelsNotice({ barcode, orderNumber, hypLabels }) {
+  if (!hypLabels || (hypLabels.printStatus !== 'failed' && !hypLabels.labelCount)) return Promise.resolve(true);
+  const modal = document.getElementById('hypLabelsNotice');
+  const message = document.getElementById('hypLabelsNoticeMessage');
+  const title = document.getElementById('hypLabelsNoticeTitle');
+  const retry = document.getElementById('hypLabelsNoticeRetry');
+  const continueButton = document.getElementById('hypLabelsNoticeContinue');
+  const previousFocus = document.activeElement;
+  modal.classList.add('is-open');
+  modal.setAttribute('aria-hidden', 'false');
+  let result = hypLabels;
+  let retrying = false;
+  function render() {
+    const failed = result.printStatus === 'failed';
+    title.textContent = failed ? 'Packing label sent — DYMO needs attention' : 'Collect the HYP labels';
+    message.textContent = failed
+      ? `The packing label for ${orderNumber} was sent, but the HYP labels were not confirmed: ${result.error}. Retry only the DYMO labels below; the packing label will not be printed again.`
+      : `${result.labelCount} HYP label${result.labelCount === 1 ? '' : 's'} for ${orderNumber} sent to DYMO, with order number, colour and SKU. Please collect them with the packing label.`;
+    retry.hidden = !failed;
+    continueButton.textContent = failed ? 'Leave order here' : 'Continue';
+  }
+  render();
+  return new Promise((resolve) => {
+    function finish() {
+      if (retrying) return;
+      modal.classList.remove('is-open');
+      modal.setAttribute('aria-hidden', 'true');
+      continueButton.onclick = null;
+      retry.onclick = null;
+      modal.removeEventListener('keydown', onKeydown);
+      previousFocus?.focus();
+      resolve(result.printStatus !== 'failed');
+    }
+    function onKeydown(event) {
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); finish(); }
+      if (event.key === 'Tab') {
+        const target = event.shiftKey ? (retry.hidden ? continueButton : retry) : continueButton;
+        if (event.target === target) {
+          event.preventDefault();
+          (event.shiftKey ? continueButton : (retry.hidden ? continueButton : retry)).focus();
+        }
+      }
+    }
+    retry.onclick = async () => {
+      if (retrying) return;
+      retrying = true;
+      retry.disabled = true;
+      continueButton.disabled = true;
+      message.textContent = `Retrying DYMO labels for ${orderNumber}…`;
+      try {
+        const response = await fetch('/api/pick-list/hyp-labels/print', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ barcode }),
+        });
+        const data = await response.json();
+        if (!response.ok || !data.success) throw new Error(data.error || 'DYMO print failed');
+        result = data.hypLabels;
+      } catch (err) {
+        result = { printStatus: 'failed', error: err.message };
+      } finally {
+        retrying = false;
+        retry.disabled = false;
+        continueButton.disabled = false;
+        render();
+        (result.printStatus === 'failed' ? retry : continueButton).focus();
+      }
+    };
+    continueButton.onclick = finish;
+    modal.addEventListener('keydown', onKeydown);
+    continueButton.focus();
+  });
+}
+
 async function printCurrentPackingSlip() {
   const barcode = String(currentOrderBarcode || currentOrderNumber || '').trim();
   if (!barcode) {
@@ -2420,8 +2492,11 @@ async function printCurrentPackingSlip() {
     if (!response.ok || !data.success) {
       throw new Error(data.error || 'Failed to print packing label');
     }
-    setStatus(`Packing label sent to PrintNode for ${data.orderNumber || currentOrderNumber || barcode}.`, 'success');
-    return true;
+    const orderNumber = data.orderNumber || currentOrderNumber || barcode;
+    setStatus(`Packing label sent to PrintNode for ${orderNumber}.`, 'success');
+    const labelsConfirmed = await showHypLabelsNotice({ barcode, orderNumber, hypLabels: data.hypLabels });
+    if (!labelsConfirmed) setStatus('Packing label sent. HYP labels still need printing; use Print on the HYP-AR page to print them separately.', 'error');
+    return labelsConfirmed;
   } catch (err) {
     newOrderQueueState = {
       ...newOrderQueueState,
@@ -3372,7 +3447,7 @@ function isAnyDialogOpen() {
 
 async function saveAwaitingPartsSelection({ orderId, items, closeDialog = false } = {}) {
   const normalizedOrderId = String(orderId || currentOrderBarcode || '').trim().toUpperCase();
-  const normalizedItems = (Array.isArray(items) ? items : [])
+  let normalizedItems = (Array.isArray(items) ? items : [])
     .map((item) => ({
       sku: normalizeDisplaySku(item?.sku || item?.partSku),
       quantity: Math.max(1, Number(item?.quantity) || 1),
@@ -3388,6 +3463,18 @@ async function saveAwaitingPartsSelection({ orderId, items, closeDialog = false 
 
   setLoading(true);
   try {
+    const newRequests = normalizedItems.filter((item) => !currentAwaitingPartsSkuMap.has(item.sku));
+    if (newRequests.length && window.SecondaryLocations) {
+      const checked = await window.SecondaryLocations.checkRequests(newRequests, { orderNumber: currentOrderNumber || normalizedOrderId });
+      if (checked.cancelled) return false;
+      const found = new Set(checked.found);
+      normalizedItems = normalizedItems.filter((item) => !found.has(item.sku));
+      if (found.size && !normalizedItems.length && !currentAwaitingPartsSkuMap.size) {
+        if (closeDialog) closeAwaitingPartsDialog();
+        setStatus('Parts found in the secondary location. Continue picking the order.', 'success');
+        return true;
+      }
+    }
     const response = await fetch('/api/awaiting-parts', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -3545,6 +3632,10 @@ function createGettingLowButton(row) {
     await addGettingLowToPrintQueue(row);
   });
   return button;
+}
+
+function isReworkPickRow(row) {
+  return /^yes$/i.test(String(row?.rework || '').trim());
 }
 
 function parsePickLocation(value) {
@@ -3708,6 +3799,8 @@ function getHiddenOwnPickRowFromLineSummary(line) {
     type,
     pickType,
     typeRaw: String(ownPickRow.typeRaw || '').trim(),
+    rework: ownPickRow.rework || '',
+    secondaryLocation: ownPickRow.secondaryLocation || '',
     sectionTitle: wholesaleModeEnabled ? 'Builder Hidden Pick' : 'QC Hidden Pick',
     hiddenByShowPick: true,
   };
@@ -3739,6 +3832,8 @@ function getPickRowsFromLineSummary(line) {
         type: String(row?.type || row?.typeRaw || '').trim(),
         pickType: String(row?.pickType || row?.type || '').trim(),
         typeRaw: String(row?.typeRaw || '').trim(),
+        rework: row?.rework || '',
+        secondaryLocation: row?.secondaryLocation || '',
         sectionTitle,
       });
     });
@@ -4824,6 +4919,8 @@ function renderRows(container, rows, emptyText, sectionTitle = '', line = null) 
     if (isAwaitingParts) {
       item.classList.add('pick-list-item--awaiting-parts');
     }
+    const isRework = isReworkPickRow(row);
+    if (isRework) item.classList.add('pick-list-item--rework');
     if (isHpaTankPickRow(row)) {
       item.classList.add('pick-list-item--hpa-tank-warning');
     }
@@ -4856,8 +4953,20 @@ function renderRows(container, rows, emptyText, sectionTitle = '', line = null) 
       badge.textContent = awaitingPartsQty > 1 ? `Awaiting Parts x${awaitingPartsQty}` : 'Awaiting Parts';
       main.appendChild(badge);
     }
+    if (isRework) {
+      const badge = document.createElement('span');
+      badge.className = 'pick-list-rework-badge';
+      badge.textContent = 'REWORK';
+      main.appendChild(badge);
+    }
 
     const location = renderLocationCell(row.location);
+    if (row.secondaryLocation) {
+      const secondary = document.createElement('span');
+      secondary.className = 'pick-secondary-location';
+      secondary.textContent = `Secondary: ${row.secondaryLocation}`;
+      location.appendChild(secondary);
+    }
 
     const note = document.createElement('div');
     note.className = 'pick-list-cell pick-list-col-note pick-list-item-note';
@@ -4871,7 +4980,7 @@ function renderRows(container, rows, emptyText, sectionTitle = '', line = null) 
     const action = document.createElement('div');
     action.className = 'pick-list-cell pick-list-col-action pick-list-item-action';
     if (!qcModeEnabled) {
-      if (isPrintablePickListType(row.typeRaw || row.type)) {
+      if (isPrintablePickListType(row.typeRaw || row.type) || isRework) {
         action.appendChild(createGettingLowButton(row));
       }
       action.appendChild(createAwaitingToggleButton(row.sku));
@@ -9267,6 +9376,16 @@ function registerModalHandlers() {
     }
   });
 }
+
+window.addEventListener?.('secondary-location-updated', (event) => {
+  const { sku, location } = event.detail;
+  for (const line of lastRenderedLineItems) {
+    for (const row of [line.ownPickRow, ...(line.mustPick || []), ...(line.deskItems || []), ...(line.reviewItems || []), ...(line.builderItems || [])]) {
+      if (row && normalizeDisplaySku(row.sku) === sku) row.secondaryLocation = location;
+    }
+  }
+  if (hasRenderedPickList) renderCurrentOrderSection();
+});
 
 document.addEventListener('DOMContentLoaded', () => {
   const shopCookie = document.cookie.split('; ').find((c) => c.startsWith('shop='));

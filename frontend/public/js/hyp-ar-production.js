@@ -199,7 +199,7 @@ function updateReceiverInteractionState() {
   });
 }
 
-function showActionFeedback(message, type, { stageKey = '' } = {}) {
+function showActionFeedback(message, type, { stageKey = '', persistent = false } = {}) {
   clearTimeout(hypFeedbackTimeout);
   const feedback = document.getElementById('hypActionFeedback');
   const messageEl = document.getElementById('hypActionFeedbackMessage');
@@ -216,7 +216,7 @@ function showActionFeedback(message, type, { stageKey = '' } = {}) {
     viewButton.textContent = stage ? `View ${stage.label}` : '';
   }
   if (dismissButton) dismissButton.hidden = type === 'loading';
-  if (type === 'success') {
+  if (type === 'success' && !persistent) {
     hypFeedbackTimeout = window.setTimeout(() => { feedback.hidden = true; }, 8000);
   }
 }
@@ -967,38 +967,35 @@ async function deleteReceiver(receiverId) {
   }
 }
 
-function buildLabelMarkup(receivers) {
-  return receivers.map((receiver) => `
-    <section class="hyp-dymo-label">
-      <div class="hyp-dymo-label__code">${escapeHtml(receiver.receiverCode)}</div>
-      <div class="hyp-dymo-label__sku">${escapeHtml(receiver.sku)}</div>
-      <div class="hyp-dymo-label__order">${escapeHtml(receiver.orderNumber || receiver.orderId)}</div>
-    </section>
-  `).join('');
-}
-
-function printLabels(receivers) {
+async function printLabels(receivers) {
+  if (hypProductionLoading) return;
   const safeReceivers = (Array.isArray(receivers) ? receivers : [])
-    .filter((receiver) => receiver?.receiverCode);
+    .filter((receiver) => receiver?.id);
   if (!safeReceivers.length) {
     setStatus('No receivers available to print.', 'error');
     return;
   }
 
-  const printArea = document.getElementById('hypPrintArea');
-  if (!printArea) return;
-
-  printArea.innerHTML = buildLabelMarkup(safeReceivers);
-  document.body.classList.add('hyp-printing');
-  window.setTimeout(() => {
-    window.print();
-  }, 50);
-}
-
-function cleanupPrintArea() {
-  document.body.classList.remove('hyp-printing');
-  const printArea = document.getElementById('hypPrintArea');
-  if (printArea) printArea.innerHTML = '';
+  setLoading(true);
+  showActionFeedback('Sending HYP labels to DYMO…', 'loading');
+  try {
+    const response = await fetch('/api/hyp-ar-production/labels/print', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ receiverIds: safeReceivers.map((receiver) => Number(receiver.id)) }),
+    });
+    const data = await response.json();
+    if (!response.ok || !data.success) throw new Error(data.error || 'Failed to send HYP labels to DYMO.');
+    const message = `${data.labelCount} HYP label${data.labelCount === 1 ? '' : 's'} sent to DYMO. Please collect the labels from the printer.`;
+    setStatus(message, 'success');
+    showActionFeedback(message, 'success', { persistent: true });
+  } catch (err) {
+    const message = `DYMO labels were not confirmed: ${err.message}`;
+    setStatus(message, 'error');
+    showActionFeedback(message, 'error');
+  } finally {
+    setLoading(false);
+  }
 }
 
 function installEventHandlers() {
@@ -1111,7 +1108,6 @@ function installEventHandlers() {
   });
   board?.addEventListener('dragend', clearDragState);
 
-  window.addEventListener('afterprint', cleanupPrintArea);
 }
 
 document.addEventListener('DOMContentLoaded', () => {

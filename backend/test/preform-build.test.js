@@ -185,6 +185,7 @@ function fixture(t, { files = [file('A'), file('B')], capacity = 2, mutatePack, 
     require: (name) => {
       if (name === 'node-fetch') return fetch;
       if (name === './pickListService') return { normalizeSku: (value) => String(value || '').trim().toUpperCase() };
+      if (name === './printQueueService') return require('../printQueueService');
       if (name === './preformProjects') return require('../preformProjects');
       return require(name);
     },
@@ -707,6 +708,9 @@ function route(f, items, settings = f.settings) {
     DEFAULT_PRINT_QUEUE_KEY: 'sls', DEFAULT_PRINT_QUEUE_STAGE: 'needs_printed',
     resolveAuthenticatedRequest: () => ({ shop: 'fixture', userId: 'operator' }),
     getPrintQueueKeyFromRequest: () => 'sls',
+    fetchPickListSheet: async () => ({ skuMap: new Map() }),
+    applySheetReworkFlags: require('../printQueueService').applySheetReworkFlags,
+    isPreformQueueItemEligible: require('../printQueueService').isPreformQueueItemEligible,
     sessionsStore: {
       getActivePrintQueueItems: () => items,
       getPrintQueueSettings: () => ({ ...settings }),
@@ -911,3 +915,48 @@ test('rotation errors unrelated to scene bounds are reported without substitutin
   assert.equal(f.calls.filter((call) => call.path === '/v1/scene/model/import/').length, 1);
   assert.equal(f.scenes.size, 0);
 });
+
+test('rework parts are excluded even when a normal print job shares their SKU', async (t) => {
+  const f = fixture(t);
+  const rework = item('A', 9, { id: 2, isRework: true, childItems: [{ sku: 'B', quantity: 10, isRework: true }] });
+  assert.deepEqual(clean(f.service.getPrintQueueOrientationKeys([rework])), []);
+  const result = await f.prepare([item('A', 2), rework]);
+  assert.equal(result.manifest.queueItemCount, 1);
+  assert.equal(result.manifest.modelInstanceCount, 2);
+  assert.deepEqual(clean(result.manifest.queueItemIds), [1]);
+  assert.equal(result.manifest.parts.length, 1);
+  assert.equal(result.manifest.parts[0].quantity, 2);
+});
+
+test('mixed queue cards build only non-rework parent or component parts', async (t) => {
+  const f = fixture(t);
+  const result = await f.prepare([
+    item('A', 9, { id: 1, isRework: true, childItems: [{ sku: 'B', quantity: 1 }] }),
+    item('A', 1, { id: 2, childItems: [{ sku: 'MISSING', quantity: 10, isRework: true }] }),
+  ]);
+  assert.equal(result.manifest.modelInstanceCount, 2);
+  assert.deepEqual(clean(result.manifest.parts).map((part) => [part.sku, part.quantity]).sort(), [['A', 1], ['B', 1]]);
+  assert.deepEqual(clean(result.manifest.missingFiles), []);
+});
+
+test('a queue containing only rework needs no file lookup, orientation or PreForm calls', async (t) => {
+  const f = fixture(t);
+  const result = await f.prepare([item('MISSING', 5, { isRework: true })]);
+  assert.equal(result.manifest.queueItemCount, 0);
+  assert.equal(result.manifest.modelInstanceCount, 0);
+  assert.deepEqual(clean(result.manifest.missingFiles), []);
+  assert.equal(f.calls.length, 0);
+});
+
+for (const fileName of ['assembly.step', 'BRACKET.STP']) {
+  test(`${fileName} remains manual work and never blocks normal print jobs or requests an orientation`, async (t) => {
+    const f = fixture(t);
+    const cad = { id: 2, sourceType: 'custom', customFileName: fileName, customFileUrl: 'https://drive.google.com/file/d/cad-file/view', quantity: 10, stageKey: 'needs_printed' };
+    assert.deepEqual(clean(f.service.getPrintQueueOrientationKeys([cad])), []);
+    const result = await f.prepare([item('A', 1), cad]);
+    assert.equal(result.manifest.queueItemCount, 1); assert.equal(result.manifest.modelInstanceCount, 1);
+    assert.deepEqual(clean(result.manifest.queueItemIds), [1]);
+    assert.deepEqual(clean(result.manifest.skippedCustomItems), []);
+    assert.deepEqual(clean(result.manifest.missingFiles), []);
+  });
+}

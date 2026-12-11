@@ -211,8 +211,10 @@ function buildRowsFromTable(table) {
   const pickIdx = headers.findIndex((h) => h === 'PICK');
   const typeIdx = headers.findIndex((h) => h === 'TYPE');
   const locationIdx = headers.findIndex((h) => h === 'LOCATION');
+  const secondaryLocationIdx = headers.findIndex((h) => h === 'SECONDARYLOCATION');
   const showPickIdx = headers.findIndex((h) => h === 'SHOWPICK');
   const rsqIdx = headers.findIndex((h) => h === 'RSQ');
+  const reworkIdx = headers.findIndex((h) => h === 'REWORK');
   const titleIdx = headers.findIndex((h) => (
     h === 'TITLE'
     || h === 'NAME'
@@ -254,7 +256,9 @@ function buildRowsFromTable(table) {
       type,
       title,
       location,
+      secondaryLocation: secondaryLocationIdx >= 0 ? getCellValue(rowCells[secondaryLocationIdx]) : '',
       rsq,
+      rework: reworkIdx >= 0 ? getCellValue(rowCells[reworkIdx]) : '',
       hideOwnPickRow: showPick.toUpperCase() === 'NO',
       components: [],
       componentItems: [],
@@ -330,7 +334,7 @@ async function fetchPickListSheet({ force = false } = {}) {
 
   for (const url of fetchUrls) {
     try {
-      const response = await fetch(url);
+      const response = await fetch(force ? `${url}&_=${now}` : url);
       if (!response.ok) {
         throw new Error(`Failed to fetch Google Sheet (${response.status})`);
       }
@@ -401,6 +405,8 @@ function classifyComponent(skuMap, sku) {
       location: '',
       note: '',
       rsq: 0,
+      rework: '',
+      secondaryLocation: '',
       classification: 'review',
     };
   }
@@ -415,6 +421,8 @@ function classifyComponent(skuMap, sku) {
       location: sheetRow.location,
       note: sheetRow.note || '',
       rsq: sheetRow.rsq || 0,
+      rework: sheetRow.rework || '',
+      secondaryLocation: sheetRow.secondaryLocation || '',
       classification: 'desk',
     };
   }
@@ -427,6 +435,8 @@ function classifyComponent(skuMap, sku) {
       location: sheetRow.location,
       note: sheetRow.note || '',
       rsq: sheetRow.rsq || 0,
+      rework: sheetRow.rework || '',
+      secondaryLocation: sheetRow.secondaryLocation || '',
       classification: 'pick',
     };
   }
@@ -438,6 +448,8 @@ function classifyComponent(skuMap, sku) {
     location: sheetRow.location,
     note: sheetRow.note || '',
     rsq: sheetRow.rsq || 0,
+    rework: sheetRow.rework || '',
+    secondaryLocation: sheetRow.secondaryLocation || '',
     classification: 'review',
   };
 }
@@ -498,6 +510,8 @@ function mapCountsToDisplayRows({ skuMap, counts }) {
       typeRaw: meta.typeRaw || '',
       note,
       rsq: meta.rsq || 0,
+      rework: meta.rework || '',
+      secondaryLocation: meta.secondaryLocation || '',
       classification: meta.classification,
     };
   });
@@ -622,6 +636,8 @@ function buildPickListForOrder({ skuMap, lineItems }) {
       typeRaw: lineMeta.typeRaw || '',
       note: lineMeta.note || '',
       rsq: lineMeta.rsq || 0,
+      rework: lineMeta.rework || '',
+      secondaryLocation: lineMeta.secondaryLocation || '',
       classification: lineMeta.classification,
       hiddenByShowPick: Boolean(sheetRow?.hideOwnPickRow),
     };
@@ -743,6 +759,7 @@ function buildPutAwaySkuLookup({ skuMap, sku }) {
       type: componentRow?.type || '',
       title: componentRow?.title || '',
       location: componentRow?.location || componentMeta.location || '',
+      secondaryLocation: componentRow?.secondaryLocation || '',
       rsq: componentRow?.rsq || 0,
       note: component.note || '',
       classification: componentMeta.classification,
@@ -775,6 +792,7 @@ function buildPutAwaySkuLookup({ skuMap, sku }) {
     type: row.type || '',
     title: row.title || '',
     location: row.location || meta.location || '',
+    secondaryLocation: row.secondaryLocation || '',
     rsq: row.rsq || 0,
     note: row.note || meta.note || '',
     classification: meta.classification,
@@ -822,6 +840,7 @@ function buildPartExplorerCatalogFromSheet({ skuMap }) {
         typeRaw: type || pickType || 'UNKNOWN',
         pickType,
         location: String(row?.location || '').trim(),
+        secondaryLocation: String(row?.secondaryLocation || '').trim(),
         note: String(row?.note || '').trim(),
         rsq: Math.max(0, Math.floor(Number(row?.rsq) || 0)),
         hideOwnPickRow: Boolean(row?.hideOwnPickRow),
@@ -838,6 +857,9 @@ function buildPartExplorerCatalogFromSheet({ skuMap }) {
 }
 
 module.exports = {
+  getPickListSheetConfig: () => ({ sheetId: process.env.PICKLIST_SHEET_ID || DEFAULT_SHEET_ID,
+    sheetName: process.env.PICKLIST_SHEET_NAME || DEFAULT_SHEET_NAME, gid: process.env.PICKLIST_SHEET_GID || DEFAULT_GID }),
+  invalidatePickListSheetCache: () => { cacheExpiresAt = 0; },
   fetchPickListSheet,
   buildPickListForOrder,
   buildPutAwaySkuLookup,

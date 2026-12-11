@@ -234,9 +234,21 @@
     </div>
   </div>
 
+  <div id="hypLabelsNotice" class="pick-modal" aria-hidden="true">
+    <div class="pick-modal__panel" role="dialog" aria-modal="true" aria-labelledby="hypLabelsNoticeTitle" aria-describedby="hypLabelsNoticeMessage">
+      <h2 id="hypLabelsNoticeTitle">Collect the HYP labels</h2>
+      <p id="hypLabelsNoticeMessage" role="status" aria-live="polite"></p>
+      <div class="pick-modal-actions">
+        <button id="hypLabelsNoticeRetry" class="pick-modal-btn" type="button" hidden>Retry DYMO labels only</button>
+        <button id="hypLabelsNoticeContinue" class="pick-modal-btn pick-modal-btn--confirm" type="button">Continue</button>
+      </div>
+    </div>
+  </div>
+
   <script src="/js/auth-guard.js"></script>
   <script src="/js/employee-shell.js"></script>
   <script src="/js/order-summary.js?v=inline-20261111"></script>
-  <script src="js/pick-list.js?v=builder-auto-qc-20261130"></script>
+  <script src="js/secondary-locations.js?v=20261211"></script>
+  <script src="js/pick-list.js?v=secondary-20261211"></script>
 </body>
 </html>

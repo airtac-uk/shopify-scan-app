@@ -7,6 +7,7 @@ const { createOrderSummaryStore } = require('./orderPageSummaryService');
 const { createPrintOrientationRequestStore } = require('./printOrientationRequests');
 const { createPreformProjectStore } = require('./preformProjects');
 const { createPrintQueueUploadStore } = require('./printQueueUploads');
+const { createSecondaryLocationStore } = require('./secondaryLocations');
 
 function resolveSessionDbPath() {
   const configuredPath = String(process.env.SESSION_DB || '').trim();
@@ -28,6 +29,7 @@ const db = new Database(dbPath);
 const printOrientationRequestStore = createPrintOrientationRequestStore(db);
 const preformProjectStore = createPreformProjectStore(db);
 const printQueueUploadStore = createPrintQueueUploadStore(db);
+const secondaryLocationStore = createSecondaryLocationStore(db);
 console.log('Better-SQLite3 DB connected at', dbPath);
 
 function normalizePrintQueueKey(value) {
@@ -397,6 +399,10 @@ db.prepare(`
 const printQueueItemColumns = db.prepare(`
   PRAGMA table_info(print_queue_items)
 `).all();
+
+if (!printQueueItemColumns.some((column) => column?.name === 'isRework')) {
+  db.prepare('ALTER TABLE print_queue_items ADD COLUMN isRework INTEGER NOT NULL DEFAULT 0').run();
+}
 
 if (!printQueueItemColumns.some((column) => column?.name === 'putAwayAt')) {
   db.prepare(`
@@ -973,6 +979,7 @@ function buildPrintQueueItemRecord(row) {
     shop: String(row.shop || ''),
     queueKey: normalizePrintQueueKey(row.queueKey),
     sourceType: String(row.sourceType || ''),
+    isRework: Boolean(row.isRework),
     sku: normalizeBarcode(row.sku),
     rootSku: normalizeBarcode(row.rootSku),
     parentSku: normalizeBarcode(row.parentSku),
@@ -988,6 +995,7 @@ function buildPrintQueueItemRecord(row) {
         parentSku: normalizeBarcode(item?.parentSku),
         title: String(item?.title || item?.sku || '').trim(),
         typeRaw: String(item?.typeRaw || 'UNKNOWN').trim().toUpperCase(),
+        isRework: item?.isRework === true,
         location: String(item?.location || '').trim(),
         quantity: Math.max(1, Number(item?.quantity) || 1),
         rsq: Number(item?.rsq) > 0 ? Number(item.rsq) : null,
@@ -1259,6 +1267,7 @@ function addKnownUsersFromColumn(users, { table, column, shop = null } = {}) {
 }
 
 module.exports = {
+  ...secondaryLocationStore,
   ...printOrientationRequestStore,
   ...preformProjectStore,
   ...printQueueUploadStore,
@@ -3172,6 +3181,7 @@ module.exports = {
               parentSku: normalizeBarcode(childItem?.parentSku),
               title: String(childItem?.title || childItem?.sku || '').trim(),
               typeRaw: String(childItem?.typeRaw || 'UNKNOWN').trim().toUpperCase(),
+              isRework: childItem?.isRework === true,
               location: String(childItem?.location || '').trim(),
               quantity: Math.max(1, Math.floor(Number(childItem?.quantity) || 1)),
               rsq: Number(childItem?.rsq) > 0 ? Math.floor(Number(childItem.rsq)) : null,
@@ -3183,6 +3193,7 @@ module.exports = {
         return {
           queueKey,
           sourceType,
+          isRework: item?.isRework === true,
           sku,
           rootSku,
           parentSku,
@@ -3205,8 +3216,8 @@ module.exports = {
     const insertStmt = db.prepare(`
       INSERT INTO print_queue_items (
         shop, queueKey, sourceType, sku, rootSku, parentSku, title, typeRaw, location, quantity, rsq,
-        stageKey, childItemsJson, customFileName, customFileUrl, notes, createdBy, createdAt, updatedAt, completedAt
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        stageKey, childItemsJson, customFileName, customFileUrl, notes, createdBy, createdAt, updatedAt, completedAt, isRework
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const getStmt = db.prepare(`
       SELECT *
@@ -3238,7 +3249,8 @@ module.exports = {
           safeCreatedBy,
           nowIso,
           nowIso,
-          completedAt
+          completedAt,
+          item.isRework ? 1 : 0
         );
 
         insertedRows.push(buildPrintQueueItemRecord(getStmt.get(Number(result.lastInsertRowid))));

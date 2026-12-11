@@ -51,6 +51,7 @@ function fixture(t, { capacity = 3, builds = [['A']], queueItems = [card(1)], fa
     process: { env: { PREFORM_SERVER_URL: 'http://preform.fixture', GOOGLE_API_KEY: 'fixture', PREFORM_VERBOSE_LOGS: '0', PREFORM_LOG_FULL_RESPONSES: '0', PRINT_STL_DOWNLOAD_DIR: dir } },
     require: (name) => {
       if (name === './pickListService') return { normalizeSku: (sku) => String(sku || '').toUpperCase() };
+      if (name === './printQueueService') return require('../printQueueService');
       if (name === './preformProjects') return require('../preformProjects');
       if (name !== 'node-fetch') return require(name);
       return async (url, options = {}) => {
@@ -657,6 +658,17 @@ test('missing unprepared files do not block repacking saved models, and their fl
   assert.equal(serializePreformProject(f.project).hasIssues, true);
   await assert.rejects(f.act('release'), /90% height and 20%/);
   assert.equal(f.scenes.size, 0);
+});
+
+test('saved build top-ups ignore rework cards and never reserve them alongside normal cards', async (t) => {
+  const f = fixture(t);
+  const normal = card(2, 'B', 1);
+  const rework = { ...card(3, 'B', 9), isRework: true };
+  f.insertCard(normal); f.insertCard(rework);
+  const result = await f.act('fill_queue', { queueItems: [normal, rework] });
+  assert.equal(result.addedCount, 1);
+  assert.deepEqual(clone(result.manifest.sourceQueueItems).map((item) => item.id), [1, 2]);
+  assert.equal(f.store.getPrintBuildReservation({ shop: 'shop-a', id: 3 }), null);
 });
 
 function api(f) {

@@ -34,7 +34,7 @@ function fixture(t) {
       getPrintUploadFolders: async () => [{ id: 'uploads', name: 'Print Queue Uploads', writable: state.writable }],
       uploadPrintModelToDrive: async ({ buffer, fileName, folderId }) => {
         state.uploads += 1;
-        assert.equal(buffer.length, 12); assert.match(fileName, /\.(stl|3mf|form)$/); assert.equal(folderId, 'uploads');
+        assert.equal(buffer.length, 12); assert.match(fileName, /\.(stl|3mf|form|step|stp)$/i); assert.equal(folderId, 'uploads');
         if (state.waiting) await state.waiting;
         if (state.failUpload) { const error = new Error('Drive upload denied'); error.status = 422; throw error; }
         return { ...driveFile, name: fileName };
@@ -124,6 +124,19 @@ test('invalid metadata, disallowed folders, empty files and incomplete transfers
 test('an upload reference cannot be reused for a different file', async (t) => {
   const f = fixture(t); await f.begin(); assert.equal((await f.begin({ fileName: 'another.stl' })).status, 409);
 });
+
+for (const fileName of ['assembly.step', 'bracket.stp', 'BRACKET.STEP', 'ASSEMBLY.STP']) {
+  test(`${fileName} uploads to Drive and retains its filename, quantity and instructions`, async (t) => {
+    const f = fixture(t);
+    const result = await f.begin({ fileName }); assert.equal(result.status, 200);
+    const uploaded = await f.content(); assert.equal(uploaded.status, 200);
+    const item = uploaded.data.createdItems[0];
+    assert.equal(item.customFileName, fileName); assert.equal(item.quantity, metadata.quantity);
+    assert.equal(item.notes, metadata.notes); assert.equal(f.state.uploads, 1);
+    assert.deepEqual(f.store.listPrintOrientationRequests({ shop: 'shop-a' }), []);
+    await f.content(); assert.equal(f.state.uploads, 1);
+  });
+}
 
 test('concurrent retries share no Drive mutation and create one queue item', async (t) => {
   const f = fixture(t); await f.begin(); let finish;

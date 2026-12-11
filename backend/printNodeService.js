@@ -235,6 +235,7 @@ async function printPackingSlipPdf({
 async function printBagLabelsPdf({
   orderNumber = '',
   pdfBuffer,
+  labelTitle = 'Bag labels',
 } = {}) {
   const { apiKey, printerId, baseUrl } = getPrintNodeConfig({
     printerIdEnv: 'PRINTNODE_BAG_LABEL_PRINTER_ID',
@@ -243,7 +244,7 @@ async function printBagLabelsPdf({
     throw new Error('Missing PDF data for bag label print job.');
   }
   const options = getBagLabelPrintOptions();
-  const title = `Bag labels ${orderNumber || new Date().toISOString()}`;
+  const title = `${labelTitle} ${orderNumber || new Date().toISOString()}`;
 
   console.info('[PrintNode bag labels] submitting print job', {
     printerId,

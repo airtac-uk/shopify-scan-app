@@ -3,6 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const fetch = require('node-fetch');
 const { normalizeSku } = require('./pickListService');
+const { isPreformQueueItemEligible, isManualCadQueueItem } = require('./printQueueService');
 const { getBuildReadiness, projectError } = require('./preformProjects');
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
@@ -270,11 +271,11 @@ function getServiceAccountCredentials() {
   return null;
 }
 
-async function getDriveAccessToken({ write = false } = {}) {
-  const explicitToken = String(process.env.GOOGLE_DRIVE_ACCESS_TOKEN || '').trim();
+async function getDriveAccessToken({ write = false, scope: requestedScope = '' } = {}) {
+  const explicitToken = requestedScope ? '' : String(process.env.GOOGLE_DRIVE_ACCESS_TOKEN || '').trim();
   if (explicitToken) return explicitToken;
 
-  const scope = write ? DRIVE_UPLOAD_SCOPE : DRIVE_READ_SCOPE;
+  const scope = requestedScope || (write ? DRIVE_UPLOAD_SCOPE : DRIVE_READ_SCOPE);
   const cachedDriveToken = cachedDriveTokens.get(scope);
   if (cachedDriveToken && cachedDriveToken.expiresAt > Date.now() + 60000) {
     return cachedDriveToken.accessToken;
@@ -626,7 +627,7 @@ async function findDriveFileForSku(sku, settings = {}) {
   const fileKey = normalizeSku(sku).match(/^DRIVEFILE:([0-9A-F]+)$/);
   if (fileKey && fileKey[1].length % 2 === 0) {
     const file = await getDriveFileById(Buffer.from(fileKey[1], 'hex').toString('utf8'));
-    return allowedExtensions.includes(getFileExtension(file?.name)) ? file : null;
+    return [...allowedExtensions, 'step', 'stp'].includes(getFileExtension(file?.name)) ? file : null;
   }
   const files = await listDriveFilesForSku(sku, settings);
   const scoredFiles = files
@@ -797,11 +798,12 @@ async function openDriveQcPdfStreamForSku(sku, settings = {}) {
 }
 
 function expandQueueItemToBuildParts(item) {
+  if (isManualCadQueueItem(item)) return [];
   const parts = [];
   const queueItemId = Number(item?.id);
   const sourceType = String(item?.sourceType || '').trim().toLowerCase();
 
-  if (sourceType === 'catalog' && item?.sku) {
+  if (!item?.isRework && sourceType === 'catalog' && item?.sku) {
     parts.push({
       sourceType: 'catalog',
       sku: normalizeSku(item.sku),
@@ -814,7 +816,7 @@ function expandQueueItemToBuildParts(item) {
 
   (Array.isArray(item?.childItems) ? item.childItems : []).forEach((childItem) => {
     const sku = normalizeSku(childItem?.sku);
-    if (!sku) return;
+    if (!sku || childItem.isRework) return;
     parts.push({
       sourceType: 'catalog',
       sku,
@@ -825,7 +827,7 @@ function expandQueueItemToBuildParts(item) {
     });
   });
 
-  if (sourceType === 'custom') {
+  if (!item?.isRework && sourceType === 'custom') {
     parts.push({
       sourceType: 'custom',
       sku: '',
@@ -2151,7 +2153,7 @@ async function getPreformProjectRecoveryStatus({ manifest, settings = {} }) {
 
 async function preparePreformBuildFromQueueItems(items, settings = {}) {
   const needsPrintedItems = (Array.isArray(items) ? items : [])
-    .filter((item) => String(item?.stageKey || '').trim() === 'needs_printed');
+    .filter((item) => isPreformQueueItemEligible(item) && String(item?.stageKey || '').trim() === 'needs_printed');
   const buildId = `sls-build-${new Date().toISOString().replace(/[:.]/g, '-')}-${crypto.randomBytes(3).toString('hex')}`;
   const buildRoot = path.resolve(process.env.PRINT_STL_DOWNLOAD_DIR || DEFAULT_DOWNLOAD_ROOT);
   cleanupPreformBuildRoot(buildRoot);
@@ -2209,6 +2211,7 @@ async function preparePreformBuildFromQueueItems(items, settings = {}) {
 }
 
 async function updateSavedPreformProject({ project, sceneKey, operation, parts = [], queueItems = [], settings = {} }) {
+  queueItems = queueItems.filter(isPreformQueueItemEligible);
   const manifest = JSON.parse(JSON.stringify(project.manifest));
   const builds = manifest.preformBuilds || [];
   const repacking = operation === 'repack';
@@ -2418,6 +2421,7 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
 }
 
 module.exports = {
+  getGoogleServiceAccessToken: (scope) => getDriveAccessToken({ scope }),
   getPrintUploadFolders,
   uploadPrintModelToDrive,
   getPendingPreformProjectParts,

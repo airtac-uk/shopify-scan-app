@@ -19,7 +19,7 @@ const part = (sku, options = {}) => ({ SKU: sku, TYPE: 'Adapter', PICK: 'RACKED'
 const clean = (value) => JSON.parse(JSON.stringify(value));
 
 async function loadSheet(rows) {
-  const headers = ['SKU', 'TYPE', 'PICK', 'LOCATION', 'SHOW PICK', 'PL1', 'PL2', 'PL3'];
+  const headers = ['SKU', 'TYPE', 'PICK', 'LOCATION', 'SHOW PICK', 'PL1', 'PL2', 'PL3', 'REWORK', 'Secondary Location'];
   const cells = rows.map((row) => headers.map((header) => {
     const input = row[header];
     return typeof input === 'object' ? input : { value: input || '' };
@@ -159,4 +159,28 @@ test('parent handling notes stay on the parent and do not replace component-cell
   const rows = pick('PARENT').lineItems[0].mustPick;
   assert.equal(rows.find((row) => row.sku === 'PARENT').note, 'Parent handling instructions');
   assert.equal(rows.find((row) => row.sku === 'SHARED').note, '2PCS');
+});
+
+test('REWORK eligibility follows each SKU sheet row through parent and component pick rows', async () => {
+  const { pick } = await loadSheet([
+    part('PARENT', { REWORK: 'No', PL1: 'PART' }),
+    part('PART', { REWORK: 'Yes' }),
+  ]);
+  const line = pick('PARENT').lineItems[0];
+  assert.equal(line.ownPickRow.rework, 'No');
+  assert.equal(line.mustPick.find((row) => row.sku === 'PART').rework, 'Yes');
+  assert.equal(line.builderItems.find((row) => row.sku === 'PART').rework, 'Yes');
+});
+
+test('Secondary Location is read from the sheet for parent, component and Part Explorer rows', async () => {
+  const { pick, service, skuMap } = await loadSheet([
+    part('PARENT', { 'Secondary Location': 'RACK 4', PL1: 'PART' }),
+    part('PART', { 'Secondary Location': 'SHELF 2' }),
+  ]);
+  const line = pick('PARENT').lineItems[0];
+  assert.equal(line.ownPickRow.secondaryLocation, 'RACK 4');
+  assert.equal(line.mustPick.find((row) => row.sku === 'PART').secondaryLocation, 'SHELF 2');
+  const explorer = service.buildPutAwaySkuLookup({ skuMap, sku: 'PARENT' });
+  assert.equal(explorer.secondaryLocation, 'RACK 4');
+  assert.equal(explorer.components[0].secondaryLocation, 'SHELF 2');
 });

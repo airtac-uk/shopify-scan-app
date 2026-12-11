@@ -2,6 +2,7 @@ const express = require('express');
 const fs = require('fs');
 const path = require('path');
 const { getBuildReadiness, projectError } = require('./preformProjects');
+const { applySheetReworkFlags, isPreformQueueItemEligible } = require('./printQueueService');
 
 function serializePreformProject(project) {
   const manifest = project.manifest;
@@ -162,7 +163,7 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatal
         const requested = Array.isArray(req.body.parts) ? req.body.parts : [];
         if (!requested.length || requested.length > 100) throw projectError('Choose the overstock parts to add.', 400);
         const sheet = await fetchSheet();
-        const catalog = new Map(buildCatalog({ skuMap: sheet.skuMap, queueKey: 'sls' }).map((item) => [item.sku, item]));
+        const catalog = new Map(buildCatalog({ skuMap: sheet.skuMap, queueKey: 'sls' }).filter((item) => !item.isRework).map((item) => [item.sku, item]));
         parts = requested.map((entry) => {
           const sku = String(entry.sku || '').trim().toUpperCase();
           const fillRemaining = entry.fillRemaining === true;
@@ -178,8 +179,9 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatal
       } else if (operation === 'fill_queue') {
         const reservations = store.getPrintBuildReservations({ shop: auth.shop });
         const requestedIds = Array.isArray(req.body.queueItemIds) ? new Set(req.body.queueItemIds.map(Number)) : null;
-        queueItems = store.getActivePrintQueueItems({ shop: auth.shop, queueKey: 'sls' })
-          .filter((item) => item.stageKey === 'needs_printed' && !reservations[item.id] && (!requestedIds || requestedIds.has(Number(item.id))));
+        const sheet = await fetchSheet();
+        queueItems = applySheetReworkFlags({ items: store.getActivePrintQueueItems({ shop: auth.shop, queueKey: 'sls' }), skuMap: sheet.skuMap })
+          .filter((item) => isPreformQueueItemEligible(item) && item.stageKey === 'needs_printed' && !reservations[item.id] && (!requestedIds || requestedIds.has(Number(item.id))));
         if (!queueItems.length) throw projectError('There are no unallocated queued jobs to add to this build.', 400);
       } else if (!['release', 'rebuild', 'repack'].includes(operation)) throw projectError('Unknown build operation.', 400);
       const skus = new Set([

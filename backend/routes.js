@@ -42,6 +42,8 @@ const {
   getPrintQueueKeyForSheetRow,
   buildPrintCatalogFromSheet,
   buildPrintQueueItemsForCatalogSku,
+  isPreformQueueItemEligible,
+  applySheetReworkFlags,
   parsePositiveInteger,
 } = require('./printQueueService');
 const {
@@ -86,6 +88,7 @@ const {
 const {
   buildPackingOrderLabelPdf,
 } = require('./packingLabelService');
+const { buildHypLabel, buildHypOrderLabels, printHypLabels } = require('./hypLabelService');
 const {
   HYP_AR_STAGES,
   HYP_AR_RECEIVER_PRODUCT_IDS,
@@ -102,6 +105,29 @@ const {
 } = require('./hypArProductionService');
 
 router.use(cookieParser());
+const { createSecondaryLocationRouter } = require('./secondaryLocationRoutes');
+const { isOverstockType } = require('./secondaryLocations');
+const { createSecondaryLocationSheetSync } = require('./secondaryLocationSheetSync');
+const secondaryLocationSyncToSheet = true;
+const secondaryLocationSheetSync = createSecondaryLocationSheetSync({ store: sessionsStore });
+async function fetchSecondaryLocationSheet({ force = true } = {}) {
+  const sheet = await fetchPickListSheet({ force });
+  const locations = await secondaryLocationSheetSync.readSecondaryLocations({ force });
+  return { ...sheet, skuMap: new Map([...sheet.skuMap].map(([sku, row]) => [sku,
+    { ...row, secondaryLocation: locations.get(sku) || '' }])) };
+}
+router.use(createSecondaryLocationRouter({ store: sessionsStore, resolveAuth: resolveAuthenticatedRequest,
+  fetchSheet: fetchSecondaryLocationSheet, syncToSheet: secondaryLocationSyncToSheet, sync: secondaryLocationSheetSync.sync }));
+const secondaryLocationSyncTimer = setInterval(() => { secondaryLocationSheetSync.sync().catch(() => {}); }, 30000);
+secondaryLocationSyncTimer.unref();
+
+async function fetchPickListSheetWithSecondaryLocations(shop) {
+  const sheet = await fetchSecondaryLocationSheet();
+  return { ...sheet, skuMap: new Map([...sheet.skuMap].map(([sku, row]) => {
+    const state = sessionsStore.getSecondaryLocation({ shop, sku, row, syncToSheet: secondaryLocationSyncToSheet });
+    return [sku, { ...row, secondaryLocation: state.location }];
+  })) };
+}
 
 async function appendOrderNote( client, orderGid, appendText ) {
   // 1) Fetch existing note
@@ -904,7 +930,7 @@ function getShippingOrderQuery() {
   `;
 }
 
-async function findOrderForShipping({ client, barcode }) {
+async function findOrderForShipping({ client, barcode, includeHypLabels = false }) {
   const normalizedBarcode = normalizeScanBarcode(barcode);
   if (!normalizedBarcode) return null;
 
@@ -914,7 +940,30 @@ async function findOrderForShipping({ client, barcode }) {
     },
   });
 
-  return selectExactOrderNode(response, normalizedBarcode);
+  const order = selectExactOrderNode(response, normalizedBarcode);
+  if (!order || !includeHypLabels) return order;
+
+  // Fetch items only for the exact order, keeping the search query's Shopify
+  // cost small even when it returns several similarly numbered orders.
+  const labelResponse = await client.graphql(`
+    query getHypLabelOrderItems($id: ID!) {
+      order(id: $id) {
+        lineItems(first: 200) {
+          pageInfo { hasNextPage }
+          edges {
+            node {
+              title sku quantity currentQuantity variantTitle
+              product { id }
+              variant { selectedOptions { name value } product { id } }
+            }
+          }
+        }
+      }
+    }
+  `, { variables: { id: order.id } });
+  const lineItems = labelResponse.data?.order?.lineItems;
+  if (!Array.isArray(lineItems?.edges)) throw new Error('Could not load order items for HYP labels.');
+  return { ...order, lineItems };
 }
 
 function buildPackingLabelCustomerName(order) {
@@ -5426,6 +5475,27 @@ router.get('/api/hyp-ar-production', async (req, res) => {
   }
 });
 
+router.post('/api/hyp-ar-production/labels/print', async (req, res) => {
+  try {
+    const auth = resolveAuthenticatedRequest(req, res);
+    if (!auth) return;
+    const ids = req.body?.receiverIds;
+    if (!Array.isArray(ids) || !ids.length || ids.length > 200
+      || ids.some((id) => !Number.isSafeInteger(id) || id <= 0)
+      || new Set(ids).size !== ids.length) {
+      return res.status(400).json({ success: false, error: 'Select between 1 and 200 receivers to print.' });
+    }
+    const receivers = ids.map((id) => sessionsStore.getHypReceiverById({ shop: auth.shop, id }));
+    if (receivers.some((receiver) => !receiver || ['manual_deleted', 'excluded_accessory'].includes(receiver.archiveReason))) {
+      return res.status(404).json({ success: false, error: 'One or more receivers could not be found. Refresh before printing.' });
+    }
+    const result = await printHypLabels(receivers.map((receiver) => buildHypLabel(receiver)));
+    return res.json({ success: true, ...result });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message || 'Failed to send HYP labels to DYMO.' });
+  }
+});
+
 router.post('/api/hyp-ar-production/sync', async (req, res) => {
   try {
     const auth = resolveAuthenticatedRequest(req, res);
@@ -5622,7 +5692,7 @@ router.get('/api/part-explorer-catalog', async (req, res) => {
     const auth = resolveAuthenticatedRequest(req, res);
     if (!auth) return;
 
-    const pickListSheet = await fetchPickListSheet();
+    const pickListSheet = await fetchPickListSheetWithSecondaryLocations(auth.shop);
     const items = buildPartExplorerCatalogFromSheet({
       skuMap: pickListSheet.skuMap,
     });
@@ -5652,11 +5722,13 @@ router.get('/api/print-queue', async (req, res) => {
 
     const queueKey = getPrintQueueKeyFromRequest(req);
     const queueConfig = getPrintQueueConfig(queueKey);
-    const items = sessionsStore.getPrintQueueItems({
+    const storedItems = sessionsStore.getPrintQueueItems({
       shop: auth.shop,
       queueKey,
       completeLimit: 80,
     });
+    const sheet = await fetchPickListSheet();
+    const items = applySheetReworkFlags({ items: storedItems, skuMap: sheet.skuMap });
     const itemsWithAwaitingParts = attachAwaitingPartsMatchesToPrintQueueItems({
       shop: auth.shop,
       items,
@@ -6255,16 +6327,18 @@ router.post('/api/print-queue/preform-build', async (req, res) => {
       });
     }
 
-    const queueItems = sessionsStore.getActivePrintQueueItems({
+    const storedQueueItems = sessionsStore.getActivePrintQueueItems({
       shop: auth.shop,
       queueKey,
     });
+    const sheet = await fetchPickListSheet();
+    const queueItems = applySheetReworkFlags({ items: storedQueueItems, skuMap: sheet.skuMap });
     const reservations = sessionsStore.getPrintBuildReservations({ shop: auth.shop });
-    const needsPrintedItems = queueItems.filter((item) => item.stageKey === DEFAULT_PRINT_QUEUE_STAGE && !reservations[item.id]);
+    const needsPrintedItems = queueItems.filter((item) => isPreformQueueItemEligible(item) && item.stageKey === DEFAULT_PRINT_QUEUE_STAGE && !reservations[item.id]);
     if (!needsPrintedItems.length) {
       return res.status(400).json({
         success: false,
-        error: 'No unallocated jobs are in Needs Printed. Review your saved builds to top them up.',
+        error: 'No unallocated print jobs are eligible for PreForm. Rework and manual STEP/STP jobs are excluded. Review your saved builds to top them up.',
       });
     }
 
@@ -6483,10 +6557,37 @@ router.post('/api/print-queue/:id/put-away', async (req, res) => {
       });
     }
 
-    const result = sessionsStore.putAwayPrintQueueItem({
-      shop: auth.shop,
-      id,
+    const currentItem = sessionsStore.getPrintQueueItem({ shop: auth.shop, id });
+    if (!currentItem) return res.status(404).json({ success: false, error: 'Print queue item not found' });
+    if (currentItem.stageKey !== 'complete') return res.status(400).json({ success: false, error: 'Only complete print jobs can be put away' });
+    const requestedLocations = req.body?.secondaryLocations || [];
+    if (!Array.isArray(requestedLocations) || requestedLocations.length > 1000) return res.status(400).json({ success: false, error: 'Invalid secondary locations.' });
+    const allowedSkus = new Set(collectPrintQueueSkus(currentItem));
+    const sheet = requestedLocations.length ? await fetchSecondaryLocationSheet() : null;
+    const seenSkus = new Set();
+    const updates = requestedLocations.map((entry) => {
+      const sku = normalizeSku(entry?.sku);
+      const row = sheet.skuMap.get(sku);
+      if (!allowedSkus.has(sku) || seenSkus.has(sku) || !row || !isOverstockType(row.type)) {
+        const error = new Error('Choose an Adapter/SLS part from this print job for overstock.'); error.status = 400; throw error;
+      }
+      seenSkus.add(sku);
+      return { shop: auth.shop, sku, row, location: entry.location, expectedToken: entry.token,
+        staff: auth.userId, syncToSheet: secondaryLocationSyncToSheet };
     });
+    const committed = sessionsStore.commitSecondaryLocationUpdates(updates, () => {
+      const latest = sessionsStore.getPrintQueueItem({ shop: auth.shop, id });
+      return latest?.putAwayAt ? { item: latest, reason: null, alreadyPutAway: true }
+        : sessionsStore.putAwayPrintQueueItem({ shop: auth.shop, id });
+    });
+    const result = committed.result;
+    if (committed.locations.length) {
+      await secondaryLocationSheetSync.sync();
+      const updatedSheet = await fetchSecondaryLocationSheet();
+      committed.locations = committed.locations.map((location) => sessionsStore.getSecondaryLocation({
+        shop: auth.shop, sku: location.sku, row: updatedSheet.skuMap.get(location.sku), syncToSheet: true,
+      }));
+    }
 
     if (result.reason === 'not_found') {
       return res.status(404).json({
@@ -6537,10 +6638,12 @@ router.post('/api/print-queue/:id/put-away', async (req, res) => {
       awaitingPartsMatches,
       awaitingPartsChatSent,
       awaitingPartsChatError,
+      secondaryLocations: committed.locations,
+      secondaryLocationSyncErrors: committed.locations.filter((location) => location.syncError).map((location) => `${location.sku}: ${location.syncError}`),
     });
   } catch (err) {
     console.error('Error in /api/print-queue/:id/put-away:', err);
-    return res.status(500).json({
+    return res.status(err.status || 500).json({
       success: false,
       error: err.message || 'Server error',
     });
@@ -7609,7 +7712,7 @@ router.post('/api/pick-list', async (req, res) => {
       orderNote: order.note,
     });
 
-    const pickListSheet = await fetchPickListSheet();
+    const pickListSheet = await fetchPickListSheetWithSecondaryLocations(shop);
     const pickListResult = buildPickListForOrder({
       skuMap: pickListSheet.skuMap,
       lineItems: orderLineItems,
@@ -8108,6 +8211,21 @@ router.get('/api/pick-list/new-order-queue', async (req, res) => {
   }
 });
 
+// Retries only the small labels after the packing label has already been sent.
+router.post('/api/pick-list/hyp-labels/print', async (req, res) => {
+  try {
+    const auth = resolveAuthenticatedRequest(req, res);
+    if (!auth) return;
+    const barcode = normalizeScanBarcode(req.body?.barcode);
+    if (!barcode) return res.status(400).json({ success: false, error: 'Missing barcode' });
+    const order = await findOrderForShipping({ client: shopifyClient(auth.session), barcode, includeHypLabels: true });
+    if (!order) return res.status(404).json({ success: false, error: 'Order not found' });
+    return res.json({ success: true, orderNumber: order.name, hypLabels: await printHypLabels(buildHypOrderLabels(order)) });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message || 'Failed to send HYP labels to DYMO.' });
+  }
+});
+
 router.post('/api/pick-list/packing-slip/print', async (req, res) => {
   try {
     const auth = resolveAuthenticatedRequest(req, res);
@@ -8119,7 +8237,7 @@ router.post('/api/pick-list/packing-slip/print', async (req, res) => {
     }
 
     const client = shopifyClient(auth.session);
-    const order = await findOrderForShipping({ client, barcode: normalizedBarcode });
+    const order = await findOrderForShipping({ client, barcode: normalizedBarcode, includeHypLabels: true });
     if (!order) {
       return res.status(404).json({ success: false, error: `Order ${normalizedBarcode} not found` });
     }
@@ -8135,6 +8253,15 @@ router.post('/api/pick-list/packing-slip/print', async (req, res) => {
       pdfBuffer: packingLabel.pdfBuffer,
     });
 
+    let hypLabels;
+    try {
+      hypLabels = await printHypLabels(buildHypOrderLabels(order));
+    } catch (err) {
+      // The packing label has already printed. Report the partial failure so a
+      // retry sends only the DYMO labels and never duplicates the packing label.
+      hypLabels = { printStatus: 'failed', error: err.message || 'Failed to send HYP labels to DYMO.' };
+    }
+
     return res.json({
       success: true,
       orderNumber: packingLabel.orderNumber,
@@ -8143,6 +8270,7 @@ router.post('/api/pick-list/packing-slip/print', async (req, res) => {
       packingSlipSource: 'generated_4x6_qr_label',
       pageSize: packingLabel.pageSize,
       printResult,
+      hypLabels,
     });
   } catch (err) {
     console.error('Error in /api/pick-list/packing-slip/print:', err);
@@ -8299,7 +8427,7 @@ router.post('/api/put-away-sku', async (req, res) => {
       return res.status(401).json({ success: false, error: 'No session found' });
     }
 
-    const pickListSheet = await fetchPickListSheet();
+    const pickListSheet = await fetchPickListSheetWithSecondaryLocations(shop);
     const item = buildPutAwaySkuLookup({
       skuMap: pickListSheet.skuMap,
       sku: normalizedSku,

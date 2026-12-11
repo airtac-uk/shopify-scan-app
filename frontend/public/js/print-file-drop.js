@@ -58,7 +58,7 @@
       folders = (data.folders || []).filter((folder) => folder.writable);
       el('printFileUploadFolder').innerHTML = folders.map((folder) => `<option value="${html(folder.id)}">${html(folder.name)}</option>`).join('');
       configReady = folders.length > 0;
-      message(configReady ? 'Files upload to Google Drive and become custom print jobs. STL and 3MF files need a saved orientation before SLS build preparation; FORM files use their embedded orientation.' : 'The app needs access to a writable Google Drive upload folder. Your files have not been uploaded.', !configReady);
+      message(configReady ? 'Files upload to Google Drive and become custom print jobs. STEP/STP files are for download and manual preparation. STL and 3MF files need a saved orientation for automatic SLS builds; FORM files use their embedded orientation.' : 'The app needs access to a writable Google Drive upload folder. Your files have not been uploaded.', !configReady);
     } catch (err) { message(err.message, true); }
     controls();
   }
@@ -66,11 +66,11 @@
     if (busy || printQueueLoading) return;
     const selected = Array.from(fileList || []);
     if (!selected.length) return;
-    const invalid = selected.filter((file) => !/\.(stl|3mf|form)$/i.test(file.name) || file.size < 1 || file.size > MAX_BYTES);
-    if (invalid.length) { setStatus(`Choose non-empty STL, 3MF or FORM files up to 100 MB each. Not added: ${invalid.map((file) => file.name).join(', ')}`, 'error'); return; }
+    const invalid = selected.filter((file) => !/\.(stl|3mf|form|step|stp)$/i.test(file.name) || file.size < 1 || file.size > MAX_BYTES);
+    if (invalid.length) { setStatus(`Choose non-empty STL, 3MF, FORM, STEP or STP files up to 100 MB each. Not added: ${invalid.map((file) => file.name).join(', ')}`, 'error'); return; }
     if (selected.length > 20) { setStatus('Drop up to 20 files at a time.', 'error'); return; }
     returnFocus = document.activeElement;
-    files = selected.map((file) => ({ id: uuid(), file, title: file.name.replace(/\.(stl|3mf|form)$/i, '').slice(0, 200), quantity: 1, notes: '', state: 'pending', progress: 0, status: 'Ready to upload' }));
+    files = selected.map((file) => ({ id: uuid(), file, title: file.name.replace(/\.(stl|3mf|form|step|stp)$/i, '').slice(0, 200), quantity: 1, notes: '', state: 'pending', progress: 0, status: 'Ready to upload' }));
     render();
     el('printFileUploadDialog').showModal();
     message('Checking the Google Drive upload folder…');
@@ -122,14 +122,14 @@
     message(`${done.length} ${done.length === 1 ? 'job added' : 'jobs added'} to Needs Printed.${failed.length ? ` ${failed.length} uploads need a retry; your quantities and instructions are kept.` : ' Files are saved in Google Drive.'}`, failed.length > 0);
     if (done.length) {
       await fetchPrintQueue({ silent: true, includeCatalog: false });
-      const needsOrientation = PRINT_QUEUE_CONFIG.supportsPreformBuild && done.some((file) => !/\.form$/i.test(file.file.name));
+      const needsOrientation = PRINT_QUEUE_CONFIG.supportsPreformBuild && done.some((file) => /\.(stl|3mf)$/i.test(file.file.name));
       setStatus(`Added ${done.length} custom print ${done.length === 1 ? 'job' : 'jobs'} from uploaded files.`, 'success', needsOrientation ? [{ href: '/print_config.html?walkthrough=urgent', label: 'Orient uploaded files' }] : []);
     }
   }
   document.addEventListener('DOMContentLoaded', () => {
     const board = el('printQueueBoard');
     if (!board) return;
-    document.body.insertAdjacentHTML('beforeend', `<input id="printFileDropInput" type="file" accept=".stl,.3mf,.form" multiple hidden />
+    document.body.insertAdjacentHTML('beforeend', `<input id="printFileDropInput" type="file" accept=".stl,.3mf,.form,.step,.stp" multiple hidden />
       <dialog id="printFileUploadDialog" class="print-file-upload-dialog" aria-labelledby="printFileUploadTitle"><form id="printFileUploadForm">
         <h2 id="printFileUploadTitle">Add files to Needs Printed</h2><p>Set a quantity and any special instructions for each file.</p>
         <label>Google Drive folder<select id="printFileUploadFolder" aria-label="Google Drive upload folder"></select></label>

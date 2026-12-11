@@ -375,7 +375,9 @@ function renderBuildProject() {
 async function fetchIncomingJobs() {
   try {
   const data = await readBuildResponse(await fetch('/api/print-queue?queue=sls', { headers: { Accept: 'application/json' } }));
-  incomingQueue = (data.items || []).filter((item) => item.stageKey === 'needs_printed' && !item.savedBuild);
+  incomingQueue = (data.items || []).filter((item) => !(item.sourceType === 'custom' && /\.(step|stp)$/i.test(item.customFileName || ''))
+    && (!item.isRework || (item.childItems || []).some((part) => !part.isRework))
+    && item.stageKey === 'needs_printed' && !item.savedBuild);
   if (selectedIncoming == null) selectedIncoming = new Set(incomingQueue.map((item) => Number(item.id)));
   else selectedIncoming = new Set(incomingQueue.filter((item) => selectedIncoming.has(Number(item.id))).map((item) => Number(item.id)));
   renderIncomingJobs();
@@ -388,8 +390,12 @@ async function fetchIncomingJobs() {
 }
 function renderIncomingJobs() {
   $('buildIncomingSummary').textContent = `${incomingQueue.length} unallocated queued ${incomingQueue.length === 1 ? 'job' : 'jobs'}`;
-  $('buildIncomingJobs').innerHTML = incomingQueue.map((item) => `<label class="print-build-incoming"><input type="checkbox" data-incoming-id="${item.id}" ${selectedIncoming?.has(Number(item.id)) ? 'checked' : ''} />
-    <span>${escapeHtml(item.sku || item.title)} × ${item.quantity}${item.childItems?.length ? ` · ${item.childItems.length} sub SKUs` : ''}</span></label>`).join('');
+  $('buildIncomingJobs').innerHTML = incomingQueue.map((item) => {
+    const parts = [item, ...(item.childItems || [])].filter((part) => !part.isRework);
+    const summary = parts.map((part) => `${escapeHtml(part.sku || part.title)} × ${part.quantity}`).join(' · ');
+    return `<label class="print-build-incoming"><input type="checkbox" data-incoming-id="${item.id}" ${selectedIncoming?.has(Number(item.id)) ? 'checked' : ''} />
+      <span>${summary}</span></label>`;
+  }).join('');
   renderBuildControls();
 }
 async function loadSavedBuild(projectId = null) {
@@ -419,7 +425,7 @@ async function loadSavedBuild(projectId = null) {
 async function loadStockCatalog() {
   try {
     const data = await readBuildResponse(await fetch('/api/print-catalog?queue=sls', { headers: { Accept: 'application/json' } }));
-    stockCatalog = data.items || [];
+    stockCatalog = (data.items || []).filter((item) => !item.isRework);
     renderStockSearch();
   } catch (err) { $('buildStockMatches').textContent = 'Catalog could not load. Refresh to retry.'; }
 }

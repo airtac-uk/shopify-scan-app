@@ -251,13 +251,57 @@ function buildBagLabelsPdf(labels = []) {
   }
 
   const pages = [];
-  const pageSize = getBagLabelPageSize();
   rows.forEach((row) => {
     for (let index = 0; index < row.quantity; index += 1) {
       pages.push(row.text);
     }
   });
 
+  return buildLabelPagesPdf(pages, buildLabelContentStream, rows);
+}
+
+// Structured labels share the bag label stock and rotation without applying the
+// product-name cleanup rules to identifiers, SKUs or colours.
+function buildStructuredBagLabelsPdf(labels = []) {
+  const pages = [];
+  for (const label of labels) {
+    const quantity = Number(label.quantity ?? 1);
+    if (!Number.isSafeInteger(quantity) || quantity <= 0) throw new Error('Invalid label quantity.');
+    if (pages.length + quantity > MAX_LABELS_PER_JOB) {
+      throw new Error(`Print at most ${MAX_LABELS_PER_JOB} HYP labels at a time.`);
+    }
+    const lines = (label.lines || []).map((line) => String(line || '')
+      .normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^\x20-\x7E]/g, '').trim());
+    if (lines.length !== 3 || lines.some((line) => !line)) throw new Error('HYP labels require an order number, colour and SKU.');
+    for (let index = 0; index < quantity; index += 1) pages.push(lines);
+  }
+  if (!pages.length) throw new Error('No HYP labels to print.');
+  return buildLabelPagesPdf(pages, buildStructuredLabelContentStream, labels);
+}
+
+function buildStructuredLabelContentStream(lines, pageSize) {
+  const rotated = shouldRotateLabelText(pageSize);
+  const width = rotated ? pageSize.height : pageSize.width;
+  const height = rotated ? pageSize.width : pageSize.height;
+  const maxWidth = width - pageSize.margin * 2;
+  // Helvetica Bold character widths in 1/1000 em, covering printable ASCII.
+  const widths = [278,333,474,556,556,889,722,238,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,333,333,584,584,584,611,975,722,722,722,722,667,611,778,722,278,556,722,611,833,722,778,667,778,722,667,611,722,667,944,667,667,611,333,278,333,584,556,333,556,611,556,611,556,333,611,611,278,278,556,278,889,611,611,611,611,389,556,333,611,556,778,556,556,500,389,280,389,584];
+  const commands = ['q', '1 1 1 rg', `0 0 ${pageSize.width.toFixed(2)} ${pageSize.height.toFixed(2)} re f`, '0 0 0 rg'];
+  if (rotated) commands.push(`0 1 -1 0 ${pageSize.width.toFixed(2)} 0 cm`);
+  lines.forEach((line, index) => {
+    const emWidth = Array.from(line).reduce((sum, char) => sum + widths[char.charCodeAt(0) - 32], 0) / 1000;
+    const size = Math.min([18, 14, 12][index], maxWidth / emWidth, (height - pageSize.margin * 2) / 3.6);
+    const x = (width - emWidth * size) / 2;
+    const y = height - pageSize.margin - (index + 0.8) * ((height - pageSize.margin * 2) / 3);
+    commands.push(`BT /F1 ${size.toFixed(3)} Tf 1 0 0 1 ${x.toFixed(2)} ${y.toFixed(2)} Tm (${escapePdfText(line)}) Tj ET`);
+  });
+  commands.push('Q');
+  return commands.join('\n');
+}
+
+function buildLabelPagesPdf(pages, renderContent, rows) {
+  const pageSize = getBagLabelPageSize();
   const objects = [];
   const rotatedText = shouldRotateLabelText(pageSize);
   objects[0] = '';
@@ -267,7 +311,7 @@ function buildBagLabelsPdf(labels = []) {
   const pageObjectIds = [];
   pages.forEach((labelText) => {
     const contentObjectId = objects.length + 1;
-    objects.push(makeStreamObject(buildLabelContentStream(labelText, pageSize)));
+    objects.push(makeStreamObject(renderContent(labelText, pageSize)));
     const pageObjectId = objects.length + 1;
     pageObjectIds.push(pageObjectId);
     objects.push([
@@ -298,6 +342,7 @@ function buildBagLabelsPdf(labels = []) {
 
 module.exports = {
   buildBagLabelsPdf,
+  buildStructuredBagLabelsPdf,
   getBagLabelPageSize,
   normalizeBagLabelRows,
 };

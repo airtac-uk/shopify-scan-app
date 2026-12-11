@@ -57,6 +57,7 @@ let draggedPrintItemId = '';
 let pendingPrintDeleteItemId = '';
 let expandedPrintChildItemIds = new Set();
 let activePutAwayItemId = '';
+let activePutAwayParts = [];
 let printQueueDiscoEnabled = false;
 let printQueueDiscoPressTimerId = null;
 let printQueueDiscoPressPointerId = null;
@@ -223,6 +224,10 @@ function createSafeWebGlRenderer(THREE, canvas, options = {}) {
   });
 }
 
+function isManualCadPrintItem(item) {
+  return item?.sourceType === 'custom' && /\.(step|stp)$/i.test(String(item.customFileName || ''));
+}
+
 function setLoading(isLoading) {
   printQueueLoading = Boolean(isLoading);
   const spinner = document.getElementById('printQueueSpinner');
@@ -231,7 +236,9 @@ function setLoading(isLoading) {
 
   if (spinner) spinner.style.display = printQueueLoading ? 'inline-block' : 'none';
   if (refreshBtn) refreshBtn.disabled = printQueueLoading;
-  if (buildBtn) buildBtn.disabled = printQueueLoading || !PRINT_QUEUE_CONFIG.supportsPreformBuild;
+  if (buildBtn) buildBtn.disabled = printQueueLoading || !PRINT_QUEUE_CONFIG.supportsPreformBuild
+    || !printQueueItems.some((item) => !isManualCadPrintItem(item) && (!item.isRework || (item.childItems || []).some((part) => !part.isRework))
+      && item.stageKey === 'needs_printed' && !item.savedBuild);
   document.querySelectorAll('[data-preform-repack-id]').forEach((button) => {
     button.disabled = printQueueLoading;
     button.textContent = button.dataset.preformRepackId === activePreformRepackId && activePreformOperation === 'repack' ? 'Repacking…' : 'Repack all builds';
@@ -738,6 +745,18 @@ function renderPutAwayPart(part, index) {
           ${stlLink}
         </div>
       </div>
+      ${part.secondaryState?.isOverstock ? `
+        <div class="print-put-away-storage" data-secondary-storage-index="${index}">
+          <label>Put this part into
+            <select data-secondary-destination><option value="main">Main stock · ${escapeHtml(locationLabel)}</option>
+              <option value="overstock">Overstock · secondary location</option></select>
+          </label>
+          <label data-secondary-input-label hidden>Overstock location
+            <input data-secondary-location type="text" maxlength="120" value="${escapeHtmlAttribute(part.secondaryState.location)}" placeholder="e.g. RACK 4 / SHELF B" />
+          </label>
+          ${part.secondaryState.location ? `<p>Existing overstock: ${escapeHtml(part.secondaryState.location)}</p>
+            <label data-secondary-clear-label><input type="checkbox" data-secondary-clear /> All remaining overstock has also been moved to main stock</label>` : ''}
+        </div>` : ''}
       ${preview}
     </article>
   `;
@@ -961,7 +980,8 @@ function initPutAwayStlPreviews() {
   });
 }
 
-function openPutAwayReview(itemId) {
+async function openPutAwayReview(itemId) {
+  if (printQueueLoading) return;
   const normalizedId = Number(itemId);
   const item = printQueueItems.find((queueItem) => Number(queueItem.id) === normalizedId);
   if (!item) {
@@ -975,6 +995,16 @@ function openPutAwayReview(itemId) {
   }
 
   const parts = getPutAwayPartsForItem(item);
+  setLoading(true);
+  try {
+    const states = await window.SecondaryLocations.getStates(parts.map((part) => part.sku).filter(Boolean));
+    const bySku = new Map(states.map((state) => [state.sku, state]));
+    parts.forEach((part) => {
+      part.secondaryState = bySku.get(part.sku) || null;
+      if (part.secondaryState) part.location = part.secondaryState.primaryLocation;
+    });
+  } catch (err) { setStatus(`Could not check storage locations: ${err.message}`, 'error'); return; }
+  finally { setLoading(false); }
   const modal = document.getElementById('printPutAwayModal');
   const title = document.getElementById('printPutAwayTitle');
   const summary = document.getElementById('printPutAwaySummary');
@@ -985,11 +1015,22 @@ function openPutAwayReview(itemId) {
   }
 
   activePutAwayItemId = String(item.id);
+  activePutAwayParts = parts;
+  document.getElementById('printPutAwayError').textContent = '';
   title.textContent = `Put away ${getItemLabel(item)}`;
   summary.textContent = `${parts.length} ${parts.length === 1 ? 'part' : 'parts'} to check before clearing this card.`;
   partList.innerHTML = parts.length
     ? parts.map(renderPutAwayPart).join('')
     : '<p class="print-queue-empty">No parts found for this card.</p>';
+  partList.querySelectorAll('[data-secondary-destination]').forEach((select) => {
+    select.addEventListener('change', () => {
+      const block = select.closest('[data-secondary-storage-index]');
+      block.querySelector('[data-secondary-input-label]').hidden = select.value !== 'overstock';
+      const clear = block.querySelector('[data-secondary-clear-label]');
+      if (clear) clear.hidden = select.value === 'overstock';
+      if (select.value === 'overstock') block.querySelector('[data-secondary-location]').focus();
+    });
+  });
 
   modal.classList.add('is-open');
   modal.setAttribute('aria-hidden', 'false');
@@ -1003,14 +1044,29 @@ function closePutAwayReview() {
     modal.setAttribute('aria-hidden', 'true');
   }
   activePutAwayItemId = '';
+  activePutAwayParts = [];
   destroyActiveStlPreviewRenderers();
 }
 
-function confirmPutAwayReview() {
+async function confirmPutAwayReview() {
   const itemId = activePutAwayItemId;
-  if (!itemId) return;
-  closePutAwayReview();
-  putAwayPrintItem(itemId);
+  if (!itemId || printQueueLoading) return;
+  const secondaryLocations = [];
+  for (const block of document.querySelectorAll('[data-secondary-storage-index]')) {
+    const part = activePutAwayParts[Number(block.dataset.secondaryStorageIndex)];
+    const isOverstock = block.querySelector('[data-secondary-destination]').value === 'overstock';
+    const clear = block.querySelector('[data-secondary-clear]')?.checked;
+    if (!isOverstock && !clear) continue;
+    const location = isOverstock ? block.querySelector('[data-secondary-location]').value.trim() : '';
+    if (isOverstock && !location) {
+      setStatus(`Enter an overstock location for ${part.sku}.`, 'error');
+      document.getElementById('printPutAwayError').textContent = `Enter an overstock location for ${part.sku}.`;
+      block.querySelector('[data-secondary-location]').focus(); return;
+    }
+    secondaryLocations.push({ sku: part.sku, token: part.secondaryState.token, location });
+  }
+  const saved = await putAwayPrintItem(itemId, { secondaryLocations });
+  if (saved) closePutAwayReview();
 }
 
 function renderCatalog() {
@@ -1120,6 +1176,7 @@ function renderCatalog() {
 
 function renderQueueCard(item) {
   const isCustom = item.sourceType === 'custom';
+  const manualCad = isManualCadPrintItem(item);
   const isComplete = item.stageKey === 'complete';
   const isNeedsPrinted = item.stageKey === 'needs_printed';
   const isPostDye = item.stageKey === 'post_dye';
@@ -1197,7 +1254,7 @@ function renderQueueCard(item) {
   const customKey = isCustom ? customPrintOrientationKey(item) : '';
   const stlLink = customKey ? renderStlDownloadLink(customKey, 'Download file')
     : isNeedsPrinted && !isCustom && sku ? renderStlDownloadLink(sku, childItems.length > 0 ? 'Parent STL' : 'Download model') : '';
-  const orientationLink = isNeedsPrinted && customKey && PRINT_QUEUE_CONFIG.supportsPreformBuild && !/\.form$/i.test(item.customFileName || '')
+  const orientationLink = isNeedsPrinted && customKey && !manualCad && PRINT_QUEUE_CONFIG.supportsPreformBuild && !/\.form$/i.test(item.customFileName || '')
     ? `<a class="print-queue-file-link" href="/print_config.html?orient=${encodeURIComponent(customKey)}" target="_blank" rel="noopener">Orientation</a>` : '';
   const qcPdfLink = isPostDye && !isCustom && sku
     ? renderQcPdfLink(sku)
@@ -1276,9 +1333,10 @@ function renderQueueCard(item) {
                 ? 'print-queue-card__child-location'
                 : 'print-queue-card__child-qty';
               return `
-                <div class="print-queue-card__child">
+                <div class="print-queue-card__child${childItem.isRework ? ' print-queue-card__child--rework' : ''}">
                   <span class="print-queue-card__child-sku">${escapeHtml(childItem.sku)}</span>
                   <span class="print-queue-card__child-type">${escapeHtml(childItem.typeRaw || 'UNKNOWN')}</span>
+                  ${childItem.isRework ? '<span class="print-queue-rework-badge">REWORK</span>' : ''}
                   <span class="${childRightClass}" title="${escapeHtmlAttribute(childRightLabel)}">${escapeHtml(childRightLabel)}</span>
                   ${isNeedsPrinted ? renderStlDownloadLink(childItem.sku) : ''}
                 </div>
@@ -1291,7 +1349,7 @@ function renderQueueCard(item) {
 
   return `
     <article
-      class="print-queue-card${hasAwaitingPartsOrders ? ' print-queue-card--awaiting-parts' : ''}"
+      class="print-queue-card${hasAwaitingPartsOrders ? ' print-queue-card--awaiting-parts' : ''}${item.isRework ? ' print-queue-card--rework' : ''}"
       draggable="${item.savedBuild ? 'false' : 'true'}"
       data-print-item-id="${escapeHtmlAttribute(item.id)}"
       data-print-item-stage="${escapeHtmlAttribute(item.stageKey)}"
@@ -1308,6 +1366,8 @@ function renderQueueCard(item) {
         </div>
       </div>
       <div class="print-queue-card__meta">
+        ${manualCad ? '<span title="Download and prepare this CAD file in your slicer. Upload a prepared FORM file to use automatic PreForm builds.">STEP/STP · Manual preparation</span>' : ''}
+        ${item.isRework ? '<span class="print-queue-rework-badge">REWORK · Excluded from PreForm</span>' : ''}
         <span>${escapeHtml(typeLabel)}</span>
         ${item.rsq ? `<span>RSQ ${escapeHtml(item.rsq)}</span>` : ''}
         ${childItems.length > 0 ? `<span>${escapeHtml(childItems.length + 1)} parts</span>` : ''}
@@ -1354,7 +1414,7 @@ function renderBoard() {
           <span title="${escapeHtmlAttribute(jobLabel)}">${escapeHtml(quantityLabel)}</span>
         </header>
         <div class="print-queue-column__body">
-          ${stage.key === 'needs_printed' ? '<div class="print-file-drop-hint"><span>Drop STL, 3MF or FORM files here</span><button type="button" data-print-file-browse>Choose files</button></div>' : ''}
+          ${stage.key === 'needs_printed' ? '<div class="print-file-drop-hint"><span>Drop STL, 3MF, FORM, STEP or STP files here</span><button type="button" data-print-file-browse>Choose files</button></div>' : ''}
           ${items.length
             ? items.map(renderQueueCard).join('')
             : '<p class="print-queue-empty">No jobs.</p>'}
@@ -1552,7 +1612,7 @@ async function updatePrintItemQuantity(itemId, quantity) {
   }
 }
 
-async function putAwayPrintItem(itemId) {
+async function putAwayPrintItem(itemId, { secondaryLocations = [] } = {}) {
   const normalizedId = Number(itemId);
   if (!Number.isInteger(normalizedId) || normalizedId <= 0 || printQueueLoading) {
     return;
@@ -1560,20 +1620,30 @@ async function putAwayPrintItem(itemId) {
 
   setLoading(true);
   setStatus('Putting print job away...', 'info');
+  const confirmButton = document.getElementById('printPutAwayConfirmBtn');
+  if (confirmButton) { confirmButton.disabled = true; confirmButton.textContent = secondaryLocations.length ? 'Saving locations…' : 'Putting away…'; }
 
   try {
     const response = await fetch(`/api/print-queue/${encodeURIComponent(normalizedId)}/put-away`, {
       method: 'POST',
-      headers: { Accept: 'application/json' },
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ secondaryLocations }),
     });
     const data = await readJsonResponse(response, 'Failed to put away print job');
 
     setLoading(false);
     await fetchPrintQueue({ silent: true, includeCatalog: false });
-    setStatus(formatPutAwayResultMessage(data), data.awaitingPartsChatError ? 'error' : 'success');
+    const locationWarnings = (data.secondaryLocationSyncErrors || []).join(' ');
+    setStatus([formatPutAwayResultMessage(data), locationWarnings].filter(Boolean).join(' '), data.awaitingPartsChatError || locationWarnings ? 'error' : 'success');
+    return true;
   } catch (err) {
     setStatus(`Error: ${err.message}`, 'error');
     setLoading(false);
+    const errorMessage = document.getElementById('printPutAwayError');
+    if (errorMessage) errorMessage.textContent = err.message;
+    return false;
+  } finally {
+    if (confirmButton) { confirmButton.disabled = false; confirmButton.textContent = 'Put Away'; }
   }
 }
 

@@ -9,7 +9,7 @@ const content = Buffer.from('solid upload\nendsolid upload');
 const checksum = crypto.createHash('md5').update(content).digest('hex');
 const uploaded = { id: 'native-upload-id', name: 'part.stl', size: String(content.length), md5Checksum: checksum, modifiedTime: 'v1', webViewLink: 'https://drive.google.com/file/d/native-upload-id/view', appProperties: { printQueueUpload: 'true' } };
 
-function fixture({ existing = [], failStart = false, badChecksum = false, badSession = false } = {}) {
+function fixture({ existing = [], failStart = false, badChecksum = false, badSession = false, fileName = 'part.stl' } = {}) {
   const calls = [];
   const private_key = crypto.generateKeyPairSync('rsa', { modulusLength: 1024, privateKeyEncoding: { type: 'pkcs8', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } }).privateKey;
   const response = (data, status = 200, headers = {}) => ({ ok: status < 400, status, headers: new Map(Object.entries(headers)), json: async () => data });
@@ -32,12 +32,12 @@ function fixture({ existing = [], failStart = false, badChecksum = false, badSes
       assert.deepEqual(options.body, content); assert.equal(options.headers['Content-Length'], String(content.length));
       return response({ ...uploaded, md5Checksum: badChecksum ? 'wrong' : checksum });
     }
-    if (parsed.pathname.endsWith('/native-upload-id')) return response(uploaded);
+    if (parsed.pathname.endsWith('/native-upload-id')) return response({ ...uploaded, name: fileName });
     throw new Error(`Unexpected request: ${url}`);
   };
   const context = vm.createContext({ Buffer, URL, URLSearchParams, __dirname: path.join(__dirname, '..'), console: { info() {}, warn() {} },
     process: { env: { GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({ client_email: 'fixture@example.invalid', private_key }), PREFORM_VERBOSE_LOGS: '0', PREFORM_LOG_FULL_RESPONSES: '0' } }, module: { exports: {} },
-    require: (name) => name === 'node-fetch' ? fetch : name === './pickListService' ? { normalizeSku: (s) => String(s || '').trim().toUpperCase() } : name === './preformProjects' ? require('../preformProjects') : require(name),
+    require: (name) => name === 'node-fetch' ? fetch : name === './pickListService' ? { normalizeSku: (s) => String(s || '').trim().toUpperCase() } : name === './preformProjects' ? require('../preformProjects') : name === './printQueueService' ? require('../printQueueService') : require(name),
   });
   vm.runInContext(source, context);
   return { calls, service: context.module.exports,
@@ -86,3 +86,12 @@ test('custom uploads never replace catalog SKU files but remain available by the
   const key = `DRIVEFILE:${Buffer.from(uploaded.id).toString('hex').toUpperCase()}`;
   assert.equal((await f.service.getDriveModelFileForSku(key)).id, uploaded.id);
 });
+
+for (const fileName of ['part.step', 'part.STP']) {
+  test(`the original ${fileName} remains downloadable even with legacy STL-only library settings`, async () => {
+    const f = fixture({ fileName });
+    const key = `DRIVEFILE:${Buffer.from(uploaded.id).toString('hex').toUpperCase()}`;
+    const result = await f.service.getDriveModelFileForSku(key, { stlExtensions: 'stl' });
+    assert.equal(result.id, uploaded.id); assert.equal(result.name, fileName);
+  });
+}
