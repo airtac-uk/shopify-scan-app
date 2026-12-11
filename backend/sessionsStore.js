@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const { createOrderSummaryStore } = require('./orderPageSummaryService');
 const { createPrintOrientationRequestStore } = require('./printOrientationRequests');
 const { createPreformProjectStore } = require('./preformProjects');
+const { createPrintQueueUploadStore } = require('./printQueueUploads');
 
 function resolveSessionDbPath() {
   const configuredPath = String(process.env.SESSION_DB || '').trim();
@@ -26,6 +27,7 @@ if (!fs.existsSync(path.dirname(dbPath))) {
 const db = new Database(dbPath);
 const printOrientationRequestStore = createPrintOrientationRequestStore(db);
 const preformProjectStore = createPreformProjectStore(db);
+const printQueueUploadStore = createPrintQueueUploadStore(db);
 console.log('Better-SQLite3 DB connected at', dbPath);
 
 function normalizePrintQueueKey(value) {
@@ -1259,6 +1261,7 @@ function addKnownUsersFromColumn(users, { table, column, shop = null } = {}) {
 module.exports = {
   ...printOrientationRequestStore,
   ...preformProjectStore,
+  ...printQueueUploadStore,
   /**
    * Save session for a shop
    * @param {string} shop 

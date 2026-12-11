@@ -272,7 +272,7 @@ function renderBuildContentsTable() {
       ? `Showing ${build.count} parts in Build ${build.index}. All builds shows every SKU, including parts packed into the other ${savedProject.builds.length - 1} builds.`
       : `${build.count} parts in this build.`;
   $('buildParts').innerHTML = `<table class="print-build-parts"><thead><tr><th>Part</th><th>Purpose</th><th>Qty</th><th>${all ? 'Builds' : ''}</th></tr></thead><tbody>${rows.map((part) => `
-    <tr><td><strong>${escapeHtml(part.sku || part.title)}</strong>${part.title && part.title !== part.sku ? `<small>${escapeHtml(part.title)}</small>` : ''}</td>
+    <tr><td><strong>${escapeHtml(part.sku || part.title)}</strong>${part.title && part.title !== part.sku ? `<small>${escapeHtml(part.title)}</small>` : ''}${part.notes ? `<small>Instructions: ${escapeHtml(part.notes)}</small>` : ''}</td>
     <td>${part.purpose === 'overstock' ? 'Overstock' : 'Queued'}</td><td>${part.quantity}</td><td>${all
       ? `<div class="print-build-part-locations">${part.locations.map((location) => `<button type="button" data-build-contents-key="${escapeHtml(location.key)}" aria-label="View Build ${location.index}, containing ${location.quantity} of ${escapeHtml(part.sku || part.title)}">Build ${location.index} × ${location.quantity}</button>`).join('')}</div>`
       : part.purpose === 'overstock' && !build.releasedAt

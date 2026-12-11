@@ -442,6 +442,19 @@ test('custom FORM files need no library pose while unorientated STL siblings sti
   });
 });
 
+test('uploaded custom STLs preserve their job name, quantity and special instructions through orientation and packing', async (t) => {
+  const uploaded = file('upload', { id: 'Uploaded_File_Case', name: 'brace.stl', appProperties: { printQueueUpload: 'true' } });
+  const f = fixture(t, { files: [uploaded] });
+  const custom = item('', 3, { id: 90, sourceType: 'custom', title: 'Brace prototype', customFileName: 'brace.stl',
+    customFileUrl: `https://drive.google.com/file/d/${uploaded.id}/view`, notes: 'Black; keep matching sets together' });
+  await assert.rejects(f.prepare([custom], { partOrientations: {} }), { code: 'PRINT_ORIENTATION_REQUIRED' });
+  const key = `DRIVEFILE:${Buffer.from(uploaded.id).toString('hex').toUpperCase()}`;
+  const result = await f.prepare([custom], { partOrientations: { [key]: saved(uploaded) } });
+  assert.equal(result.preform.importedCount, 3);
+  assert.ok(result.preform.builds.flatMap((build) => build.jobs).every((job) => job.title === custom.title && job.notes === custom.notes && job.driveFileId === uploaded.id));
+  assert.ok(result.preform.builds.flatMap((build) => build.parts).every((part) => part.notes === custom.notes));
+});
+
 test('FORM builds repack and accept overstock without library records, preserving native poses and quantities', async (t) => {
   const native = file('A', { name: 'A.form' });
   const f = fixture(t, { files: [native] });

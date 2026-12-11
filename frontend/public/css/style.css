@@ -3444,7 +3444,6 @@ button.pick-verify-item-image:focus-visible:not(:disabled) {
 
 .print-queue-actions button,
 .print-catalog-add-btn,
-.print-custom-form button,
 .print-settings-form button,
 .print-queue-put-away-btn,
 .print-queue-delete-btn,
@@ -3505,13 +3504,6 @@ button.pick-verify-item-image:focus-visible:not(:disabled) {
   color: #ff7b72;
 }
 
-.print-queue-overview {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
-  margin-bottom: 16px;
-}
-
 .print-queue-stat {
   padding: 14px 16px;
 }
@@ -3535,7 +3527,7 @@ button.pick-verify-item-image:focus-visible:not(:disabled) {
 
 .print-queue-entry-grid {
   display: grid;
-  grid-template-columns: minmax(0, 2fr) minmax(320px, 0.9fr);
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
   align-items: start;
   margin-bottom: 18px;
@@ -3562,8 +3554,6 @@ button.pick-verify-item-image:focus-visible:not(:disabled) {
 }
 
 .print-queue-search,
-.print-custom-form input,
-.print-custom-form textarea,
 .print-settings-form input {
   width: 100%;
   box-sizing: border-box;
@@ -3785,35 +3775,17 @@ button.pick-verify-item-image:focus-visible:not(:disabled) {
   line-height: 1.4;
 }
 
-.print-custom-form {
-  display: grid;
-  gap: 12px;
-}
-
 .print-settings-form {
   display: grid;
   gap: 12px;
 }
 
-.print-custom-form label,
 .print-settings-form label {
   display: grid;
   gap: 6px;
   color: #d0d9e4;
   font-size: 13px;
   font-weight: 700;
-}
-
-.print-custom-form textarea {
-  min-height: 92px;
-  resize: vertical;
-}
-
-.print-custom-form button {
-  justify-self: start;
-  min-width: 160px;
-  padding: 10px 14px;
-  background: #2a7dff;
 }
 
 .print-settings-form button {
@@ -6587,8 +6559,7 @@ button.pick-verify-item-image:focus-visible:not(:disabled) {
   }
 
   .print-queue-controls,
-  .print-queue-entry-grid,
-  .print-queue-overview {
+  .print-queue-entry-grid {
     grid-template-columns: 1fr;
   }
 
@@ -6597,11 +6568,6 @@ button.pick-verify-item-image:focus-visible:not(:disabled) {
   .print-queue-search {
     width: 100%;
     max-width: none;
-  }
-
-  .print-custom-form button {
-    width: 100%;
-    justify-self: stretch;
   }
 
   .print-settings-form button {
@@ -8232,7 +8198,6 @@ html.theme-light .print-queue-card__head h3 {
 }
 
 html.theme-light .print-queue-actions button,
-html.theme-light .print-custom-form button,
 html.theme-light .print-settings-form button {
   background: #1f67ad;
 }
@@ -8250,8 +8215,6 @@ html.theme-light .print-queue-status-action:focus-visible {
 }
 
 html.theme-light .print-queue-search,
-html.theme-light .print-custom-form input,
-html.theme-light .print-custom-form textarea,
 html.theme-light .print-settings-form input {
   background: #ffffff;
   color: #1b2f43;
@@ -13130,6 +13093,26 @@ html.theme-light #printUrgentOrientationMessage[data-type="error"] { color: #a42
 .print-saved-build-row .print-build-recovery-notice { color: #efbc68; font-weight: 600; }
 html.theme-light .print-saved-build-row .print-build-recovery-notice { color: #835400; }
 #buildIssues[data-recovered="true"] { border-color: #d8a354; }
+.print-file-drop-hint { display: grid; gap: 8px; border: 1px dashed #53677d; border-radius: 8px; padding: 14px; margin-bottom: 12px; text-align: center; font-size: 13px; color: #aabed1; }
+.print-file-drop-hint button { margin: 0; width: 100%; font-size: 13px; }
+.print-queue-column.is-file-drop-target { outline: 3px solid #65b7ff; background: #20344b; }
+.print-file-upload-dialog { width: min(700px, calc(100vw - 40px)); max-height: 85vh; box-sizing: border-box; overflow-y: auto; color: #e7eef7; background: #161e28; border: 1px solid #52667c; border-radius: 14px; padding: 24px; }
+.print-file-upload-dialog::backdrop { background: #000a; }
+.print-file-upload-dialog h2 { margin-top: 0; }
+.print-file-upload-dialog label { display: grid; gap: 5px; margin: 8px 0; font-size: 13px; }
+.print-file-upload-dialog input, .print-file-upload-dialog textarea, .print-file-upload-dialog select { width: 100%; min-width: 0; box-sizing: border-box; padding: 9px; }
+.print-file-upload-row { min-width: 0; border: 1px solid #3a4c62; border-radius: 8px; padding: 12px; margin: 16px 0; }
+.print-file-upload-row legend { max-width: 100%; overflow-wrap: anywhere; padding: 0 5px; }
+.print-file-upload-row legend small { font-size: 12px; color: #aabed1; }
+.print-file-upload-fields { display: grid; grid-template-columns: minmax(0, 1fr) 100px; gap: 12px; }
+.print-file-upload-row progress { width: 100%; height: 8px; }
+.print-file-upload-row-status { font-size: 13px; overflow-wrap: anywhere; }
+.print-file-upload-row-status[data-type="error"] { color: #ffaba5; }
+.print-file-upload-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.print-file-upload-actions button { width: auto; margin: 0; }
+html.theme-light .print-file-upload-dialog { background: #fff; color: #172c41; }
+html.theme-light .print-file-drop-hint { color: #38526b; }
+@media (max-width: 500px) { .print-file-upload-dialog { padding: 15px; } .print-file-upload-fields { grid-template-columns: minmax(0, 1fr) 80px; gap: 8px; } }
 .print-build-reservation { font-size: 13px; font-weight: 700; }
 .print-build-reservation a { color: #f0bc76; }
 .print-build-selectors { display: flex; flex-wrap: wrap; gap: 12px; }

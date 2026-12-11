@@ -8,6 +8,7 @@ const { getBuildReadiness, projectError } = require('./preformProjects');
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 const DRIVE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const DRIVE_READ_SCOPE = 'https://www.googleapis.com/auth/drive.readonly';
+const DRIVE_UPLOAD_SCOPE = `${DRIVE_READ_SCOPE} https://www.googleapis.com/auth/drive.file`;
 const DEFAULT_DOWNLOAD_ROOT = path.resolve(__dirname, './tmp/preform-builds');
 const PREFORM_BUILD_DIR_PREFIX = 'sls-build-';
 const DEFAULT_PREFORM_BUILD_RETENTION_HOURS = 0;
@@ -26,7 +27,7 @@ const PREFORM_PACKING_POLICY = {
 };
 const PREFORM_LOG_PREFIX = '[PreForm]';
 
-let cachedDriveToken = null;
+const cachedDriveTokens = new Map();
 const preorientedModelFiles = new Map();
 const formPreviewRequests = new Map();
 
@@ -269,10 +270,12 @@ function getServiceAccountCredentials() {
   return null;
 }
 
-async function getDriveAccessToken() {
+async function getDriveAccessToken({ write = false } = {}) {
   const explicitToken = String(process.env.GOOGLE_DRIVE_ACCESS_TOKEN || '').trim();
   if (explicitToken) return explicitToken;
 
+  const scope = write ? DRIVE_UPLOAD_SCOPE : DRIVE_READ_SCOPE;
+  const cachedDriveToken = cachedDriveTokens.get(scope);
   if (cachedDriveToken && cachedDriveToken.expiresAt > Date.now() + 60000) {
     return cachedDriveToken.accessToken;
   }
@@ -284,7 +287,7 @@ async function getDriveAccessToken() {
   const assertionHeader = base64Url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
   const assertionPayload = base64Url(JSON.stringify({
     iss: credentials.client_email,
-    scope: DRIVE_READ_SCOPE,
+    scope,
     aud: DRIVE_TOKEN_URL,
     iat: nowSeconds,
     exp: nowSeconds + 3600,
@@ -312,16 +315,17 @@ async function getDriveAccessToken() {
     throw new Error(data.error_description || data.error || 'Failed to authenticate with Google Drive');
   }
 
-  cachedDriveToken = {
+  const token = {
     accessToken: data.access_token,
     expiresAt: Date.now() + (Math.max(60, Number(data.expires_in) || 3600) * 1000),
   };
-
-  return cachedDriveToken.accessToken;
+  cachedDriveTokens.set(scope, token);
+  return token.accessToken;
 }
 
-async function driveFetch(url, options = {}) {
-  const accessToken = await getDriveAccessToken();
+async function driveFetch(url, options = {}, { write = false } = {}) {
+  const accessToken = await getDriveAccessToken({ write });
+  if (write && !accessToken) throw projectError('Google Drive uploads need service-account credentials or a write-enabled access token.', 503);
   const apiKey = String(process.env.GOOGLE_DRIVE_API_KEY || process.env.GOOGLE_API_KEY || '').trim();
   const requestUrl = new URL(url);
 
@@ -381,6 +385,7 @@ function compactName(value) {
 }
 
 function scoreDriveFileForSku(file, sku, allowedExtensions) {
+  if (file?.appProperties?.printQueueUpload === 'true') return -1;
   const extension = getFileExtension(file?.name);
   if (!allowedExtensions.includes(extension)) return -1;
 
@@ -507,7 +512,7 @@ async function listDriveFilesForSku(sku, settings = {}) {
     qParts.push(`(${parents})`);
   }
   return listDriveFilesByQuery(qParts.join(' and '), {
-    fields: 'id,name,mimeType,size,modifiedTime,webViewLink,webContentLink', pageSize: 100,
+    fields: 'id,name,mimeType,size,modifiedTime,webViewLink,webContentLink,appProperties', pageSize: 100,
   });
 }
 
@@ -642,6 +647,57 @@ async function getDriveModelFileForSku(sku, settings = {}) {
   return findDriveFileForSku(sku, settings);
 }
 
+async function getPrintUploadFolders(settings = {}) {
+  const uploadFolder = String(process.env.PRINT_UPLOAD_DRIVE_FOLDER_ID || '').trim();
+  return Promise.all((uploadFolder ? [uploadFolder] : getDriveFolderIds(settings)).map(async (id) => {
+    let file;
+    try { file = await getDriveFileMetadata(id, { fields: 'id,name,mimeType,driveId,capabilities(canAddChildren)' }); }
+    catch (err) { throw projectError('The app cannot access the Google Drive upload folder. Ask an administrator to share it with the app as Editor, then retry.', 503); }
+    return { id, name: file.name, sharedDrive: Boolean(file.driveId), writable: file.mimeType === DRIVE_FOLDER_MIME_TYPE && file.capabilities?.canAddChildren === true };
+  }));
+}
+
+async function uploadPrintModelToDrive({ fileName, buffer, folderId, uploadId, shop }) {
+  if (!Buffer.isBuffer(buffer) || !buffer.length) throw projectError('The uploaded file is empty.', 400);
+  const shopKey = crypto.createHash('sha256').update(String(shop)).digest('hex');
+  const properties = { printQueueUpload: 'true', printUploadId: uploadId, printUploadShop: shopKey };
+  const fields = 'id,name,mimeType,size,modifiedTime,webViewLink,md5Checksum,appProperties';
+  const conditions = Object.entries(properties).map(([key, value]) => `appProperties has { key='${escapeDriveQueryValue(key)}' and value='${escapeDriveQueryValue(value)}' }`);
+  const existing = await listDriveFilesByQuery(`trashed = false and '${escapeDriveQueryValue(folderId)}' in parents and ${conditions.join(' and ')}`, { fields, pageSize: 100 });
+  const checksum = crypto.createHash('md5').update(buffer).digest('hex');
+  if (existing.length) {
+    const found = existing.find((file) => file.name === fileName && Number(file.size) === buffer.length && file.md5Checksum === checksum);
+    if (!found) throw projectError('This upload reference already belongs to different file contents. Choose the file again.', 409);
+    return found;
+  }
+  const url = new URL('https://www.googleapis.com/upload/drive/v3/files');
+  url.searchParams.set('uploadType', 'resumable');
+  url.searchParams.set('supportsAllDrives', 'true');
+  url.searchParams.set('fields', fields);
+  const start = await driveFetch(url.toString(), {
+    method: 'POST', headers: { 'Content-Type': 'application/json; charset=UTF-8', 'X-Upload-Content-Type': 'application/octet-stream', 'X-Upload-Content-Length': String(buffer.length) },
+    body: JSON.stringify({ name: fileName, parents: [folderId], appProperties: properties }),
+  }, { write: true });
+  const failUpload = async (response) => {
+    const data = await response.json().catch(() => ({}));
+    const reason = data.error?.errors?.[0]?.reason;
+    if (reason === 'storageQuotaExceeded') throw projectError('Google Drive cannot store this upload with the app’s service account. Use a Shared Drive folder or configure delegated user access. No print job was added.', 422);
+    throw projectError(`Google Drive upload failed: ${data.error?.message || response.statusText || response.status}`, 502);
+  };
+  if (!start.ok) await failUpload(start);
+  const location = start.headers.get('location');
+  if (!location) throw projectError('Google Drive did not provide an upload session. Please retry.', 502);
+  const session = new URL(location);
+  if (session.protocol !== 'https:' || !session.hostname.endsWith('.googleapis.com')) throw projectError('Google Drive returned an invalid upload session.', 502);
+  const complete = await driveFetch(session.toString(), {
+    method: 'PUT', headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(buffer.length) }, body: buffer,
+  }, { write: true });
+  if (!complete.ok) await failUpload(complete);
+  const file = await complete.json();
+  if (!file.id || Number(file.size) !== buffer.length || file.md5Checksum !== checksum) throw projectError('Google Drive could not verify the complete uploaded file. Please retry.', 502);
+  return file;
+}
+
 async function findDriveQcPdfForSku(sku, settings = {}) {
   const files = await listDrivePdfFilesForSku(sku);
   const rootFolderIds = getDriveFolderIds(settings);
@@ -773,8 +829,9 @@ function expandQueueItemToBuildParts(item) {
     parts.push({
       sourceType: 'custom',
       sku: '',
-      title: String(item.customFileName || item.title || `Custom ${queueItemId || ''}`).trim(),
+      title: String(item.title || item.customFileName || `Custom ${queueItemId || ''}`).trim(),
       typeRaw: 'CUSTOM',
+      notes: String(item.notes || '').trim(),
       quantity: Math.max(1, Number(item.quantity) || 1),
       customFileUrl: String(item.customFileUrl || '').trim(),
       queueItemIds: Number.isFinite(queueItemId) ? [queueItemId] : [],
@@ -1053,6 +1110,7 @@ function summarizeBuildJobs(jobs) {
         purpose: job.purpose || 'queued',
         sku: job.sku,
         title: job.title,
+        notes: job.notes || '',
         typeRaw: job.typeRaw,
         quantity: 0,
         queueItemIds: [],
@@ -2360,6 +2418,8 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
 }
 
 module.exports = {
+  getPrintUploadFolders,
+  uploadPrintModelToDrive,
   getPendingPreformProjectParts,
   getPreformProjectRecoveryStatus,
   updateSavedPreformProject,

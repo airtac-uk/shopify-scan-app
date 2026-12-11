@@ -324,6 +324,15 @@ function renderStlDownloadLink(sku, label = 'Model') {
   `;
 }
 
+function customPrintOrientationKey(item) {
+  try {
+    const url = new URL(item.customFileUrl);
+    if (!['drive.google.com', 'docs.google.com'].includes(url.hostname)) return '';
+    const id = url.pathname.match(/\/file\/d\/([^/]+)/)?.[1] || url.searchParams.get('id');
+    return id ? `DRIVEFILE:${Array.from(id).map((char) => char.charCodeAt(0).toString(16).padStart(2, '0')).join('').toUpperCase()}` : '';
+  } catch (err) { return ''; }
+}
+
 function renderQcPdfLink(sku, label = 'QC PDF') {
   const normalizedSku = String(sku || '').trim().toUpperCase();
   if (!normalizedSku) return '';
@@ -1004,43 +1013,6 @@ function confirmPutAwayReview() {
   putAwayPrintItem(itemId);
 }
 
-function renderOverview() {
-  const container = document.getElementById('printQueueOverview');
-  if (!container) return;
-
-  const activeItems = printQueueItems.filter((item) => item.stageKey !== 'complete');
-  const needsPrintedItems = printQueueItems.filter((item) => item.stageKey === 'needs_printed');
-  const inBuildItems = printQueueItems.filter((item) => item.stageKey === 'in_build');
-  const completeItems = printQueueItems.filter((item) => item.stageKey === 'complete');
-  const sumQty = (items) => items.reduce((sum, item) => sum + getPrintItemTotalQuantity(item), 0);
-
-  const stats = [
-    {
-      label: 'Needs Printed',
-      value: formatPartQuantity(sumQty(needsPrintedItems)),
-    },
-    {
-      label: getStageLabel('in_build'),
-      value: formatPartQuantity(sumQty(inBuildItems)),
-    },
-    {
-      label: 'Active Qty',
-      value: formatPartQuantity(sumQty(activeItems)),
-    },
-    {
-      label: 'Complete Shown',
-      value: completeItems.length,
-    },
-  ];
-
-  container.innerHTML = stats.map((stat) => `
-    <article class="print-queue-stat">
-      <p>${escapeHtml(stat.label)}</p>
-      <strong>${escapeHtml(stat.value)}</strong>
-    </article>
-  `).join('');
-}
-
 function renderCatalog() {
   const container = document.getElementById('printCatalogList');
   if (!container) return;
@@ -1222,9 +1194,11 @@ function renderQueueCard(item) {
   const fileLink = isCustom && item.customFileUrl
     ? `<a class="print-queue-file-link" href="${escapeHtmlAttribute(item.customFileUrl)}" target="_blank" rel="noopener">Open File</a>`
     : '';
-  const stlLink = isNeedsPrinted && !isCustom && sku
-    ? renderStlDownloadLink(sku, childItems.length > 0 ? 'Parent STL' : 'Download model')
-    : '';
+  const customKey = isCustom ? customPrintOrientationKey(item) : '';
+  const stlLink = customKey ? renderStlDownloadLink(customKey, 'Download file')
+    : isNeedsPrinted && !isCustom && sku ? renderStlDownloadLink(sku, childItems.length > 0 ? 'Parent STL' : 'Download model') : '';
+  const orientationLink = isNeedsPrinted && customKey && PRINT_QUEUE_CONFIG.supportsPreformBuild && !/\.form$/i.test(item.customFileName || '')
+    ? `<a class="print-queue-file-link" href="/print_config.html?orient=${encodeURIComponent(customKey)}" target="_blank" rel="noopener">Orientation</a>` : '';
   const qcPdfLink = isPostDye && !isCustom && sku
     ? renderQcPdfLink(sku)
     : '';
@@ -1349,6 +1323,7 @@ function renderQueueCard(item) {
         <span>${escapeHtml(formatTimestamp(item.updatedAt || item.createdAt))}</span>
         ${fileLink}
         ${stlLink}
+        ${orientationLink}
         ${qcPdfLink}
         ${putAwayButton}
       </div>
@@ -1379,6 +1354,7 @@ function renderBoard() {
           <span title="${escapeHtmlAttribute(jobLabel)}">${escapeHtml(quantityLabel)}</span>
         </header>
         <div class="print-queue-column__body">
+          ${stage.key === 'needs_printed' ? '<div class="print-file-drop-hint"><span>Drop STL, 3MF or FORM files here</span><button type="button" data-print-file-browse>Choose files</button></div>' : ''}
           ${items.length
             ? items.map(renderQueueCard).join('')
             : '<p class="print-queue-empty">No jobs.</p>'}
@@ -1441,7 +1417,6 @@ async function fetchPrintQueue({ silent = false, includeCatalog = false } = {}) 
       await fetchPrintCatalog();
     }
 
-    renderOverview();
     renderBoard();
     renderCatalog();
     updateLastUpdatedLabel();
@@ -1454,7 +1429,6 @@ async function fetchPrintQueue({ silent = false, includeCatalog = false } = {}) 
     }
   } catch (err) {
     setStatus(`Error: ${err.message}`, 'error');
-    renderOverview();
     renderBoard();
   } finally {
     setLoading(false);
@@ -1507,59 +1481,6 @@ async function addCatalogSkuToQueue(sku, quantity = null) {
       return;
     }
 
-    setStatus(`Error: ${err.message}`, 'error');
-    setLoading(false);
-  }
-}
-
-async function addCustomPrintJob(event) {
-  event.preventDefault();
-  if (printQueueLoading) return;
-
-  const titleInput = document.getElementById('printCustomTitle');
-  const quantityInput = document.getElementById('printCustomQuantity');
-  const fileUrlInput = document.getElementById('printCustomFileUrl');
-  const notesInput = document.getElementById('printCustomNotes');
-  const title = String(titleInput?.value || '').trim();
-  const quantity = Math.max(1, Math.floor(Number(quantityInput?.value) || 1));
-  const customFileUrl = String(fileUrlInput?.value || '').trim();
-  const notes = String(notesInput?.value || '').trim();
-
-  if (!title) {
-    setStatus('Enter a custom file or job name.', 'error');
-    return;
-  }
-
-  setLoading(true);
-  setStatus(`Adding ${title}...`, 'info');
-
-  try {
-    const response = await fetch(withQueueParam('/api/print-queue/custom'), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      },
-      body: JSON.stringify({
-        title,
-        quantity,
-        queueKey: PRINT_QUEUE_KEY,
-        customFileName: title,
-        customFileUrl,
-        notes,
-      }),
-    });
-    await readJsonResponse(response, 'Failed to add custom print job');
-
-    if (titleInput) titleInput.value = '';
-    if (quantityInput) quantityInput.value = '1';
-    if (fileUrlInput) fileUrlInput.value = '';
-    if (notesInput) notesInput.value = '';
-
-    setLoading(false);
-    await fetchPrintQueue({ silent: true, includeCatalog: false });
-    setStatus(`Added custom job ${title}.`, 'success');
-  } catch (err) {
     setStatus(`Error: ${err.message}`, 'error');
     setLoading(false);
   }
@@ -2245,7 +2166,6 @@ document.addEventListener('DOMContentLoaded', () => {
   const buildBtn = document.getElementById('printQueueBuildBtn');
   const catalogSearch = document.getElementById('printCatalogSearch');
   const catalogList = document.getElementById('printCatalogList');
-  const customForm = document.getElementById('printCustomForm');
   const board = document.getElementById('printQueueBoard');
   const putAwayModal = document.getElementById('printPutAwayModal');
   const putAwayCancelBtn = document.getElementById('printPutAwayCancelBtn');
@@ -2291,10 +2211,6 @@ document.addEventListener('DOMContentLoaded', () => {
       if (quantity === null) return;
       addCatalogSkuToQueue(sku, quantity);
     });
-  }
-
-  if (customForm) {
-    customForm.addEventListener('submit', addCustomPrintJob);
   }
 
   if (board) {

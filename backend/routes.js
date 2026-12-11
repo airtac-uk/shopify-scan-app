@@ -46,6 +46,8 @@ const {
 } = require('./printQueueService');
 const {
   preparePreformBuildFromQueueItems,
+  getPrintUploadFolders,
+  uploadPrintModelToDrive,
   getPendingPreformProjectParts,
   getPreformProjectRecoveryStatus,
   getDriveModelFileForSku,
@@ -59,6 +61,7 @@ const {
   updateSavedPreformProject,
 } = require('./preformBuildService');
 const { createPreformProjectRouter, serializePreformProject, savePreparedPreformProject } = require('./preformProjectRoutes');
+const { createPrintUploadRouter } = require('./printUploadRoutes');
 const {
   getShipmentRatesDetailed,
   getShipmentById,
@@ -8407,6 +8410,7 @@ router.get('/track/:token', (req, res) => {
 });
 
 
+router.use(createPrintUploadRouter({ store: sessionsStore, resolveAuth: resolveAuthenticatedRequest, service: { getPrintUploadFolders, uploadPrintModelToDrive } }));
 router.use(createPreformProjectRouter({
   store: sessionsStore, resolveAuth: resolveAuthenticatedRequest,
   fetchSheet: fetchPickListSheet, buildCatalog: buildPrintCatalogFromSheet,

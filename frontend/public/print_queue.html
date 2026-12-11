@@ -64,8 +64,6 @@
       <div id="printQueueSavedBuildList"></div>
     </section>
 
-    <section id="printQueueOverview" class="print-queue-overview"></section>
-
     <section class="print-queue-entry-grid">
       <section class="print-queue-panel print-queue-panel--catalog">
         <div class="print-queue-panel__head">
@@ -76,34 +74,6 @@
           <input id="printCatalogSearch" class="print-queue-search" type="search" placeholder="Search SKU, type:sls, type:adapter, rsq&gt;2, has:children" autocomplete="off" autocapitalize="characters" aria-label="Search printable catalog" />
         </div>
         <div id="printCatalogList" class="print-catalog-list"></div>
-      </section>
-
-      <section class="print-queue-panel">
-        <div class="print-queue-panel__head">
-          <div>
-            <h2 class="pick-list-section-title">Custom File</h2>
-            <p>Add one-off files to the same workflow.</p>
-          </div>
-        </div>
-        <form id="printCustomForm" class="print-custom-form">
-          <label>
-            <span>File or job name</span>
-            <input id="printCustomTitle" type="text" required autocomplete="off" />
-          </label>
-          <label>
-            <span>Quantity</span>
-            <input id="printCustomQuantity" type="number" min="1" step="1" value="1" />
-          </label>
-          <label>
-            <span>File link</span>
-            <input id="printCustomFileUrl" type="url" placeholder="https://..." autocomplete="off" />
-          </label>
-          <label>
-            <span>Notes</span>
-            <textarea id="printCustomNotes" rows="4"></textarea>
-          </label>
-          <button type="submit">Add Custom Job</button>
-        </form>
       </section>
     </section>
 
@@ -132,5 +102,6 @@
   <script src="/js/auth-guard.js"></script>
   <script src="/js/employee-shell.js"></script>
   <script src="js/print-queue.js"></script>
+  <script src="js/print-file-drop.js"></script>
 </body>
 </html>
