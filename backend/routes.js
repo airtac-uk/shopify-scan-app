@@ -2246,7 +2246,6 @@ function buildShippingRateRouteDiagnostics({ rateResult, shipment, ratePackageCo
       packageCode: shipment?.packageCode || '',
       ratePackageCode,
       confirmation: shipment?.confirmation || '',
-      insuranceProvider: shipment?.insuranceProvider || '',
       shipDate: shipment?.shipDate || '',
       shipTo: shipment?.shipTo || null,
       shipFrom: shipment?.shipFrom || null,
@@ -2293,22 +2292,11 @@ function normalizeShippingPackagesInput(packages, fallbackPackage = {}) {
     .map((pkg) => {
       const weightGrams = Math.floor(Number(pkg?.weightGrams) || 0);
       const dimensions = normalizeShippingPackageDimensionsInput(pkg?.packageDimensions || pkg?.dimensions);
-      const hasInsuredValue = Object.prototype.hasOwnProperty.call(pkg || {}, 'insuredValueAmount')
-        || Object.prototype.hasOwnProperty.call(pkg || {}, 'insuranceValueAmount');
-      const insuredValueAmount = Number(pkg?.insuredValueAmount ?? pkg?.insuranceValueAmount ?? 0);
-      const insuredValueCurrency = String(pkg?.insuredValueCurrency || pkg?.insuranceValueCurrency || 'GBP').trim().toUpperCase();
       if (!Number.isInteger(weightGrams) || weightGrams <= 0 || !dimensions) return null;
-      const normalizedPackage = {
+      return {
         weightGrams,
         dimensions,
       };
-      if (hasInsuredValue && Number.isFinite(insuredValueAmount) && insuredValueAmount > 0) {
-        normalizedPackage.insuredValueAmount = Number.isFinite(insuredValueAmount) && insuredValueAmount > 0
-          ? Number(insuredValueAmount.toFixed(2))
-          : 0;
-        normalizedPackage.insuredValueCurrency = insuredValueCurrency || 'GBP';
-      }
-      return normalizedPackage;
     })
     .filter(Boolean);
 }
@@ -7229,6 +7217,16 @@ router.post('/api/pick-list/shipping/labels', async (req, res) => {
         reusedExistingLabel: true,
         label: summarizeShippingLabel(existingLabel),
         payment,
+      });
+    }
+
+    const quotedInsuranceProvider = String(quote.shipment?.raw?.insurance_provider
+      || quote.shipment?.raw?.insuranceProvider || '').trim().toLowerCase();
+    if (quotedInsuranceProvider !== 'none') {
+      return res.status(409).json({
+        success: false,
+        code: 'SHIPPING_REQUOTE_REQUIRED',
+        error: 'Check shipping rates again so insurance is set to None before buying the label.',
       });
     }
 

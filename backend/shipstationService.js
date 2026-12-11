@@ -259,71 +259,6 @@ function normalizePackageDimensionsForWrite(dimensions) {
   };
 }
 
-function normalizePackageInsuredValueForWrite(pkg = {}) {
-  const hasExplicitAmount = Object.prototype.hasOwnProperty.call(pkg, 'insuredValueAmount')
-    || Object.prototype.hasOwnProperty.call(pkg, 'insuranceValueAmount');
-  const sourceValue = pkg.insuredValue || pkg.insured_value || null;
-  const hasExplicitObject = Boolean(sourceValue && typeof sourceValue === 'object');
-  if (!hasExplicitAmount && !hasExplicitObject) return undefined;
-
-  const rawAmount = hasExplicitAmount
-    ? (pkg.insuredValueAmount ?? pkg.insuranceValueAmount)
-    : sourceValue.amount;
-  const amount = Number(rawAmount);
-  if (!Number.isFinite(amount) || amount <= 0) return null;
-
-  const currency = normalizeId(
-    pkg.insuredValueCurrency
-    || pkg.insuranceValueCurrency
-    || sourceValue?.currency
-    || 'GBP'
-  ).toUpperCase() || 'GBP';
-
-  return {
-    amount: Number(amount.toFixed(2)),
-    currency,
-  };
-}
-
-function getPackageInsuranceSource(pkg = {}) {
-  return pkg?.insured_value
-    || pkg?.insuredValue
-    || pkg?.insured_amount
-    || pkg?.insuredAmount
-    || pkg?.insurance_amount
-    || pkg?.insuranceAmount
-    || null;
-}
-
-function getPackageInsuranceAmount(pkg = {}) {
-  const source = getPackageInsuranceSource(pkg);
-  if (source && typeof source === 'object') {
-    return Number(source.amount ?? source.value ?? 0);
-  }
-  return Number(source || 0);
-}
-
-function hasPositivePackageInsurance(pkg = {}) {
-  const amount = getPackageInsuranceAmount(pkg);
-  return Number.isFinite(amount) && amount > 0;
-}
-
-function normalizePackageInsuranceForPayload(pkg = {}) {
-  const source = getPackageInsuranceSource(pkg);
-  const amount = getPackageInsuranceAmount(pkg);
-  if (!Number.isFinite(amount) || amount <= 0) return null;
-  if (source && typeof source === 'object') {
-    return {
-      amount: Number(amount.toFixed(2)),
-      currency: normalizeId(source.currency || source.currency_code || source.currencyCode || 'GBP').toUpperCase() || 'GBP',
-    };
-  }
-  return {
-    amount: Number(amount.toFixed(2)),
-    currency: normalizeId(pkg.insuredValueCurrency || pkg.insuranceValueCurrency || 'GBP').toUpperCase() || 'GBP',
-  };
-}
-
 function normalizePackageType(pkg) {
   if (!pkg || typeof pkg !== 'object') return null;
   const packageCode = normalizeId(pkg.package_code || pkg.packageCode || pkg.code);
@@ -855,7 +790,6 @@ function normalizeShipment(shipment) {
         packageCode: normalizeId(pkg.package_code || pkg.packageCode),
         weight: normalizePackageWeight(pkg.weight),
         dimensions: normalizePackageDimensions(pkg.dimensions),
-        insuredValue: normalizeMoney(pkg.insured_value || pkg.insuredValue),
       }))
     : [];
   const products = extractShipmentProductRows(shipment)
@@ -878,7 +812,6 @@ function normalizeShipment(shipment) {
     requestedShipmentService: normalizeId(shipment.requested_shipment_service || shipment.requestedShipmentService),
     packageCode: normalizeId(shipment.package_code || shipment.packageCode),
     confirmation: normalizeId(shipment.confirmation),
-    insuranceProvider: normalizeId(shipment.insurance_provider || shipment.insuranceProvider),
     shipDate: normalizeId(shipment.ship_date || shipment.shipDate),
     shipTo: normalizeAddress(shipment.ship_to || shipment.shipTo),
     shipFrom: normalizeAddress(shipment.ship_from || shipment.shipFrom),
@@ -1023,10 +956,9 @@ function normalizePackageUpdateEntries(packages = []) {
     .map((pkg) => {
       const weightGrams = Math.max(1, Math.floor(Number(pkg?.weightGrams) || 0));
       const dimensions = normalizePackageDimensionsForWrite(pkg?.dimensions || pkg?.packageDimensions);
-      const insuredValue = normalizePackageInsuredValueForWrite(pkg);
       const packageCode = normalizeId(pkg?.packageCode || pkg?.package_code);
       if (!weightGrams || !dimensions) return null;
-      return { weightGrams, dimensions, insuredValue, packageCode };
+      return { weightGrams, dimensions, packageCode };
     })
     .filter(Boolean);
 }
@@ -1048,10 +980,9 @@ function buildShipmentPackagesUpdatePayload(existingShipment, packages = [], {
     'confirmation',
     'customs',
     'advanced_options',
-    'insurance_provider',
     'order_source_code',
   ];
-  const payload = {};
+  const payload = { insurance_provider: 'none' };
 
   allowedFields.forEach((field) => {
     const value = pickExistingShipmentField(raw, field);
@@ -1082,7 +1013,6 @@ function buildShipmentPackagesUpdatePayload(existingShipment, packages = [], {
     [
       'package_code',
       'dimensions',
-      'insured_value',
       'label_messages',
       'external_package_id',
       'products',
@@ -1093,10 +1023,6 @@ function buildShipmentPackagesUpdatePayload(existingShipment, packages = [], {
           : pkg[field];
       }
     });
-    const existingInsuredValue = normalizePackageInsuranceForPayload(pkg);
-    if (existingInsuredValue && !hasPositivePackageInsurance(nextPackage)) {
-      nextPackage.insured_value = existingInsuredValue;
-    }
     if (packageCount > 1) {
       nextPackage.package_code = 'package';
     }
@@ -1105,50 +1031,11 @@ function buildShipmentPackagesUpdatePayload(existingShipment, packages = [], {
     }
     nextPackage.weight = { value: packageUpdate.weightGrams, unit: 'gram' };
     nextPackage.dimensions = packageUpdate.dimensions;
-    if (packageUpdate.insuredValue !== undefined && !hasPositivePackageInsurance(nextPackage)) {
-      if (packageUpdate.insuredValue) {
-        nextPackage.insured_value = packageUpdate.insuredValue;
-      } else {
-        delete nextPackage.insured_value;
-      }
-    }
     if (!nextPackage.external_package_id && packageCount > 1) {
       nextPackage.external_package_id = `package-${index + 1}`;
     }
     return nextPackage;
   });
-
-  const missingInsurancePackageIndexes = payload.packages
-    .map((pkg, index) => (hasPositivePackageInsurance(pkg) ? -1 : index))
-    .filter((index) => index >= 0);
-  const hasExplicitInsuranceValues = missingInsurancePackageIndexes
-    .some((index) => normalizedPackages[index]?.insuredValue !== undefined);
-  const hasPositiveInsuranceValue = missingInsurancePackageIndexes
-    .some((index) => Boolean(normalizedPackages[index]?.insuredValue));
-  if (hasExplicitInsuranceValues) {
-    if (hasPositiveInsuranceValue) {
-      const currentProvider = normalizeId(raw.insurance_provider || raw.insuranceProvider).toLowerCase();
-      payload.insurance_provider = currentProvider && currentProvider !== 'none'
-        ? (raw.insurance_provider || raw.insuranceProvider)
-        : 'carrier';
-      const fallbackCurrency = normalizeId(
-        normalizedPackages.find((pkg) => pkg.insuredValue)?.insuredValue?.currency || 'GBP'
-      ).toUpperCase() || 'GBP';
-      payload.packages = payload.packages.map((pkg, index) => ({
-        ...pkg,
-        ...(hasPositivePackageInsurance(pkg)
-          ? {}
-          : {
-              insured_value: normalizedPackages[index]?.insuredValue || {
-                amount: 0,
-                currency: fallbackCurrency,
-              },
-            }),
-      }));
-    } else {
-      payload.insurance_provider = 'none';
-    }
-  }
 
   return payload;
 }
@@ -1200,7 +1087,6 @@ async function updateShipmentPackages({ shipmentId, packages = [], shipToStatePr
       packageCode: pkg.package_code || '',
       weight: pkg.weight || null,
       dimensions: pkg.dimensions || null,
-      insuredValue: pkg.insured_value || null,
       externalPackageId: pkg.external_package_id || '',
     })),
     carrierIdPresent: Boolean(payload.carrier_id),
@@ -1228,7 +1114,6 @@ async function updateShipmentPackages({ shipmentId, packages = [], shipToStatePr
     shipDate: normalizedUpdated?.shipDate || '',
     packageWeights: (normalizedUpdated?.packages || []).map((pkg) => pkg.weight).filter(Boolean),
     packageDimensions: (normalizedUpdated?.packages || []).map((pkg) => pkg.dimensions).filter(Boolean),
-    packageInsuredValues: (normalizedUpdated?.packages || []).map((pkg) => pkg.insuredValue).filter(Boolean),
     packageCount: normalizedUpdated?.packages?.length || 0,
   });
 
@@ -1586,7 +1471,6 @@ function normalizeLabel(label) {
           trackingNumber: normalizeId(pkg.tracking_number || pkg.trackingNumber),
           weight: normalizePackageWeight(pkg.weight),
           dimensions: normalizePackageDimensions(pkg.dimensions),
-          insuredValue: normalizeMoney(pkg.insured_value || pkg.insuredValue),
           labelUrl: getLabelDownloadUrl(pkg),
         }))
       : [],

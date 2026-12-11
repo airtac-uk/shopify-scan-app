@@ -876,166 +876,9 @@ function getShippingPackageStateFromShipment(shipment) {
   };
 }
 
-function normalizeShippingProductNameKey(value) {
-  return String(value || '').trim().toLowerCase().replace(/\s+/g, ' ');
-}
-
-function getShipStationProductValueEntries() {
-  return (Array.isArray(shippingPanelState.shipment?.products) ? shippingPanelState.shipment.products : [])
-    .map((product) => {
-      const quantity = Math.max(1, Math.floor(Number(product?.quantity) || 1));
-      const unitValueAmount = Number(product?.unitValueAmount || 0);
-      if (!Number.isFinite(unitValueAmount) || unitValueAmount <= 0) return null;
-      return {
-        skuKey: normalizeVerifyCode(product?.sku),
-        nameKey: normalizeShippingProductNameKey(product?.name),
-        quantity,
-        unitValueAmount,
-        valueCurrency: String(product?.valueCurrency || 'GBP').trim().toUpperCase() || 'GBP',
-      };
-    })
-    .filter(Boolean);
-}
-
-function buildShipStationProductValueMap() {
-  const aggregate = new Map();
-  const addValue = (key, entry) => {
-    if (!key) return;
-    const current = aggregate.get(key) || {
-      amount: 0,
-      quantity: 0,
-      currency: entry.valueCurrency || 'GBP',
-    };
-    current.amount += Number(entry.unitValueAmount || 0) * Math.max(1, Number(entry.quantity) || 1);
-    current.quantity += Math.max(1, Number(entry.quantity) || 1);
-    if (!current.currency && entry.valueCurrency) current.currency = entry.valueCurrency;
-    aggregate.set(key, current);
-  };
-
-  getShipStationProductValueEntries().forEach((entry) => {
-    addValue(entry.skuKey ? `sku:${entry.skuKey}` : '', entry);
-    addValue(entry.nameKey ? `name:${entry.nameKey}` : '', entry);
-  });
-
-  return new Map(Array.from(aggregate.entries()).map(([key, value]) => [
-    key,
-    {
-      amount: value.quantity > 0 ? Number((value.amount / value.quantity).toFixed(4)) : 0,
-      currency: value.currency || 'GBP',
-    },
-  ]));
-}
-
-function getShipStationOrderValueTotal() {
-  let amount = 0;
-  let currency = '';
-  (Array.isArray(shippingPanelState.shipment?.products) ? shippingPanelState.shipment.products : [])
-    .forEach((product) => {
-      const productAmount = Number(product?.valueAmount || 0);
-      if (Number.isFinite(productAmount) && productAmount > 0) {
-        amount += productAmount;
-        if (!currency) {
-          currency = String(product?.valueCurrency || product?.total?.currency || product?.totalPaid?.currency || '').trim().toUpperCase();
-        }
-      }
-    });
-  return {
-    amount: Number(amount.toFixed(2)),
-    currency: currency || 'GBP',
-  };
-}
-
-function getShipStationValueForVerifyRow(row, valueMap = buildShipStationProductValueMap()) {
-  if (!row) return null;
-
-  if (row.isWholesaleBundle && Array.isArray(row.bundleParts) && row.bundleParts.length) {
-    let amount = 0;
-    let currency = '';
-    row.bundleParts.forEach((part) => {
-      const partQty = Math.max(1, Math.floor(Number(part?.quantity) || 1));
-      const skuKey = normalizeVerifyCode(part?.sku);
-      const nameKey = normalizeShippingProductNameKey(part?.productName);
-      const match = valueMap.get(skuKey ? `sku:${skuKey}` : '')
-        || valueMap.get(nameKey ? `name:${nameKey}` : '');
-      if (!match || !Number(match.amount)) return;
-      amount += Number(match.amount) * partQty;
-      if (!currency && match.currency) currency = match.currency;
-    });
-    if (amount > 0) {
-      return { amount: Number(amount.toFixed(4)), currency: currency || 'GBP' };
-    }
-  }
-
-  const sku = row?.sku && row.sku !== '(No SKU)' && row.sku !== 'Bundle'
-    ? normalizeVerifyCode(row.sku)
-    : '';
-  const nameKey = normalizeShippingProductNameKey(row?.productName || getVerifyDisplayLabel(row));
-  const match = valueMap.get(sku ? `sku:${sku}` : '')
-    || valueMap.get(nameKey ? `name:${nameKey}` : '');
-  return match && Number(match.amount) > 0 ? match : null;
-}
-
-function buildShipStationValueContext() {
-  const valueMap = buildShipStationProductValueMap();
-  const orderValue = getShipStationOrderValueTotal();
-  const rows = Array.isArray(verifyItems) ? verifyItems : [];
-  let matchedTotal = 0;
-  let unmatchedQty = 0;
-
-  rows.forEach((row) => {
-    const requiredQty = Math.max(0, Math.floor(Number(row?.requiredQty) || 0));
-    if (!requiredQty) return;
-    const shipStationValue = getShipStationValueForVerifyRow(row, valueMap);
-    if (shipStationValue && Number(shipStationValue.amount) > 0) {
-      matchedTotal += Number(shipStationValue.amount) * requiredQty;
-    } else {
-      unmatchedQty += requiredQty;
-    }
-  });
-
-  const remainingAmount = Math.max(0, Number(orderValue.amount || 0) - matchedTotal);
-  return {
-    valueMap,
-    fallbackUnitValue: unmatchedQty > 0 && remainingAmount > 0
-      ? {
-          amount: Number((remainingAmount / unmatchedQty).toFixed(4)),
-          currency: orderValue.currency || 'GBP',
-        }
-      : null,
-  };
-}
-
-function getShippingUnitValueForVerifyRow(row, valueContext = buildShipStationValueContext()) {
-  const valueMap = valueContext?.valueMap || buildShipStationProductValueMap();
-  const shipStationValue = getShipStationValueForVerifyRow(row, valueMap);
-  if (shipStationValue && Number(shipStationValue.amount) > 0) {
-    return {
-      amount: Number(shipStationValue.amount),
-      currency: String(shipStationValue.currency || 'GBP').trim().toUpperCase() || 'GBP',
-    };
-  }
-
-  if (valueContext?.fallbackUnitValue && Number(valueContext.fallbackUnitValue.amount) > 0) {
-    return {
-      amount: Number(valueContext.fallbackUnitValue.amount),
-      currency: String(valueContext.fallbackUnitValue.currency || 'GBP').trim().toUpperCase() || 'GBP',
-    };
-  }
-
-  const fallbackAmount = Number(row?.unitValueAmount || 0);
-  return {
-    amount: Number.isFinite(fallbackAmount) && fallbackAmount > 0 ? fallbackAmount : 0,
-    currency: String(row?.valueCurrency || row?.priceCurrency || 'GBP').trim().toUpperCase() || 'GBP',
-  };
-}
-
 function getShippingAssignableItems() {
-  const shipStationValueContext = buildShipStationValueContext();
   return (verifyItems || []).flatMap((row) => {
     const requiredQty = Math.max(0, Math.floor(Number(row?.requiredQty) || 0));
-    const rowValue = getShippingUnitValueForVerifyRow(row, shipStationValueContext);
-    const valueAmount = Number(rowValue.amount || 0);
-    const valueCurrency = String(rowValue.currency || 'GBP').trim().toUpperCase() || 'GBP';
     const baseLabel = row?.productName || getVerifyDisplayLabel(row);
     const skuLabel = row?.sku && row.sku !== '(No SKU)' && row.sku !== 'Bundle'
       ? row.sku
@@ -1048,15 +891,9 @@ function getShippingAssignableItems() {
         id: `${row.key}::unit:${unitNumber}`,
         rowKey: row.key,
         label: `${skuLabel || baseLabel}${quantityLabel}`,
-        valueAmount: Number.isFinite(valueAmount) && valueAmount > 0 ? valueAmount : 0,
-        valueCurrency,
       };
     });
   });
-}
-
-function getShippingAssignableItemMap() {
-  return new Map(getShippingAssignableItems().map((item) => [item.id, item]));
 }
 
 function normalizeShippingPackageItemUnitIds(itemUnitIds = []) {
@@ -1102,24 +939,7 @@ function balanceShippingPackageItemAssignments(rows = []) {
   return nextRows;
 }
 
-function getShippingPackageInsuranceValue(row) {
-  const itemMap = getShippingAssignableItemMap();
-  let currency = 'GBP';
-  const amount = normalizeShippingPackageItemUnitIds(row?.itemUnitIds)
-    .reduce((sum, itemId) => {
-      const item = itemMap.get(itemId);
-      if (!item) return sum;
-      if (item.valueCurrency) currency = item.valueCurrency;
-      return sum + (Number(item.valueAmount) || 0);
-    }, 0);
-  return {
-    amount: Number(amount.toFixed(2)),
-    currency,
-  };
-}
-
 function getShippingAllocationRows() {
-  const shipStationValueContext = buildShipStationValueContext();
   return (verifyItems || [])
     .map((row) => {
       const requiredQty = Math.max(0, Math.floor(Number(row?.requiredQty) || 0));
@@ -1129,9 +949,6 @@ function getShippingAllocationRows() {
         ? row.sku
         : '';
       const productLabel = row?.productName || getVerifyDisplayLabel(row);
-      const rowValue = getShippingUnitValueForVerifyRow(row, shipStationValueContext);
-      const valueAmount = Number(rowValue.amount || 0);
-      const valueCurrency = String(rowValue.currency || 'GBP').trim().toUpperCase() || 'GBP';
 
       return {
         rowKey: row.key,
@@ -1139,8 +956,6 @@ function getShippingAllocationRows() {
         productLabel,
         pickTypeLabel: getVerifyPickTypeLabel(row),
         requiredQty,
-        unitValueAmount: Number.isFinite(valueAmount) && valueAmount > 0 ? valueAmount : 0,
-        valueCurrency,
         unitIds: Array.from({ length: requiredQty }, (_, index) => `${row.key}::unit:${index + 1}`),
       };
     })
@@ -1277,17 +1092,9 @@ function getNormalizedShippingPackages() {
       const weightGrams = Math.floor(Number(row?.weightGrams || 0));
       const packageDimensions = getShippingPackageRowDimensions(row);
       if (!Number.isInteger(weightGrams) || weightGrams <= 0 || !packageDimensions) return null;
-      const insuranceValue = getShippingPackageInsuranceValue(row);
-      const normalizedPackage = {
+      return {
         weightGrams,
         packageDimensions,
-      };
-      if (insuranceValue.amount > 0) {
-        normalizedPackage.insuredValueAmount = insuranceValue.amount;
-        normalizedPackage.insuredValueCurrency = insuranceValue.currency;
-      }
-      return {
-        ...normalizedPackage,
       };
     })
     .filter(Boolean);
@@ -1349,8 +1156,6 @@ function getShippingRateInputSignature() {
       pkg.packageDimensions.width,
       pkg.packageDimensions.height,
       pkg.packageDimensions.unit,
-      pkg.insuredValueAmount || 0,
-      pkg.insuredValueCurrency || '',
     ].join(':')),
   ].join('|');
 }
@@ -1378,16 +1183,6 @@ function queueVerifyShippingRateRefresh({ force = false, delay = 0 } = {}) {
 
 function formatShippingConfirmation(value) {
   return formatShippingMetaValue(value) || 'None';
-}
-
-function formatShippingInsurance(shipment) {
-  const primaryPackage = getPrimaryShippingPackage(shipment);
-  const provider = formatShippingMetaValue(shipment?.insuranceProvider);
-  const insuredValue = primaryPackage?.insuredValue || {};
-  const amount = Number(insuredValue.amount || 0);
-  const currency = String(insuredValue.currency || '').trim();
-  const valueLabel = amount > 0 ? formatShippingMoney(amount, currency) : '';
-  return [provider, valueLabel].filter(Boolean).join(' - ') || 'None';
 }
 
 function getShipStationOrderValueSummary(shipment = shippingPanelState.shipment) {
@@ -5342,8 +5137,6 @@ function buildVerifyState(orderItems, initialProgressByItemKey = null) {
     const nameBase = String(item?.title || '').trim();
     const variantTitle = String(item?.variantTitle || '').trim();
     const productName = variantTitle ? `${nameBase} - ${variantTitle}` : nameBase;
-    const lineValueAmount = Number(item?.priceAmount || 0);
-    const lineValueCurrency = String(item?.priceCurrency || '').trim().toUpperCase();
     const requiresRegRemoval = isHpaTankWarningSku(sku);
     const pickRows = findPickRowsForOrderItem(item);
     const imageUrl = normalizeImageUrl(item?.imageUrl);
@@ -5393,9 +5186,6 @@ function buildVerifyState(orderItems, initialProgressByItemKey = null) {
         passedQty: 0,
         failedQty: 0,
         codes: new Set(),
-        totalValueAmount: 0,
-        unitValueAmount: 0,
-        valueCurrency: lineValueCurrency || 'GBP',
         requiresRegRemoval: false,
         isHypArReceiver: false,
         pickRows: [],
@@ -5411,12 +5201,6 @@ function buildVerifyState(orderItems, initialProgressByItemKey = null) {
       row.imageAltText = imageAltText || productName || sku || '';
     }
     row.sortIndex = Math.min(row.sortIndex, index);
-    if (Number.isFinite(lineValueAmount) && lineValueAmount > 0) {
-      row.totalValueAmount += lineValueAmount;
-    }
-    if (!row.valueCurrency && lineValueCurrency) {
-      row.valueCurrency = lineValueCurrency;
-    }
     if (isWholesaleBundle) {
       row.bundleItemCount += 1;
       row.bundleParts.push({
@@ -5474,13 +5258,6 @@ function buildVerifyState(orderItems, initialProgressByItemKey = null) {
     return a.sortIndex - b.sortIndex;
   });
 
-  verifyItems.forEach((row) => {
-    const requiredQty = Math.max(1, Number(row.requiredQty) || 1);
-    row.unitValueAmount = row.totalValueAmount > 0
-      ? Number((row.totalValueAmount / requiredQty).toFixed(4))
-      : 0;
-    row.valueCurrency = String(row.valueCurrency || 'GBP').trim().toUpperCase() || 'GBP';
-  });
   verifyCodeIndex = new Map();
 
   verifyItems.forEach((row) => {
@@ -5800,23 +5577,18 @@ async function rateVerifyShippingShipment({ automatic = false, force = false } =
   };
   console.log('[Shipping rate check] Sending rates request', {
     request: rateRequestBody,
-    shipStationOrderValue: getShipStationOrderValueTotal(),
-    shipStationValueContext: buildShipStationValueContext(),
     packageRows: getShippingPackageRows().map((row, index) => ({
       index,
       weightGrams: row.weightGrams,
       packagePresetKey: row.packagePresetKey,
       packageDimensions: getShippingPackageRowDimensions(row),
       itemUnitIds: row.itemUnitIds || [],
-      insuranceValue: getShippingPackageInsuranceValue(row),
     })),
     allocationRows: getShippingAllocationRows().map((row) => ({
       rowKey: row.rowKey,
       skuLabel: row.skuLabel,
       productLabel: row.productLabel,
       requiredQty: row.requiredQty,
-      unitValueAmount: row.unitValueAmount,
-      valueCurrency: row.valueCurrency,
     })),
     shipStationProducts: shippingPanelState.shipment?.products || [],
   });
@@ -6024,7 +5796,6 @@ function renderShippingShipmentDetails(container) {
   appendShippingDetail(details, 'Selected Service', formatShippingServiceCode(shipment.serviceCode));
   appendShippingDetail(details, 'Requested Service', formatRequestedShippingService(shipment));
   appendShippingDetail(details, 'Confirmation', formatShippingConfirmation(shipment.confirmation));
-  appendShippingDetail(details, 'Insurance', formatShippingInsurance(shipment));
   appendShippingDetail(details, 'Total / Total Paid', getShipStationOrderValueSummary(shipment));
   container.appendChild(details);
 }
@@ -6042,17 +5813,6 @@ function renderShippingPackageAllocationControls(packageRows) {
   title.textContent = 'Package contents';
   head.appendChild(title);
 
-  const valueSummary = document.createElement('div');
-  valueSummary.className = 'pick-shipping-allocation__values';
-  packageRows.forEach((row, index) => {
-    const insuranceValue = getShippingPackageInsuranceValue(row);
-    const value = document.createElement('span');
-    value.textContent = insuranceValue.amount > 0
-      ? `P${index + 1}: ${formatShippingMoney(insuranceValue.amount, insuranceValue.currency)}`
-      : `P${index + 1}: no value`;
-    valueSummary.appendChild(value);
-  });
-  head.appendChild(valueSummary);
   section.appendChild(head);
 
   const grid = document.createElement('div');
@@ -6598,10 +6358,6 @@ function buildShippingDiagnosticReasonMessages(diagnostics) {
   if (packages.length && packages.some((pkg) => !hasShippingDimensionSet(pkg.packageDimensions || pkg.dimensions))) {
     reasons.push('At least one package has missing package dimensions.');
   }
-  if (packages.length > 1 && packages.some((pkg) => Number(pkg.insuredValueAmount || pkg.insuranceValueAmount || 0) < 0)) {
-    reasons.push('At least one package has an invalid insurance value.');
-  }
-
   if (!shipTo.name) reasons.push('Destination name is missing. If the customer only has a company name, ShipStation needs that copied into name.');
   if (!shipTo.addressLine1) reasons.push('Destination address line 1 is missing.');
   if (!shipTo.city) reasons.push('Destination city is missing.');
@@ -6617,10 +6373,6 @@ function buildShippingDiagnosticReasonMessages(diagnostics) {
   if (shipTo.countryCode && shipTo.countryCode !== 'GB') {
     reasons.push('International shipments can fail rating if customs declarations, item values, HS codes, carrier terms or recipient phone/email details are missing in ShipStation.');
   }
-  if (shipment.insuranceProvider && shipment.insuranceProvider !== 'none') {
-    reasons.push('Insurance can block rates if package values, currency or carrier insurance rules are not acceptable.');
-  }
-
   return Array.from(new Set(reasons));
 }
 

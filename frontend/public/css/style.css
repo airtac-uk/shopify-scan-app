@@ -2550,22 +2550,6 @@ button.pick-verify-item-image:focus-visible:not(:disabled) {
   font-weight: 900;
 }
 
-.pick-shipping-allocation__values {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.pick-shipping-allocation__values span {
-  border: 1px solid #304054;
-  border-radius: 999px;
-  background: #111923;
-  color: #ffffff;
-  padding: 5px 8px;
-  font-size: 12px;
-  font-weight: 900;
-}
-
 .pick-shipping-allocation-grid {
   display: grid;
   overflow-x: auto;
@@ -7860,12 +7844,6 @@ html.theme-light .pick-shipping-allocation {
 
 html.theme-light .pick-shipping-allocation__head {
   color: #2b425a;
-}
-
-html.theme-light .pick-shipping-allocation__values span {
-  border-color: #c7d8ea;
-  background: #ffffff;
-  color: #1b2f43;
 }
 
 html.theme-light .pick-shipping-allocation-grid,
