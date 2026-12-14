@@ -695,8 +695,9 @@ function api(f) {
   };
   const store = {
     ...f.store, getPrintQueueSettings: () => ({ ...state.settings }), getPrintPartOrientationsForSkus: () => state.orientations, getActivePrintQueueItems: () => [],
-    flagPrintOrientationRequests: ({ requirements, projectId }) => {
-      state.flagged = requirements; state.flaggedProjectId = projectId; return requirements;
+    flagPrintOrientationRequests: ({ requirements, projectId, projectRevision }) => {
+      state.flagged = requirements; state.flaggedProjectId = projectId;
+      state.flaggedProjectRevision = projectRevision; return requirements;
     },
   };
   const router = createPreformProjectRouter({
@@ -866,6 +867,7 @@ test('missing top-up orientations are flagged urgent and leave the project revis
   assert.equal(result.data.code, 'PRINT_ORIENTATION_REQUIRED');
   assert.equal(a.state.flagged[0].sku, 'B');
   assert.equal(a.state.flaggedProjectId, f.project.id);
+  assert.equal(a.state.flaggedProjectRevision, 1);
   assert.equal(f.store.getPreformProject({ shop: 'shop-a', id: f.project.id }).revision, 1);
 });
 

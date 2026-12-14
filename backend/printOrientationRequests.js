@@ -19,9 +19,14 @@ function createPrintOrientationRequestStore(db, { getDemand } = {}) {
       shop TEXT NOT NULL,
       sku TEXT NOT NULL,
       projectId TEXT NOT NULL,
+      projectRevision INTEGER,
       PRIMARY KEY (shop, sku, projectId)
     );
   `);
+  const projectReferenceColumns = db.prepare('PRAGMA table_info(print_orientation_request_projects)').all();
+  if (!projectReferenceColumns.some(column => column.name === 'projectRevision')) {
+    db.prepare('ALTER TABLE print_orientation_request_projects ADD COLUMN projectRevision INTEGER').run();
+  }
   // Older builds could incorrectly flag native FORM poses for manual setup.
   db.transaction(() => {
     db.prepare("DELETE FROM print_orientation_requests WHERE lower(trim(driveFileName)) LIKE '%.form'").run();
@@ -53,17 +58,34 @@ function createPrintOrientationRequestStore(db, { getDemand } = {}) {
     deleteReferences.run(shop, sku);
     return db.prepare('DELETE FROM print_orientation_requests WHERE shop = ? AND sku = ?').run(shop, sku).changes;
   };
-  const prune = (shop) => {
-    if (!shop || typeof getDemand !== 'function') return 0;
+  const readDemand = (shop) => {
+    if (typeof getDemand !== 'function') {
+      throw Object.assign(new Error('Print orientation demand could not be determined.'), { status: 503 });
+    }
+    const demand = getDemand({ shop });
+    if (!demand || !demand.skus || !demand.projectIds || typeof demand.projectRevisions?.get !== 'function') {
+      throw Object.assign(new Error('Print orientation demand could not be determined.'), { status: 503 });
+    }
+    return demand;
+  };
+  const prune = (shop, { clearSuggestions = false } = {}) => {
+    if (!shop) return 0;
+    if (typeof getDemand !== 'function' && !clearSuggestions) return 0;
     return db.transaction(() => {
-      const demand = getDemand({ shop });
-      if (!demand || !demand.skus || !demand.projectIds) throw new Error('Print orientation demand could not be determined.');
+      const demand = readDemand(shop);
       const skus = new Set([...demand.skus].map(normalizeSku));
       const projectIds = new Set([...demand.projectIds].map(id => String(id)));
       const referencedSkus = new Set();
-      const references = db.prepare('SELECT sku, projectId FROM print_orientation_request_projects WHERE shop = ?').all(shop);
+      const references = db.prepare('SELECT sku, projectId, projectRevision FROM print_orientation_request_projects WHERE shop = ?').all(shop);
       for (const reference of references) {
-        if (projectIds.has(reference.projectId)) referencedSkus.add(reference.sku);
+        // Explicitly abandoning suggestions affects only flags with no actual
+        // demand. Their references are removed by deleteRequest below.
+        if (clearSuggestions) continue;
+        const currentRevision = Number(demand.projectRevisions.get(reference.projectId));
+        const savedRevision = Number(reference.projectRevision);
+        const current = projectIds.has(reference.projectId) && reference.projectRevision != null
+          && Number.isSafeInteger(currentRevision) && currentRevision > 0 && savedRevision === currentRevision;
+        if (current) referencedSkus.add(reference.sku);
         else db.prepare('DELETE FROM print_orientation_request_projects WHERE shop = ? AND sku = ? AND projectId = ?')
           .run(shop, reference.sku, reference.projectId);
       }
@@ -80,7 +102,8 @@ function createPrintOrientationRequestStore(db, { getDemand } = {}) {
   };
 
   return {
-    flagPrintOrientationRequests({ shop, requirements = [], requestedBy = null, projectId = null }) {
+    flagPrintOrientationRequests({ shop, requirements = [], requestedBy = null, projectId = null,
+      projectRevision: expectedProjectRevision = null }) {
       const normalizedShop = String(shop || '').trim();
       if (!normalizedShop) return [];
       const now = new Date().toISOString();
@@ -98,6 +121,9 @@ function createPrintOrientationRequestStore(db, { getDemand } = {}) {
           updatedAt = excluded.updatedAt
       `);
       return db.transaction(() => {
+        const normalizedProjectId = String(projectId || '').trim();
+        const projectDemand = normalizedProjectId && typeof getDemand === 'function' ? readDemand(normalizedShop) : null;
+        const projectRevision = Number(projectDemand?.projectRevisions.get(normalizedProjectId));
         for (const requirement of requirements) {
           const sku = normalizeSku(requirement?.sku);
           const file = requirement?.driveFile;
@@ -110,9 +136,14 @@ function createPrintOrientationRequestStore(db, { getDemand } = {}) {
             String(file.modifiedTime || ''), String(file.webViewLink || ''),
             requirement.status === 'stale' ? 'stale' : 'missing',
             requestedBy ? String(requestedBy) : null, now, now);
-          const normalizedProjectId = String(projectId || '').trim();
-          if (normalizedProjectId) db.prepare(`INSERT OR IGNORE INTO print_orientation_request_projects (shop, sku, projectId)
-            VALUES (?, ?, ?)`).run(normalizedShop, sku, normalizedProjectId);
+          if (normalizedProjectId && projectDemand?.projectIds.has(normalizedProjectId)
+            && Number.isSafeInteger(projectRevision) && projectRevision > 0
+            && (expectedProjectRevision == null || Number(expectedProjectRevision) === projectRevision)) {
+            db.prepare(`INSERT INTO print_orientation_request_projects (shop, sku, projectId, projectRevision)
+              VALUES (?, ?, ?, ?)
+              ON CONFLICT(shop, sku, projectId) DO UPDATE SET projectRevision = excluded.projectRevision`)
+              .run(normalizedShop, sku, normalizedProjectId, projectRevision);
+          }
         }
         prune(normalizedShop);
         return readList(normalizedShop);
@@ -121,6 +152,10 @@ function createPrintOrientationRequestStore(db, { getDemand } = {}) {
 
     prunePrintOrientationRequests({ shop }) {
       return prune(String(shop || '').trim());
+    },
+
+    clearUnusedPrintOrientationRequests({ shop }) {
+      return prune(String(shop || '').trim(), { clearSuggestions: true });
     },
 
     listPrintOrientationRequests({ shop }) {

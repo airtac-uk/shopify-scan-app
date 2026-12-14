@@ -668,6 +668,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   document.getElementById('printOrientationStartBtn')?.addEventListener('click', () => startOrientationWalkthrough());
   document.getElementById('printOrientationRefreshBtn')?.addEventListener('click', refreshOrientationWalkthrough);
+  document.getElementById('printOrientationClearUnusedBtn')?.addEventListener('click', clearUnusedOrientationFlags);
   document.getElementById('printOrientationSkipBtn')?.addEventListener('click', skipWalkthroughPart);
   document.getElementById('printOrientationWalkthroughList')?.addEventListener('click', (event) => {
     const button = event.target instanceof Element ? event.target.closest('[data-urgent-orientation-sku]') : null;
@@ -740,6 +741,8 @@ function renderOrientationWalkthrough() {
   if (start) { start.hidden = active; start.disabled = orientationLoading || !remaining; }
   const refresh = document.getElementById('printOrientationRefreshBtn');
   if (refresh) refresh.disabled = orientationLoading;
+  const clearUnused = document.getElementById('printOrientationClearUnusedBtn');
+  if (clearUnused) clearUnused.disabled = orientationLoading;
   const back = document.getElementById('printOrientationReturnBtn');
   if (back) back.hidden = !complete;
   for (const id of ['printConfigSourcePanel', 'printConfigSourceControls', 'printOrientationLookupForm', 'printOrientationSavedList']) {
@@ -790,6 +793,25 @@ async function loadWalkthroughPart(sku) {
   if (input) input.value = sku;
   setWalkthroughMessage('Select the downward face, check the pose, then choose Save & next.');
   await loadOrientationSku();
+}
+
+async function clearUnusedOrientationFlags() {
+  const button = document.getElementById('printOrientationClearUnusedBtn');
+  if (orientationLoading || button?.disabled) return;
+  if (button) button.disabled = true;
+  try {
+    const data = await readJsonResponse(await fetch('/api/print-queue/orientation-requests/clear-unused', {
+      method: 'POST', headers: { Accept: 'application/json' },
+    }), 'Could not clear unused orientation flags');
+    applyUrgentOrientationRequests(data.requirements);
+    if (orientationWalkthroughActive && !urgentOrientationRequirements.some(item => item.sku === orientationSku)) {
+      await continueOrientationWalkthrough();
+    }
+    setWalkthroughMessage(data.removedCount
+      ? `Cleared ${data.removedCount} unused orientation ${data.removedCount === 1 ? 'flag' : 'flags'}.`
+      : 'No unused flags found. Remaining files are needed by queued work or pending build parts.', 'success');
+  } catch (err) { setWalkthroughMessage(err.message, 'error'); }
+  finally { if (button) button.disabled = orientationLoading; }
 }
 
 async function continueOrientationWalkthrough() {

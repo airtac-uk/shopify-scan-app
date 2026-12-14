@@ -5,6 +5,7 @@ const vm = require('node:vm');
 const { createRequire } = require('node:module');
 const test = require('node:test');
 const Database = require('better-sqlite3');
+const { createPrintOrientationRequestStore } = require('../printOrientationRequests');
 
 const backend = path.join(__dirname, '..');
 const sessionsSource = fs.readFileSync(path.join(backend, 'sessionsStore.js'), 'utf8');
@@ -148,6 +149,124 @@ test('legacy missing overstock stays urgent without a queue card, while deleted 
   // Historical invalid queue state must not be turned back into required work.
   f.db.prepare('UPDATE print_queue_items SET removedAt = ? WHERE id = ?').run('2026-12-13T12:00:00.000Z', source.id);
   assert.deepEqual(f.list(), ['LEGACY-STOCK']);
+});
+
+test('overstock suggestions expire after a project update while actual queued and pending build parts stay required', t => {
+  const f = fixture(t);
+  f.add('QUEUED');
+  const project = f.saveProject('suggestions', {
+    missingFiles: [{ sourceType: 'catalog', purpose: 'overstock', sku: 'PENDING-STOCK', quantity: 2 }],
+  });
+  f.flag(['SUGGESTION', 'QUEUED', 'PENDING-STOCK'], { projectId: project.id });
+  assert.deepEqual(f.list(), ['PENDING-STOCK', 'QUEUED', 'SUGGESTION']);
+  assert.deepEqual(f.list(), ['PENDING-STOCK', 'QUEUED', 'SUGGESTION']);
+  assert.equal(f.db.prepare('SELECT projectRevision FROM print_orientation_request_projects WHERE shop = ? AND sku = ?')
+    .get(shop, 'SUGGESTION').projectRevision, project.revision);
+
+  const updated = f.store.savePreformProjectRecord({ shop, id: project.id, expectedRevision: project.revision,
+    manifest: { ...project.manifest, reviewNote: 'Different overstock choice' } });
+  assert.equal(updated.revision, project.revision + 1);
+  assert.equal(f.db.prepare('SELECT status FROM preform_projects WHERE shop = ? AND id = ?').get(shop, project.id).status, 'open');
+  assert.deepEqual(f.list(), ['PENDING-STOCK', 'QUEUED']);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM print_orientation_request_projects WHERE shop = ?').get(shop).count, 0);
+  // An older preparation can fail after the operator has already changed the
+  // project. That response must not turn its abandoned choice into new work.
+  f.flag(['SUGGESTION', 'QUEUED'], { projectId: project.id, projectRevision: project.revision });
+  assert.deepEqual(f.list(), ['PENDING-STOCK', 'QUEUED']);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM print_orientation_request_projects WHERE shop = ?').get(shop).count, 0);
+});
+
+test('clearing unused flags discards abandoned suggestions but preserves real work, saved poses and other shops', t => {
+  const f = fixture(t);
+  f.add('QUEUED');
+  f.add('OTHER-SHOP', {}, 'shop-b');
+  f.flag(['OTHER-SHOP'], { shop: 'shop-b' });
+  f.store.savePrintPartOrientation({ shop, sku: 'SUGGESTION', driveFile: file('SUGGESTION'), orientation: { x: 1, y: 2, z: 3 } });
+  const project = f.saveProject('active', {
+    missingFiles: [{ sourceType: 'catalog', purpose: 'overstock', sku: 'PENDING-STOCK', quantity: 2 }],
+  });
+  f.flag(['SUGGESTION', 'QUEUED', 'PENDING-STOCK'], { projectId: project.id });
+
+  assert.equal(f.store.clearUnusedPrintOrientationRequests({ shop }), 1);
+  assert.deepEqual(f.rawFlags(), ['PENDING-STOCK', 'QUEUED']);
+  assert.deepEqual(f.rawFlags('shop-b'), ['OTHER-SHOP']);
+  assert.equal(f.store.getPrintPartOrientation({ shop, sku: 'SUGGESTION' }).orientation.x, 1);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM print_orientation_request_projects WHERE shop = ? AND sku = ?')
+    .get(shop, 'SUGGESTION').count, 0);
+  assert.equal(f.store.clearUnusedPrintOrientationRequests({ shop }), 0);
+});
+
+test('the unused-flags action requires an operator and derives its shop from authentication', async t => {
+  const f = fixture(t);
+  f.add('QUEUED');
+  f.add('OTHER-SHOP', {}, 'shop-b');
+  f.flag(['OTHER-SHOP'], { shop: 'shop-b' });
+  const project = f.saveProject('clear-action');
+  f.flag(['UNUSED', 'QUEUED'], { projectId: project.id });
+  let handler;
+  const context = vm.createContext({
+    console: { error() {} }, sessionsStore: f.store,
+    router: { post(route, fn) { handler = fn; } },
+    resolveAuthenticatedRequest(req, res, options) {
+      assert.equal(options.requireUser, true);
+      if (req.auth) return req.auth;
+      res.status(401).json({ success: false });
+      return null;
+    },
+  });
+  vm.runInContext(routesSource.slice(routesSource.indexOf("router.post('/api/print-queue/orientation-requests/clear-unused'"),
+    routesSource.indexOf("router.get('/api/print-queue/orientations'")), context);
+  const call = async auth => {
+    const result = { status: 200, data: null };
+    const res = { status(value) { result.status = value; return this; }, json(value) { result.data = value; } };
+    await handler({ auth, body: { shop: 'shop-b' } }, res);
+    return result;
+  };
+  assert.equal((await call(null)).status, 401);
+  assert.deepEqual(f.rawFlags(), ['QUEUED', 'UNUSED']);
+  const result = await call({ shop, userId: 'Alex' });
+  assert.equal(result.status, 200);
+  assert.equal(result.data.removedCount, 1);
+  assert.deepEqual(Array.from(result.data.requirements, item => item.sku), ['QUEUED']);
+  assert.deepEqual(f.rawFlags(), ['QUEUED']);
+  assert.deepEqual(f.rawFlags('shop-b'), ['OTHER-SHOP']);
+});
+
+test('unused flags cannot be cleared when current demand is unavailable', t => {
+  const db = new Database(':memory:');
+  t.after(() => db.close());
+  const store = createPrintOrientationRequestStore(db);
+  store.flagPrintOrientationRequests({ shop, requirements: [requirement('UNKNOWN')] });
+  assert.throws(() => store.clearUnusedPrintOrientationRequests({ shop }), error => error.status === 503);
+  const failing = createPrintOrientationRequestStore(db, {
+    getDemand: () => { throw new Error('fixture demand lookup failed'); },
+  });
+  assert.throws(() => failing.clearUnusedPrintOrientationRequests({ shop }), /fixture demand lookup failed/);
+  assert.deepEqual(store.listPrintOrientationRequests({ shop }).map(item => item.sku), ['UNKNOWN']);
+});
+
+test('legacy project references without a revision cannot keep orphan flags alive after restart', t => {
+  const f = fixture(t);
+  f.add('QUEUED');
+  const project = f.saveProject('legacy-reference');
+  f.flag(['ABANDONED', 'QUEUED'], { projectId: project.id });
+  // Recreate the schema from the first cleanup version, before references
+  // recorded which saved-project revision requested the suggested stock.
+  f.db.exec(`
+    ALTER TABLE print_orientation_request_projects RENAME TO old_orientation_project_refs;
+    CREATE TABLE print_orientation_request_projects (
+      shop TEXT NOT NULL, sku TEXT NOT NULL, projectId TEXT NOT NULL,
+      PRIMARY KEY (shop, sku, projectId)
+    );
+    INSERT INTO print_orientation_request_projects (shop, sku, projectId)
+      SELECT shop, sku, projectId FROM old_orientation_project_refs;
+    DROP TABLE old_orientation_project_refs;
+  `);
+
+  const restarted = f.loadStore();
+  assert.deepEqual(Array.from(restarted.listPrintOrientationRequests({ shop }), entry => entry.sku), ['QUEUED']);
+  assert.deepEqual(f.rawFlags(), ['QUEUED']);
+  assert.equal(f.db.prepare('SELECT status FROM preform_projects WHERE shop = ? AND id = ?').get(shop, project.id).status, 'open');
 });
 
 test('unauthorized, missing, cross-shop and reserved deletions leave valid flags and jobs intact', async t => {

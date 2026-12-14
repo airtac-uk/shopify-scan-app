@@ -5967,6 +5967,19 @@ router.get('/api/print-queue/orientation-requests', async (req, res) => {
   }
 });
 
+router.post('/api/print-queue/orientation-requests/clear-unused', (req, res) => {
+  try {
+    const auth = resolveAuthenticatedRequest(req, res, { requireUser: true });
+    if (!auth) return;
+    const removedCount = sessionsStore.clearUnusedPrintOrientationRequests({ shop: auth.shop });
+    return res.json({ success: true, removedCount,
+      requirements: sessionsStore.listPrintOrientationRequests({ shop: auth.shop }) });
+  } catch (err) {
+    console.error('Could not clear unused orientation flags:', err);
+    return res.status(500).json({ success: false, error: 'Could not clear unused orientation flags.' });
+  }
+});
+
 router.get('/api/print-queue/orientations', async (req, res) => {
   try {
     const auth = resolveAuthenticatedRequest(req, res);

@@ -1803,6 +1803,22 @@ async function fetchUrgentOrientations() {
   }
 }
 
+async function clearUnusedOrientations() {
+  const button = document.getElementById('printQueueClearUnusedOrientations');
+  if (button?.disabled) return;
+  if (button) button.disabled = true;
+  try {
+    const data = await readJsonResponse(await fetch('/api/print-queue/orientation-requests/clear-unused', {
+      method: 'POST', headers: { Accept: 'application/json' },
+    }), 'Could not clear unused orientation flags');
+    renderUrgentOrientations(data.requirements);
+    setStatus(data.removedCount
+      ? `Cleared ${data.removedCount} unused orientation ${data.removedCount === 1 ? 'flag' : 'flags'}.`
+      : 'No unused flags found. Remaining files are needed by queued work or pending build parts.', 'success');
+  } catch (err) { setStatus(err.message, 'error'); }
+  finally { if (button) button.disabled = false; }
+}
+
 function formatOrientationRequirement(requirement) {
   const sku = String(requirement?.sku || '').trim();
   const status = String(requirement?.status || '').trim();
@@ -2298,6 +2314,7 @@ document.addEventListener('DOMContentLoaded', () => {
       fetchPrintQueue({ includeCatalog: true });
     });
   }
+  document.getElementById('printQueueClearUnusedOrientations')?.addEventListener('click', clearUnusedOrientations);
 
   if (buildBtn) {
     buildBtn.addEventListener('click', preparePreformBuild);
