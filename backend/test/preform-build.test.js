@@ -42,7 +42,7 @@ test('Default never falls back to Legacy when the current profile is unavailable
   assert.equal(f.calls.some((call) => call.path === '/v1/scene/create/'), false);
 });
 
-function fixture(t, { files = [file('A'), file('B')], capacity = 2, mutatePack, failPath, failDownload, failDriveLookup = false, rejectOrientation = null, rejectExport = null, materialSettings = null, modelBuffer = triangleStl, formModels = [{ name: 'A', orientation: { x: -64, y: 180, z: -63 }, scale: 1.25, texture: { pattern: 'rough', strength: .2 } }], onOpenScene = () => {}, env = {} } = {}) {
+function fixture(t, { files = [file('A'), file('B')], capacity = 2, partMassKg = .012, mutatePack, failPath, failDownload, failDriveLookup = false, rejectOrientation = null, rejectExport = null, materialSettings = null, modelBuffer = triangleStl, formModels = [{ name: 'A', orientation: { x: -64, y: 180, z: -63 }, scale: 1.25, texture: { pattern: 'rough', strength: .2 } }], onOpenScene = () => {}, env = {} } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'preform-build-test-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const calls = [];
@@ -75,6 +75,9 @@ function fixture(t, { files = [file('A'), file('B')], capacity = 2, mutatePack, 
     if (call.path === failPath) return response({ error: { code: 'OPERATION_FAILED', message: 'Packing operation rejected' } }, 400);
     const scene = scenes.get(body.scene_id);
     switch (call.path) {
+      case '/v1/':
+        assert.equal(call.method, 'GET');
+        return response({ version: 'fixture-3.66', api_version: '1.0.0-alpha.2' });
       case '/v1/scene/open/': {
         assert.match(body.file, /\.form$/i);
         const source = fs.readFileSync(body.file, 'utf8');
@@ -127,7 +130,9 @@ function fixture(t, { files = [file('A'), file('B')], capacity = 2, mutatePack, 
         assert.ok(fs.existsSync(body.file));
         const id = `model-${++modelSequence}`;
         scene.models.push({ id, name: body.name, file: body.file, in_bounds: false,
-          position: { x: 0, y: 0, z: 0 }, orientation: { x: 0, y: 0, z: 0 }, scale: 1 });
+          position: { x: 0, y: 0, z: 0 }, orientation: { x: 0, y: 0, z: 0 }, scale: 1,
+          visible: true, group_id: null,
+          bounding_box: { min_corner: { x: 0, y: 0, z: 0 }, max_corner: { x: 20, y: 30, z: 10 } } });
         return response({ new_models: [{ model_id: id }] });
       }
       case '/v1/scene/model/orient/':
@@ -166,7 +171,10 @@ function fixture(t, { files = [file('A'), file('B')], capacity = 2, mutatePack, 
         scene.models = scene.models.filter((model) => !body.model_ids.includes(model.id));
         return response();
       case '/v1/scene/get/':
-        return response({ ...scene, build_volume: { dimensions_mm: { x: 165, y: 165, z: 300 } }, layer_count: 100, material_usage: { total_sintered_powder_ml: 12, total_powder_kg: 1, mass_packing_density: 0.07, volume_packing_density: 0.15 } });
+        return response({ ...scene, build_volume: { dimensions_mm: { x: 165, y: 165, z: 300 } }, layer_count: 100,
+          material_usage: { total_sintered_powder_ml: scene.models.length ? 12 : 0,
+            total_sintered_powder_kg: scene.models.length * partMassKg,
+            total_powder_kg: 1, mass_packing_density: 0.07, volume_packing_density: 0.15 } });
       case '/v1/scene/model/validate/in-bounds/':
         return response({ all_in_bounds: true, per_model_results: Object.fromEntries(body.model_ids.map(id => [id, { in_bounds: true }])) });
       case '/v1/scene/model/validate/interferences/':
@@ -207,6 +215,9 @@ function fixture(t, { files = [file('A'), file('B')], capacity = 2, mutatePack, 
       if (name === './preformNativeValidation') return require('../preformNativeValidation');
       if (name === './preformPackingValidation') return require('../preformPackingValidation');
       if (name === './preformCagePolicy') return require('../preformCagePolicy');
+      if (name === './preformPartMetrics') return require('../preformPartMetrics');
+      if (name === './preformModelImporter') return require('../preformModelImporter');
+      if (name === './preformCandidatePlanner') return require('../preformCandidatePlanner');
       return require(name);
     },
   });
@@ -261,6 +272,78 @@ test('local preparation reports measured file and model counts with indeterminat
   assert.ok(progress.some(value => value.stage === 'packing' && value.total == null));
   assert.equal(progress.at(-1).stage, 'saving');
   assert.ok(progress.every(value => value.percent == null && value.file == null));
+});
+
+test('one-copy native measurements stay out of saved builds and source-pose templates avoid repeated orientation', async t => {
+  const f = fixture(t, { capacity: 3 });
+  const orientation = { x: .3, y: -.2, z: .1 };
+  const result = await f.prepare([item('A', 3)], { partOrientations: { A: saved(file('A'), orientation) } });
+  const packs = f.calls.filter(call => call.path === '/v1/scene/model/auto-pack/');
+  const imports = f.calls.filter(call => call.path === '/v1/scene/model/import/');
+  assert.equal(imports.length, 2, 'one measurement copy and one fresh build template');
+  assert.equal(f.calls.filter(call => call.path === '/v1/scene/model/orient/').length, 2);
+  assert.equal(f.calls.filter(call => call.path === '/v1/scene/model/duplicate/').length, 2);
+  assert.equal(packs.length, 1);
+  assert.notEqual(imports[0].body.scene_id, packs[0].body.scene_id,
+    'the measurement scene never becomes a packing candidate');
+  const measurementDeleted = f.calls.findIndex(call => call.path === '/v1/scene/delete/'
+    && call.body.scene_id === imports[0].body.scene_id);
+  assert.ok(measurementDeleted >= 0 && measurementDeleted < f.calls.indexOf(packs[0]));
+  assert.deepEqual(f.forms.flat().map(model => model.name), ['A 1/3', 'A 2/3', 'A 3/3']);
+  assert.ok(f.forms[0].every(model => JSON.stringify(model.orientation) === JSON.stringify(f.forms[0][0].orientation)));
+  assert.ok(result.preform.builds[0].jobs.every(job => job.planningEstimate.confidence === 'native'
+    && job.planningEstimate.massKg === .012));
+  assert.equal(f.scenes.size, 0);
+});
+
+test('native metrics are reused for the same Drive version and saved pose across preparations', async t => {
+  const f = fixture(t, { capacity: 3 });
+  const first = await f.prepare([item('A', 3)]);
+  const offset = f.calls.length;
+  const second = await f.prepare([item('A', 3)]);
+  const next = f.calls.slice(offset);
+  assert.equal(next.filter(call => call.path === '/v1/scene/create/').length, 1,
+    'a matching persisted native metric removes the preflight measurement scene');
+  assert.equal(next.filter(call => call.path === '/v1/scene/model/import/').length, 1);
+  assert.equal(next.filter(call => call.path === '/v1/scene/model/orient/').length, 1);
+  assert.equal(next.filter(call => call.path === '/v1/scene/model/duplicate/').length, 2);
+  assert.notEqual(first.manifest.buildId, second.manifest.buildId);
+  assert.equal(second.preform.importedCount, 3);
+  assert.equal(f.scenes.size, 0);
+});
+
+test('unknown native mass is bounded conservatively without losing pending quantities', async t => {
+  const f = fixture(t, { capacity: 50, partMassKg: 0 });
+  const result = await f.prepare([item('A', 20)]);
+  const packs = f.calls.filter(call => call.path === '/v1/scene/model/auto-pack/');
+  assert.ok(packs.length > 1);
+  assert.ok(packs.every(call => call.body.model_ids.length <= 8),
+    'unknown geometry cannot become an unbounded candidate');
+  assert.equal(result.preform.importedCount, 20);
+  const names = JSON.parse(fs.readFileSync(result.preform.formFilePath, 'utf8')).flat().map(model => model.name);
+  assert.equal(names.length, 20);
+  assert.equal(new Set(names).size, 20);
+  assert.equal(f.scenes.size, 0);
+});
+
+test('a shared child SKU retains exact parent-card contributions through merging, duplication and overflow', async t => {
+  const f = fixture(t, { files: [file('A'), file('B'), file('SMALL')], capacity: 3 });
+  const items = [item('A', 1, { childItems: [{ sku: 'SMALL', quantity: 2 }] }),
+    item('B', 1, { id: 2, childItems: [{ sku: 'SMALL', quantity: 3 }] })];
+  const result = await f.prepare(items);
+  const jobs = result.manifest.preformBuilds.flatMap(build => build.jobs);
+  assert.equal(jobs.length, 7);
+  assert.equal(new Set(jobs.map(job => job.instanceName)).size, 7);
+  const children = jobs.filter(job => job.sku === 'SMALL');
+  assert.deepEqual(clean(children.map(job => job.queueItemIds)), [[1], [1], [2], [2], [2]]);
+  assert.deepEqual(clean(children.map(job => job.planning.familyKey)), ['A', 'A', 'B', 'B', 'B']);
+  assert.deepEqual(clean(children.map(job => job.planning.bundleKey)), ['1:0', '1:0', '2:0', '2:0', '2:0']);
+  const released = clean(result.manifest);
+  released.sourceQueueItems = items;
+  released.preformBuilds[0].releasedAt = '2026-12-14T10:00:00Z';
+  assert.deepEqual(require('../preformProjects').getReleasedQueueItemIds(released), [1],
+    'the first parent can finish once its own components are released; the other parent remains pending');
+  assert.equal(f.scenes.size, 0);
 });
 
 test('coincident models are rejected and retained only as a warning-marked review file', async t => {
@@ -437,13 +520,14 @@ test('legacy whole-build caging configuration cannot cage ordinary parts during 
   assert.equal(f.scenes.size, 0);
 });
 
-test('all SKUs pack in one pass without prioritizing copies or related SKU families', async (t) => {
+test('soft family windows keep every selected SKU in one native packing pass', async (t) => {
   const f = fixture(t, { files: [file('COMPACT-MP5'), file('OTHER-PART'), file('COMPACT-FT')], capacity: 4 });
   const result = await f.prepare([item('COMPACT-MP5', 2), item('OTHER-PART', 2, { id: 2 }), item('COMPACT-FT', 2, { id: 3 })]);
   assert.deepEqual(clean(result.preform.builds.map((build) => build.parts.map((part) => [part.sku, part.quantity]))), [
     [['COMPACT-MP5', 2], ['OTHER-PART', 2]], [['COMPACT-FT', 2]],
   ]);
-  assert.equal(result.preform.packing.grouping, 'none');
+  assert.equal(result.preform.packing.grouping, 'soft-four-build-family-windows');
+  assert.equal(result.preform.packing.batchSize, 4);
   assert.equal(result.preform.packing.savedTiltLocked, true);
   assert.equal(result.preform.packing.zRotationUnlocked, true);
   const packs = f.calls.filter((call) => call.path === '/v1/scene/model/auto-pack/');
@@ -479,7 +563,8 @@ test('an error packing a later scene cleans up earlier scenes without exporting 
   let attempt = 0;
   const f = fixture(t, { mutatePack: (result) => ++attempt === 1 ? result : { packed_model_ids: [], unpacked_model_ids: [...result.packed_model_ids, ...result.unpacked_model_ids] } });
   await assert.rejects(f.prepare([item('A', 5)]), { code: 'PREFORM_UNPLACEABLE_MODELS' });
-  assert.equal(f.calls.filter((call) => call.path === '/v1/scene/create/').length, 2);
+  assert.equal(f.calls.filter((call) => call.path === '/v1/scene/create/').length, 3,
+    'one isolated measurement scene and two native build attempts');
   assert.equal(f.forms.length, 0);
   assert.equal(f.scenes.size, 0);
 });
@@ -489,7 +574,8 @@ test('failed combined export leaves queue cards in place and cleans up every gen
   const result = await route(f, [item('A', 5)])();
   assert.equal(result.status, 500);
   assert.deepEqual(result.moved, []);
-  assert.equal(f.calls.filter((call) => call.path === '/v1/scene/create/').length, 3);
+  assert.equal(f.calls.filter((call) => call.path === '/v1/scene/create/').length, 4,
+    'one isolated measurement scene and three generated builds');
   assert.equal(f.calls.filter((call) => call.path === '/v1/scene/save/').length, 1);
   assert.equal(f.forms.length, 0);
   assert.equal(f.scenes.size, 0);
@@ -564,7 +650,8 @@ test('FORM files replace matching mesh copies and native duplication preserves e
   assert.equal(f.calls.filter((call) => call.path === '/v1/scene/model/orient/').length, 0, 'native poses are never overwritten by the orientation library');
   assert.ok(result.preform.builds.flatMap((build) => build.jobs).every((job) => job.nativeForm && job.localPath.endsWith('.form')));
   assert.equal(f.calls.filter((call) => call.path === '/v1/scene/model/import/').length, 0, 'no printing path flattens FORM edits to STL');
-  assert.equal(f.calls.filter((call) => call.path === '/v1/scene/open/').length, 2, 'open once per build, rather than once per copy');
+  assert.equal(f.calls.filter((call) => call.path === '/v1/scene/open/').length, 3,
+    'open once for measurement and once per build, rather than once per copy');
   assert.equal(f.calls.filter((call) => call.path === '/v1/scene/model/duplicate/').length, 2);
   assert.equal(f.scenes.size, 0);
 });
@@ -903,6 +990,7 @@ function route(f, items, settings = f.settings, taskRunner, taskStore) {
     router: { post: (_, callback) => { handler = callback; } },
     preformTaskRunner: taskRunner,
     preformErrorDiagnostics: require('../preformPackingDiagnostics').preformErrorDiagnostics,
+    getPreformPlanningContext: require('../preformPlanningContext').getPreformPlanningContext,
     DEFAULT_PRINT_QUEUE_KEY: 'sls', DEFAULT_PRINT_QUEUE_STAGE: 'needs_printed',
     resolveAuthenticatedRequest: () => ({ shop: 'fixture', userId: 'operator' }),
     getPrintQueueKeyFromRequest: () => 'sls',

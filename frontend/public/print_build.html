@@ -65,6 +65,7 @@
     <button id="buildRetry" type="button">Retry missing models and repack</button>
   </section>
   <div id="buildWorkspace" hidden>
+    <p id="buildPlanningSummary" class="print-queue-muted" role="status" aria-live="polite" hidden></p>
     <section class="print-build-metrics" aria-label="Build fullness">
       <div class="print-queue-stat"><span>Build height</span><strong id="buildHeight">—</strong><small>Minimum 90%</small></div>
       <div class="print-queue-stat"><span>Packing density</span><strong id="buildDensity">—</strong><small>Minimum 20% · ideal 30%</small></div>
@@ -111,6 +112,6 @@
 <script src="/js/auth-guard.js"></script>
 <script src="/js/employee-shell.js"></script>
 <script src="/js/preform-task-progress.js?v=cage-review-20261214-2"></script>
-<script src="/js/print-build.js?v=cage-review-20261214-2"></script>
+<script src="/js/print-build.js?v=planning-batches-20261214"></script>
 </body>
 </html>

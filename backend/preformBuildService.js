@@ -11,6 +11,9 @@ const { CAGE_POLICY } = require('./preformCagePolicy');
 const { reportPreformProgress, withPreformProgress } = require('./preformProgress');
 const { createPreformNativeValidation } = require('./preformNativeValidation');
 const { CAGE_FRAME_CLEARANCE_CHECK } = require('./preformPackingValidation');
+const { createPreformModelImporter } = require('./preformModelImporter');
+const { createPreformPartMetricsCache, readNativePartMetrics, estimatePlanningCost } = require('./preformPartMetrics');
+const { createPreformCandidatePlanner, assignPlanningPriorities } = require('./preformCandidatePlanner');
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 const DRIVE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
@@ -26,8 +29,10 @@ const PREFORM_MODEL_SPACING_MM = 4;
 const PREFORM_WALL_SPACING_MM = 5;
 const PREFORM_ROTATION_LOCK = 'LOCKED_XY_ROTATION_FREE_TRANSLATION';
 const PREFORM_PACKING_POLICY = {
-  algorithm: 'v1-pack-and-carry-overflow',
-  grouping: 'none',
+  algorithm: 'v2-bounded-native-candidates',
+  grouping: 'soft-four-build-family-windows',
+  candidateMassFactor: 2,
+  batchSize: 4,
   packingMode: 'PACK_HEIGHT',
   savedTiltLocked: true,
   zRotationUnlocked: true,
@@ -819,6 +824,9 @@ function expandQueueItemToBuildParts(item) {
       requiresCage: item.requiresCage === true,
       quantity: Math.max(1, Number(item.quantity) || 1),
       queueItemIds: Number.isFinite(queueItemId) ? [queueItemId] : [],
+      planningSources: [{ queueItemId, quantity: Math.max(1, Number(item.quantity) || 1),
+        familyKey: normalizeSku(item.rootSku || item.sku), queuedAt: item.createdAt || null,
+        rootSku: normalizeSku(item.rootSku || item.sku), parentSku: normalizeSku(item.parentSku), bundleMultiplier: 1 }],
     });
   }
 
@@ -833,6 +841,10 @@ function expandQueueItemToBuildParts(item) {
       requiresCage: childItem.requiresCage === true,
       quantity: Math.max(1, Number(childItem.quantity) || 1),
       queueItemIds: Number.isFinite(queueItemId) ? [queueItemId] : [],
+      planningSources: [{ queueItemId, quantity: Math.max(1, Number(childItem.quantity) || 1),
+        familyKey: normalizeSku(item.rootSku || item.sku || childItem.parentSku || sku), queuedAt: item.createdAt || null,
+        rootSku: normalizeSku(item.rootSku || item.sku), parentSku: normalizeSku(childItem.parentSku || item.sku),
+        bundleMultiplier: Number(childItem.quantity) / Math.max(1, Number(item.quantity) || 1) }],
     });
   });
 
@@ -847,6 +859,8 @@ function expandQueueItemToBuildParts(item) {
       quantity: Math.max(1, Number(item.quantity) || 1),
       customFileUrl: String(item.customFileUrl || '').trim(),
       queueItemIds: Number.isFinite(queueItemId) ? [queueItemId] : [],
+      planningSources: [{ queueItemId, quantity: Math.max(1, Number(item.quantity) || 1),
+        familyKey: `CUSTOM:${item.customFileUrl || item.title}`, queuedAt: item.createdAt || null }],
     });
   }
 
@@ -876,12 +890,14 @@ function mergeBuildParts(parts) {
         ...part,
         quantity: 0,
         queueItemIds: [],
+        planningSources: [],
       });
     }
 
     const existing = merged.get(key);
     existing.requiresCage = existing.requiresCage === true || part.requiresCage === true;
     existing.quantity += Math.max(1, Number(part.quantity) || 1);
+    existing.planningSources.push(...(Array.isArray(part.planningSources) ? part.planningSources : []));
     (part.queueItemIds || []).forEach((id) => {
       if (!existing.queueItemIds.includes(id)) existing.queueItemIds.push(id);
     });
@@ -1086,11 +1102,21 @@ function expandPartsToModelJobs(parts) {
   const jobGroups = [];
 
   (Array.isArray(parts) ? parts : []).forEach((part) => {
+    const { planningSources, ...sourcePart } = part;
     const quantity = Math.max(1, Number(part.quantity) || 1);
+    const sources = (part.planningSources || []).flatMap(source =>
+      Array.from({ length: Math.max(0, Math.floor(Number(source.quantity) || 0)) }, (_, index) => ({ source, index })));
     const partJobs = [];
     for (let index = 0; index < quantity; index += 1) {
+      const contribution = sources[index];
+      const source = contribution?.source;
       partJobs.push({
-        ...part,
+        ...sourcePart,
+        ...(source ? { queueItemIds: Number.isSafeInteger(source.queueItemId) && source.queueItemId > 0 ? [source.queueItemId] : [],
+          planning: { familyKey: source.familyKey, queuedAt: source.queuedAt,
+            rootSku: source.rootSku, parentSku: source.parentSku,
+            ...(Number.isInteger(source.bundleMultiplier) && source.bundleMultiplier > 0
+              ? { bundleKey: `${source.queueItemId}:${Math.floor((contribution.index + (source.offset || 0)) / source.bundleMultiplier)}` } : {}) } } : {}),
         sourcePartQuantity: quantity,
         quantity: 1,
         instanceIndex: index + 1,
@@ -1333,7 +1359,7 @@ async function preformRequest(pathname, body, method = 'POST') {
   const response = await fetch(`${baseUrl}${pathname}`, {
     method,
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body || {}),
+    ...(!['GET', 'HEAD'].includes(method) ? { body: JSON.stringify(body || {}) } : {}),
     timeout: getPreformRequestTimeoutMs(),
   });
   const data = await response.json().catch(() => ({}));
@@ -1466,8 +1492,7 @@ async function importFormModel(sceneId, job, templates) {
   return { ...job, modelId, orientation: null, orientationSource: 'form', lockMode: PREFORM_ROTATION_LOCK, nativeForm: true };
 }
 
-async function importPreformModel(sceneId, job, formTemplates = new Map()) {
-  if (getFileExtension(job.localPath) === 'form') return importFormModel(sceneId, job, formTemplates);
+async function importFreshPreformMeshModel(sceneId, job) {
   const stat = fs.statSync(job.localPath);
   const orientationKey = crypto.createHash('sha256')
     .update(JSON.stringify([job.localPath, stat.size, stat.mtimeMs, normalizePreformOrientation(job.orientation)]))
@@ -1536,6 +1561,19 @@ async function importPreformModel(sceneId, job, formTemplates = new Map()) {
     lockMode: PREFORM_ROTATION_LOCK,
     modelId,
   };
+}
+
+const preformMeshImporter = createPreformModelImporter({
+  importFresh: importFreshPreformMeshModel, request: (...args) => preformRequest(...args), lockMode: PREFORM_ROTATION_LOCK,
+  getTemplateKey(job) {
+    const stat = fs.statSync(job.localPath);
+    return JSON.stringify([job.localPath, stat.size, stat.mtimeMs, normalizePreformOrientation(job.orientation)]);
+  },
+});
+
+async function importPreformModel(sceneId, job, templates = new Map()) {
+  if (getFileExtension(job.localPath) === 'form') return importFormModel(sceneId, job, templates);
+  return preformMeshImporter.importModel(sceneId, job, templates);
 }
 
 async function createPreorientedModelFile({ sceneId, modelId, job, orientationKey }) {
@@ -1968,6 +2006,10 @@ async function capturePreformBuildScene({ buildId, buildDir, sceneId, buildJobs,
     modelInstanceCount,
     layerCount,
     materialVolumeMl,
+    sinteredMassKg: Number.isFinite(scene?.material_usage?.total_sintered_powder_kg)
+      ? scene.material_usage.total_sintered_powder_kg : null,
+    totalPowderKg: Number.isFinite(scene?.material_usage?.total_powder_kg)
+      ? scene.material_usage.total_powder_kg : null,
     buildDensity,
     volumePackingDensity: Number.isFinite(volumePackingDensity) ? volumePackingDensity : null,
     massPackingDensity: Number.isFinite(massPackingDensity) ? massPackingDensity : null,
@@ -2021,7 +2063,138 @@ async function createPreformBuildFromJobGroup({
   });
 }
 
-async function createPreformBuilds({ buildId, buildDir, parts }) {
+async function measurePreformPlanningJobs({ jobs, scenePayload, packingConfig, buildDir, createdSceneIds }) {
+  let nativeVersion = null;
+  try {
+    const info = await preformRequest('/v1/', undefined, 'GET');
+    if (typeof info?.version === 'string' && typeof info?.api_version === 'string') {
+      nativeVersion = `${info.version}/${info.api_version}`;
+    }
+  } catch (_) { /* Unsupported version metadata disables persistent reuse. */ }
+  const cache = createPreformPartMetricsCache({ directory: path.join(
+    path.resolve(process.env.PRINT_STL_DOWNLOAD_DIR || DEFAULT_DOWNLOAD_ROOT), '.part-metrics'),
+    profile: scenePayload, nativeVersion });
+  const unique = new Map(jobs.map(job => [cache.key(job), job]));
+  let sceneId;
+  let completed = 0;
+  reportPreformProgress({ stage: 'measuring', completed, total: unique.size, unit: 'files' });
+  try {
+    for (const job of unique.values()) {
+      if (!cache.read(job)) {
+        if (!sceneId) {
+          const created = await createPreformScene(scenePayload);
+          sceneId = created.sceneId;
+          createdSceneIds.add(sceneId);
+        }
+        let imported;
+        try {
+          // Only one copy is measured. This scene performs no packing or
+          // caging, and never contributes geometry to a saved build.
+          imported = await importPreformModel(sceneId, cleanCageJob(job), new Map());
+          const scene = await getPreformScene(sceneId);
+          cache.write(job, readNativePartMetrics(scene, imported.modelId) ||
+            { version: 1, massKg: null, dimensionsMm: null, confidence: 'unknown' });
+        } finally {
+          if (imported?.modelId) await deletePreformModel(sceneId, imported.modelId);
+        }
+      }
+      reportPreformProgress({ stage: 'measuring', completed: ++completed, total: unique.size, unit: 'files' });
+    }
+  } finally {
+    if (sceneId) {
+      try {
+        await deletePreformPackingScene(sceneId);
+        createdSceneIds.delete(sceneId);
+      } catch (err) {
+        console.warn('Could not clean up the part measurement scene:', err.message);
+      }
+    }
+  }
+  return { cache, jobs: jobs.map(job => ({ ...job,
+    planningEstimate: estimatePlanningCost(cache.read(job), { requiresCage: job.requiresCage,
+      modelSpacingMm: packingConfig.modelSpacingMm }) })) };
+}
+
+function uncoveredPreformPlanningContext(context, retainedBuilds) {
+  const covered = new Map();
+  for (const build of retainedBuilds) for (const job of build.jobs || []) {
+    if (job.planning?.awaiting !== true) continue;
+    const orderKey = job.planning.awaitingOrderKeys?.[0];
+    if (!orderKey) continue;
+    const key = JSON.stringify([normalizeSku(job.sku), orderKey]);
+    covered.set(key, (covered.get(key) || 0) + 1);
+  }
+  return { ...context, awaiting: (context?.awaiting || []).map(row => ({ ...row,
+    quantity: Math.max(0, row.quantity - (covered.get(JSON.stringify([normalizeSku(row.sku), row.orderKey])) || 0)),
+  })).filter(row => row.quantity > 0) };
+}
+
+async function planPreformJobBuilds({ buildId, buildDir, scenePayload, jobs, packingConfig,
+  createdSceneIds, planningContext = {}, sourceQueueItems = [], startingBuildIndex = 0, preservePriorities = false }) {
+  const sources = new Map(sourceQueueItems.map(item => [Number(item.id), item]));
+  jobs = jobs.map(job => {
+    if (job.planning?.familyKey || job.planning?.familyKeys?.length) return job;
+    const items = (job.queueItemIds || []).map(id => sources.get(Number(id))).filter(Boolean);
+    return { ...job, planning: { ...job.planning,
+      familyKeys: [...new Set(items.map(item => normalizeSku(item.rootSku || item.parentSku || item.sku)).filter(Boolean))],
+      queuedAt: items.map(item => item.createdAt).filter(Boolean).sort()[0] || job.planning?.queuedAt } };
+  });
+  const measured = await measurePreformPlanningJobs({ jobs, scenePayload, packingConfig, buildDir, createdSceneIds });
+  const prioritized = preservePriorities ? measured.jobs
+    : assignPlanningPriorities(measured.jobs, planningContext?.awaiting || []);
+  const planner = createPreformCandidatePlanner({ jobs: prioritized,
+    packingConfig: { ...packingConfig, targetMassKg: measured.cache.targetMassKg() } });
+  const builds = [];
+  let attempts = 0;
+  const discard = async build => {
+    await deletePreformPackingScene(build.sceneId);
+    createdSceneIds.delete(build.sceneId);
+  };
+  while (planner.remainingCount) {
+    const buildIndex = startingBuildIndex + builds.length;
+    let selection = planner.next({ buildIndex });
+    if (!selection.jobs.length || attempts >= jobs.length * 2 + 1) {
+      throw projectError('Build candidate planning made no progress. No queued quantities were changed.', 502);
+    }
+    const create = async candidates => {
+      attempts++;
+      return createPreformBuildFromJobGroup({ buildId: `${buildId}-${String(builds.length + 1).padStart(2, '0')}`,
+        buildDir: path.join(buildDir, `candidate-${crypto.randomUUID()}`), scenePayload,
+        jobs: candidates.jobs, packingConfig, createdSceneIds });
+    };
+    let build = await create(selection);
+    // Refill only when every offered part fitted and queued work remains.
+    // The larger candidate is a fresh scene; cages never get inserted into
+    // the already packed first candidate. At most one expansion is attempted.
+    if (!build.overflowJobs.length && selection.deferredCount && !getBuildReadiness(build).eligible) {
+      const expanded = planner.next({ buildIndex, expansion: 1.5 });
+      const largerNames = new Set(expanded.jobs.map(job => job.instanceName));
+      if (expanded.jobs.length > selection.jobs.length && selection.jobs.every(job => largerNames.has(job.instanceName))) {
+        const refill = await create(expanded);
+        const fittedNames = new Set(refill.jobs.map(job => job.instanceName));
+        if (build.jobs.every(job => fittedNames.has(job.instanceName)) && refill.jobs.length > build.jobs.length) {
+          await discard(build);
+          build = refill;
+          selection = expanded;
+        } else await discard(refill);
+      }
+    }
+    planner.recordResult({ offered: selection.jobs, buildJobs: build.jobs,
+      overflowJobs: build.overflowJobs, buildMetrics: build });
+    measured.cache.learn(build);
+    const { overflowJobs, ...saved } = build;
+    builds.push({ ...saved, sceneIndex: buildIndex + 1,
+      planning: { batchIndex: Math.floor(buildIndex / 4), batchSize: 4,
+        candidateCount: selection.jobs.length, deferredCount: selection.deferredCount,
+        awaitingCount: build.jobs.filter(job => job.planning?.awaiting).length } });
+  }
+  if (builds.reduce((sum, build) => sum + build.importedCount, 0) !== jobs.length) {
+    throw projectError('The candidate planner did not account for every requested part. No changes were saved.', 502);
+  }
+  return { builds, packing: { ...planner.summary(), packAttempts: attempts } };
+}
+
+async function createPreformBuilds({ buildId, buildDir, parts, settings = {} }) {
   const unorientedParts = (Array.isArray(parts) ? parts : [])
     .filter((part) => !usesNativeFormOrientation(part) && !normalizePreformOrientation(part.orientation));
   if (unorientedParts.length) {
@@ -2049,60 +2222,13 @@ async function createPreformBuilds({ buildId, buildDir, parts }) {
     modelInstances: modelJobs.length,
   });
 
-  const groupQueue = [modelJobs];
-  const builds = [];
-  let packAttempts = 0;
-  const maxPackAttempts = Math.max(1, modelJobs.length * 2 + 1);
   const createdSceneIds = new Set();
 
   try {
-    while (groupQueue.length > 0) {
-      if (packAttempts >= maxPackAttempts) {
-        throw new Error(`PreForm build planner stopped after ${packAttempts} pack attempts with ${groupQueue.length} groups still pending.`);
-      }
-      const group = groupQueue.shift();
-      if (!group?.length) continue;
-
-      const activeBuildId = `${buildId}-${String(builds.length + 1).padStart(2, '0')}`;
-      packAttempts += 1;
-
-      try {
-        const build = await createPreformBuildFromJobGroup({
-          buildId: activeBuildId,
-          buildDir,
-          scenePayload,
-          jobs: group,
-          packingConfig,
-          createdSceneIds,
-        });
-        const overflowJobs = Array.isArray(build.overflowJobs) ? build.overflowJobs : [];
-        const buildForManifest = { ...build, sceneIndex: builds.length + 1 };
-        delete buildForManifest.overflowJobs;
-        if (Number(buildForManifest.importedCount || 0) > 0) {
-          builds.push(buildForManifest);
-        }
-        if (overflowJobs.length > 0) {
-          preformLog('Queueing auto-pack overflow models for another build.', {
-            sourceBuildId: activeBuildId,
-            overflowModels: overflowJobs.map(getPreformJobLabel),
-          });
-          groupQueue.unshift(overflowJobs);
-        }
-      } catch (err) {
-        if (isPreformPackFailure(err)) {
-          if (group.length <= 1) {
-            err.message = `A single model could not be packed with the configured spacing: ${getPreformJobLabel(group[0])}. ${err.message || ''}`.trim();
-          } else {
-            err.message = [
-              `PreForm could not pack ${group.length} model instances.`,
-              'The build planner carries forward only models explicitly reported as unpacked.',
-              err.message || '',
-            ].filter(Boolean).join(' ');
-          }
-        }
-        throw err;
-      }
-    }
+    const planned = await planPreformJobBuilds({ buildId, buildDir, scenePayload, jobs: modelJobs,
+      packingConfig, createdSceneIds, planningContext: settings.planning });
+    const builds = planned.builds;
+    const packAttempts = planned.packing.packAttempts;
 
     preformLog('PreForm build planning complete.', {
       buildId,
@@ -2135,6 +2261,7 @@ async function createPreformBuilds({ buildId, buildDir, parts }) {
         initialPlannedBuildCount: 1,
         finalBuildCount: builds.length,
         packAttempts,
+        candidatePlanner: planned.packing,
       },
       scenePayload,
       importedCount,
@@ -2156,8 +2283,8 @@ async function createPreformBuilds({ buildId, buildDir, parts }) {
   }
 }
 
-async function createPreformBuild({ buildId, buildDir, parts }) {
-  const result = await createPreformBuilds({ buildId, buildDir, parts });
+async function createPreformBuild({ buildId, buildDir, parts, settings = {} }) {
+  const result = await createPreformBuilds({ buildId, buildDir, parts, settings });
   if (!result) return null;
 
   return {
@@ -2225,6 +2352,8 @@ async function resolvePreformBuildParts(buildParts, settings, buildDir) {
         ...part,
         driveFileId: file.id,
         driveFileName: file.name,
+        driveModifiedTime: file.modifiedTime || '',
+        driveFileSize: file.size || '',
         driveWebViewLink: file.webViewLink || '',
         file,
         orientation: storedOrientation?.orientation || null,
@@ -2278,15 +2407,40 @@ function getPendingPreformProjectParts(manifest) {
   }
   const expected = mergeBuildParts(manifest.sourceQueueItems.flatMap(expandQueueItemToBuildParts));
   const planned = new Map();
+  const plannedBySource = new Map();
   for (const build of manifest.preformBuilds || []) {
     for (const job of build.jobs || []) {
       if (job.purpose === 'overstock') continue;
       const key = getBuildPartKey(job);
       planned.set(key, (planned.get(key) || 0) + 1);
+      if (job.queueItemIds?.length === 1) {
+        const sourceKey = JSON.stringify([key, Number(job.queueItemIds[0])]);
+        plannedBySource.set(sourceKey, (plannedBySource.get(sourceKey) || 0) + 1);
+      }
     }
   }
   return [
-    ...expected.map((part) => ({ ...part, quantity: part.quantity - (planned.get(getBuildPartKey(part)) || 0) }))
+    ...expected.map((part) => {
+      const key = getBuildPartKey(part), count = planned.get(key) || 0;
+      let consumed = 0;
+      const sources = (part.planningSources || []).map(source => {
+        const fitted = Math.min(source.quantity, plannedBySource.get(JSON.stringify([key, Number(source.queueItemId)])) || 0);
+        consumed += fitted;
+        return { ...source, quantity: source.quantity - fitted, offset: fitted };
+      });
+      // Older manifests associated every shared SKU copy with all source
+      // cards. Consume that ambiguous remainder once, preserving its total.
+      let legacy = Math.max(0, count - consumed);
+      for (const source of sources) {
+        const fitted = Math.min(source.quantity, legacy);
+        source.quantity -= fitted;
+        source.offset += fitted;
+        legacy -= fitted;
+      }
+      const planningSources = sources.filter(source => source.quantity > 0);
+      return { ...part, quantity: part.quantity - count, planningSources,
+        queueItemIds: [...new Set(planningSources.map(source => source.queueItemId))] };
+    })
       .filter((part) => part.quantity > 0),
     ...(manifest.missingFiles || []).filter((part) => part.purpose === 'overstock'),
   ];
@@ -2362,6 +2516,7 @@ async function preparePreformBuildFromQueueItems(items, settings = {}) {
       buildId,
       buildDir,
       parts: resolvedParts,
+      settings,
     });
   }
 
@@ -2373,6 +2528,7 @@ async function preparePreformBuildFromQueueItems(items, settings = {}) {
     manifest.preformPacking = preform.packing || null;
     manifest.preformSceneSettings = preform.scenePayload;
     manifest.preformBuildCount = preform.builds.length;
+    manifest.planning = settings.planning || null;
   }
 
   const manifestPath = path.join(buildDir, 'manifest.json');
@@ -2510,29 +2666,28 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
         }
       }
       const retainedNames = new Set(retained.flatMap((build) => build.jobs.map((job) => job.instanceName)));
-      let pending = namePreformJobs([
+      const pending = namePreformJobs([
         ...selected.flatMap((build) => build.jobs.map(({ modelId, ...job }) => job)), ...additions,
       ], retainedNames);
-      const replacement = [];
       const scenePayload = repacking ? await buildPreformScenePayload() : manifest.preformSceneSettings || {
         machine_type: scene.scene_settings.machine_type, material_code: scene.scene_settings.material_code,
         print_setting: scene.scene_settings.print_setting, layer_thickness_mm: Number(scene.scene_settings.layer_thickness_mm),
       };
-      while (pending.length) {
-        const next = await createPreformBuildFromJobGroup({
-          buildId: `${project.id}-repack-${project.revision + 1}-${replacement.length + 1}`,
-          buildDir: directory, scenePayload, jobs: pending,
-          packingConfig: getPreformPackingConfig(), createdSceneIds,
-        });
-        pending = next.overflowJobs;
-        delete next.overflowJobs;
-        replacement.push(next);
-      }
+      const planned = await planPreformJobBuilds({
+        buildId: `${project.id}-repack-${project.revision + 1}`, buildDir: directory,
+        scenePayload, jobs: pending, packingConfig: getPreformPackingConfig(), createdSceneIds,
+        planningContext: uncoveredPreformPlanningContext(settings.planning || manifest.planning, retained),
+        sourceQueueItems: manifest.sourceQueueItems || [],
+        startingBuildIndex: retained.length,
+      });
+      const replacement = planned.builds;
       builds.splice(0, builds.length, ...retained, ...replacement);
       sceneIds.splice(0, sceneIds.length, ...retainedIds, ...replacement.map((build) => build.sceneId));
       if (repacking) delete manifest.exportFilePath;
       manifest.preformSceneSettings = scenePayload;
-      manifest.preformPacking = { ...getPreformPackingConfig(), ...PREFORM_PACKING_POLICY, finalBuildCount: builds.length };
+      manifest.preformPacking = { ...getPreformPackingConfig(), ...PREFORM_PACKING_POLICY,
+        candidatePlanner: planned.packing, finalBuildCount: builds.length };
+      manifest.planning = settings.planning || manifest.planning || null;
     } else if (operation === 'release') {
       builds[targetIndex].packingValidation = await validatePreformScenePacking({ sceneId: targetId, scene, jobs: originalJobs });
       if (!getBuildReadiness(builds[targetIndex]).eligible) {
@@ -2557,6 +2712,21 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
       });
     } else if (operation === 'overstock' || operation === 'fill_queue') {
       const packingConfig = getPreformPackingConfig();
+      let deferredAdditions = [];
+      if (operation === 'fill_queue' && additions.length) {
+        const measured = await measurePreformPlanningJobs({ jobs: additions,
+          scenePayload: manifest.preformSceneSettings || {
+            machine_type: scene.scene_settings.machine_type, material_code: scene.scene_settings.material_code,
+            print_setting: scene.scene_settings.print_setting, layer_thickness_mm: Number(scene.scene_settings.layer_thickness_mm),
+          }, packingConfig, buildDir: directory, createdSceneIds });
+        const context = uncoveredPreformPlanningContext(settings.planning || manifest.planning, builds);
+        const prioritized = assignPlanningPriorities(measured.jobs, context.awaiting);
+        const candidate = createPreformCandidatePlanner({ jobs: prioritized,
+          packingConfig: { ...packingConfig, targetMassKg: measured.cache.targetMassKg() } }).next({ buildIndex: targetIndex });
+        const names = new Set(candidate.jobs.map(job => job.instanceName));
+        deferredAdditions = prioritized.filter(job => !names.has(job.instanceName));
+        additions = candidate.jobs;
+      }
       const acceptScene = id => { if (id) { targetId = id; sceneIds[targetIndex] = id; } };
       if (scene.groups?.some(group => group.type === 'CAGE')) preformCaging.describeCages(scene, originalJobs);
       const hasCages = originalJobs.some(job => job.requiresCage || job.cageModelId)
@@ -2633,21 +2803,23 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
         buildJobs: [...originalJobs, ...partition.buildJobs],
       });
       if (operation === 'fill_queue') {
-        let pending = partition.overflowJobs.map(({ modelId, ...job }) => job);
-        while (pending.length) {
-          const next = await createPreformBuildFromJobGroup({
-            buildId: `${project.id}-scene-${builds.length + 1}`, buildDir: directory,
+        const pending = [...partition.overflowJobs, ...deferredAdditions].map(({ modelId, ...job }) => job);
+        if (pending.length) {
+          const planned = await planPreformJobBuilds({
+            buildId: `${project.id}-extra`, buildDir: directory,
             scenePayload: manifest.preformSceneSettings || {
               machine_type: scene.scene_settings.machine_type, material_code: scene.scene_settings.material_code,
               print_setting: scene.scene_settings.print_setting, layer_thickness_mm: Number(scene.scene_settings.layer_thickness_mm),
-            }, jobs: pending,
-            packingConfig: getPreformPackingConfig(), createdSceneIds,
+            }, jobs: pending, planningContext: settings.planning || manifest.planning,
+            sourceQueueItems: manifest.sourceQueueItems || [],
+            preservePriorities: true,
+            startingBuildIndex: builds.length, packingConfig: getPreformPackingConfig(), createdSceneIds,
           });
-          pending = next.overflowJobs;
-          delete next.overflowJobs;
-          builds.push(next);
-          sceneIds.push(next.sceneId);
+          builds.push(...planned.builds);
+          sceneIds.push(...planned.builds.map(build => build.sceneId));
+          manifest.preformPacking = { ...manifest.preformPacking, candidatePlanner: planned.packing };
         }
+        manifest.planning = settings.planning || manifest.planning || null;
         notFitCount = 0;
       }
     } else throw projectError('Unknown build operation.', 400);

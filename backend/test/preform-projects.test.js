@@ -69,6 +69,9 @@ function fixture(t, { capacity = 3, builds = [['A']], queueItems = [card(1)], fa
       if (name === './preformNativeValidation') return require('../preformNativeValidation');
       if (name === './preformPackingValidation') return require('../preformPackingValidation');
       if (name === './preformCagePolicy') return require('../preformCagePolicy');
+      if (name === './preformPartMetrics') return require('../preformPartMetrics');
+      if (name === './preformModelImporter') return require('../preformModelImporter');
+      if (name === './preformCandidatePlanner') return require('../preformCandidatePlanner');
       if (name === './pickListService') return { normalizeSku: (sku) => String(sku || '').toUpperCase() };
       if (name === './printQueueService') return require('../printQueueService');
       if (name === './preformProjects') return require('../preformProjects');
@@ -83,6 +86,7 @@ function fixture(t, { capacity = 3, builds = [['A']], queueItems = [card(1)], fa
         calls.push({ path: target.pathname, body });
         const scene = scenes.get(body.scene_id);
         switch (target.pathname) {
+          case '/v1/': return response({ version: 'fixture-3.66', api_version: '1.0.0-alpha.2' });
           case '/v1/print-setting/list/': return response({ printer_types: [{ label: 'Fuse 1+', materials: [{ label: 'Nylon 12', material_settings: [{ label: 'Default', scene_settings: { machine_type: 'FS30-1-0', material_code: 'FLP12G01', print_setting: 'DEFAULT', layer_thickness_mm: .11 } }] }] }] });
           case '/v1/scene/open/': {
             const loaded = JSON.parse(fs.readFileSync(body.file, 'utf8')).map((models) => {
@@ -105,8 +109,17 @@ function fixture(t, { capacity = 3, builds = [['A']], queueItems = [card(1)], fa
           case '/v1/scene/model/import/': {
             const model_id = `model-${++sequence}`;
             scene.models.push({ id: model_id, name: body.name, in_bounds: false, scale: 1,
-              orientation: { x: 0, y: 0, z: 0 }, position: { x: 30, y: 30, z: 10 }, bounding_box: { max_corner: { z: 280 } } });
+              orientation: { x: 0, y: 0, z: 0 }, position: { x: 30, y: 30, z: 10 }, visible: true, group_id: null,
+              bounding_box: { min_corner: { x: 0, y: 0, z: 0 }, max_corner: { x: 20, y: 30, z: 280 } } });
             return response({ new_models: [{ model_id }] });
+          }
+          case '/v1/scene/model/duplicate/': {
+            assert.equal(body.count, 1);
+            const source = scene.models.find(model => model.id === body.model_ids[0]);
+            assert(source && !source.group_id, 'only an uncaged current-batch model may be duplicated');
+            const copy = { ...clone(source), id: `model-${++sequence}` };
+            scene.models.push(copy);
+            return response({ results: [{ source_model_id: source.id, new_model_ids: [copy.id] }] });
           }
           case '/v1/scene/model/orient/':
             scene.models.find((model) => model.id === body.model_ids[0]).orientation = body.orientation;
@@ -148,7 +161,9 @@ function fixture(t, { capacity = 3, builds = [['A']], queueItems = [card(1)], fa
           }
           case '/v1/scene/get/': onSceneRead(scene); return response(clone({ ...scene, build_volume: { dimensions_mm: dimensions },
             scene_settings: { machine_type: 'FS30-1-0', material_code: 'FLP12G01', print_setting: 'DEFAULT', layer_thickness_mm: '0.11' },
-            material_usage: { total_sintered_powder_ml: 12, mass_packing_density: scene.models.length * .08, volume_packing_density: .4 } }));
+            material_usage: { total_sintered_powder_ml: scene.models.length ? 12 : 0,
+              total_sintered_powder_kg: scene.models.length * .012,
+              mass_packing_density: scene.models.length * .08, volume_packing_density: .4 } }));
           case '/v1/scene/model/validate/in-bounds/':
             return response({ all_in_bounds: true, per_model_results: Object.fromEntries(body.model_ids.map(id => [id, { in_bounds: true }])) });
           case '/v1/scene/model/validate/interferences/':
@@ -428,6 +443,130 @@ test('incoming queued work fills the selected build and its overflow is saved in
   assert.equal(exported[0].length, 3);
 });
 
+test('queue top-up consumes awaiting demand once and preserves priority flags on overflow builds', async t => {
+  const f = fixture(t);
+  const incoming = card(2, 'B', 5); f.insertCard(incoming);
+  const settings = { ...f.settings, planning: { version: 1, batchSize: 4, awaiting: [{
+    sku: 'B', quantity: 1, orderKey: 'a'.repeat(64), waitingSince: '2026-12-10T10:00:00Z',
+  }] } };
+  const result = await f.act('fill_queue', { queueItems: [incoming], settings });
+  const added = result.manifest.preformBuilds.flatMap(build => build.jobs).filter(job => job.sku === 'B');
+  assert.equal(added.length, 5);
+  assert.equal(added.filter(job => job.planning.awaiting).length, 1,
+    'surplus overflow copies must not be re-marked awaiting after the demanded copy fits the original build');
+  assert.ok(added.every(job => JSON.stringify(job.queueItemIds) === '[2]'));
+  assert.equal(result.manifest.preformBuilds[0].jobs.filter(job => job.planning?.awaiting).length, 1);
+  assert.equal(result.manifest.preformBuilds[1].planning.awaitingCount, 0);
+  assert.deepEqual(Object.keys(f.store.getPrintBuildReservations({ shop: 'shop-a' })), ['1', '2']);
+  assert.ok(f.db.prepare('SELECT stageKey FROM print_queue_items').all().every(row => row.stageKey === 'needs_printed'));
+  assert.equal(f.scenes.size, 0);
+});
+
+test('queue top-up does not allocate an awaiting order token already present in its saved target', async t => {
+  const f = fixture(t, { builds: [['B']], queueItems: [card(1, 'B')] });
+  const incoming = card(2, 'B', 2); f.insertCard(incoming);
+  const orderKey = 'b'.repeat(64), waitingSince = '2026-12-10T10:00:00Z';
+  const existing = clone(f.project);
+  existing.manifest.preformBuilds[0].jobs[0].planning = {
+    awaiting: true, awaitingOrderKeys: [orderKey], waitingSince, blockedOrderCount: 1,
+  };
+  const result = await f.act('fill_queue', { project: existing, queueItems: [incoming],
+    settings: { ...f.settings, planning: { version: 1, batchSize: 4, awaiting: [{ sku: 'B', quantity: 1, orderKey, waitingSince }] } } });
+  const jobs = result.manifest.preformBuilds.flatMap(build => build.jobs);
+  assert.equal(jobs.length, 3);
+  const added = jobs.filter(job => JSON.stringify(job.queueItemIds) === '[2]');
+  assert.equal(added.length, 2);
+  assert.ok(added.every(job => job.planning.awaiting === false),
+    'an existing tagged part already covers this order token; incoming copies remain ordinary work');
+  assert.equal(jobs.filter(job => job.planning?.awaiting).length, 1);
+  assert.equal(f.scenes.size, 0);
+});
+
+test('missing-file rebuild does not repeat awaiting order tokens covered by retained released scenes', async t => {
+  const parents = [card(1, 'B', 3), { ...card(2, 'A'), childItems: [{ sku: 'B', quantity: 2 }] }];
+  const f = fixture(t, { builds: [['B', 'B', 'B'], ['A']], queueItems: parents });
+  const orderKey = 'c'.repeat(64), waitingSince = '2026-12-10T10:00:00Z';
+  const tagged = clone(f.project);
+  tagged.manifest.preformBuilds[0].jobs[0].planning = {
+    awaiting: true, awaitingOrderKeys: [orderKey], waitingSince, blockedOrderCount: 1,
+  };
+  await f.act('release', { project: tagged });
+  const pending = clone(f.project);
+  pending.manifest.missingFiles = [{ sourceType: 'catalog', sku: 'B', quantity: 2, queueItemIds: [2], reason: 'Previously missing source file' }];
+  const result = await f.act('rebuild', { project: pending,
+    settings: { ...f.settings, planning: { version: 1, batchSize: 4, awaiting: [{ sku: 'B', quantity: 1, orderKey, waitingSince }] } } });
+  const jobs = result.manifest.preformBuilds.flatMap(build => build.jobs);
+  assert.equal(jobs.length, 6);
+  const recovered = jobs.filter(job => job.sku === 'B' && JSON.stringify(job.queueItemIds) === '[2]');
+  assert.equal(recovered.length, 2);
+  assert.ok(recovered.every(job => job.planning.awaiting === false));
+  assert.equal(jobs.filter(job => job.planning?.awaiting).length, 1);
+  assert.ok(result.manifest.preformBuilds[0].releasedAt);
+  assert.deepEqual(f.db.prepare('SELECT stageKey FROM print_queue_items ORDER BY id').all().map(row => row.stageKey), ['in_build', 'needs_printed']);
+  assert.equal(f.scenes.size, 0);
+});
+
+test('legacy repacks recover all possible parent families without guessing shared-child ownership', async t => {
+  const parents = [{ ...card(1, 'A'), createdAt: '2026-12-12T10:00:00Z', childItems: [{ sku: 'SMALL', quantity: 1 }] },
+    { ...card(2, 'B'), createdAt: '2026-12-11T10:00:00Z', childItems: [{ sku: 'SMALL', quantity: 1 }] }];
+  const f = fixture(t, { capacity: 3, builds: [['A', 'SMALL'], ['B', 'SMALL']], queueItems: parents });
+  const legacy = clone(f.project);
+  legacy.manifest.preformBuilds.forEach(build => build.jobs.forEach(job => {
+    delete job.planning;
+    if (job.sku === 'SMALL') job.queueItemIds = [1, 2];
+  }));
+  const result = await f.act('repack', { project: legacy, sceneKey: '' });
+  const jobs = result.manifest.preformBuilds.flatMap(build => build.jobs);
+  assert.equal(jobs.length, 4);
+  assert.equal(new Set(jobs.map(job => job.instanceName)).size, 4);
+  for (const child of jobs.filter(job => job.sku === 'SMALL')) {
+    assert.deepEqual(clone(child.queueItemIds), [1, 2]);
+    assert.deepEqual(clone(child.planning.familyKeys), ['A', 'B']);
+    assert.equal(child.planning.queuedAt, parents[1].createdAt);
+  }
+  assert.deepEqual(clone(result.manifest.sourceQueueItems), parents);
+  assert.deepEqual(Object.keys(f.store.getPrintBuildReservations({ shop: 'shop-a' })), ['1', '2']);
+  assert.ok(f.db.prepare('SELECT stageKey FROM print_queue_items').all().every(row => row.stageKey === 'needs_printed'));
+  assert.equal(f.scenes.size, 0);
+});
+
+test('missing-file recovery subtracts existing shared-child contributions from their own source cards', async t => {
+  const parents = [{ ...card(1, 'A'), childItems: [{ sku: 'SMALL', quantity: 2 }] },
+    { ...card(2, 'B'), childItems: [{ sku: 'SMALL', quantity: 3 }] }];
+  const f = fixture(t, { capacity: 3, builds: [['A', 'SMALL', 'SMALL'], ['B']], queueItems: parents });
+  const saved = clone(f.project);
+  saved.manifest.missingFiles = [{ sourceType: 'catalog', sku: 'SMALL', quantity: 3,
+    queueItemIds: [2], reason: 'Previously missing source file' }];
+  const result = await f.act('rebuild', { project: saved });
+  const children = result.manifest.preformBuilds.flatMap(build => build.jobs).filter(job => job.sku === 'SMALL');
+  assert.equal(children.length, 5);
+  assert.equal(children.filter(job => JSON.stringify(job.queueItemIds) === '[1]').length, 2,
+    'the first parent already owns exactly its two existing child copies');
+  assert.equal(children.filter(job => JSON.stringify(job.queueItemIds) === '[2]').length, 3,
+    'all three recovered copies belong to the parent whose components were missing');
+  assert.equal(result.manifest.missingFiles.length, 0);
+  assert.deepEqual(Object.keys(f.store.getPrintBuildReservations({ shop: 'shop-a' })), ['1', '2']);
+  assert.ok(f.db.prepare('SELECT stageKey FROM print_queue_items').all().every(row => row.stageKey === 'needs_printed'));
+  assert.equal(f.scenes.size, 0);
+});
+
+test('partial child recovery resumes the parent unit bundle instead of restarting its component index', async t => {
+  const parent = { ...card(1, 'A', 2), childItems: [{ sku: 'SMALL', quantity: 4 }] };
+  const f = fixture(t, { builds: [['A', 'A', 'SMALL', 'SMALL']], queueItems: [parent] });
+  const saved = clone(f.project);
+  saved.manifest.missingFiles = [{ sourceType: 'catalog', sku: 'SMALL', quantity: 2,
+    queueItemIds: [1], reason: 'Two components were previously missing' }];
+  const result = await f.act('rebuild', { project: saved });
+  const children = result.manifest.preformBuilds.flatMap(build => build.jobs).filter(job => job.sku === 'SMALL');
+  assert.equal(children.length, 4);
+  const recovered = children.filter(job => job.planning?.bundleKey);
+  assert.equal(recovered.length, 2);
+  assert.deepEqual(clone(recovered.map(job => job.planning.bundleKey)), ['1:1', '1:1'],
+    'the first parent unit already has its two components; recovered copies belong to the second unit');
+  assert.equal(result.manifest.modelInstanceCount, 6);
+  assert.equal(f.scenes.size, 0);
+});
+
 test('released builds cannot be changed and later releases are combined in one export', async (t) => {
   const f = fixture(t, { builds: [['A', 'A', 'A'], ['B']], queueItems: [card(1, 'A', 3), card(2, 'B')] });
   await f.act('release');
@@ -467,7 +606,8 @@ test('repacking combines saved scenes in full packing passes without duplicating
   assert.notEqual(result.manifest.preformFormFilePath, f.form);
   assert.equal(fs.readFileSync(f.form, 'utf8'), original);
   assert.equal(JSON.parse(fs.readFileSync(result.manifest.preformFormFilePath, 'utf8')).flat().length, 4);
-  assert.equal(result.manifest.preformPacking.grouping, 'none');
+  assert.equal(result.manifest.preformPacking.grouping, 'soft-four-build-family-windows');
+  assert.equal(result.manifest.preformPacking.batchSize, 4);
   assert.equal(result.manifest.preformPacking.zRotationUnlocked, true);
   assert.ok(result.manifest.preformBuilds.flatMap((build) => build.jobs).every((job) => job.lockMode === 'LOCKED_XY_ROTATION_FREE_TRANSLATION'));
   assert.ok(f.calls.filter((call) => call.path === '/v1/scene/model/update/').every((call) => call.body.lock === 'LOCKED_XY_ROTATION_FREE_TRANSLATION'));

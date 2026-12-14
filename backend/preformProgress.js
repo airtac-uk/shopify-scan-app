@@ -7,6 +7,7 @@ const labels = {
   reconnecting: 'Reconnecting to the build worker',
   checking_files: 'Checking model files and orientations',
   downloading: 'Downloading model files',
+  measuring: 'Measuring unique model files',
   importing: 'Adding models to the build',
   caging: 'Creating small-part cages',
   packing: 'Packing parts into the build',

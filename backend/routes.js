@@ -10,6 +10,7 @@ const sessionsStore = require('./sessionsStore'); // your SQLite session store
 const { createPreformTaskRunner, createPreformTaskRouter } = require('./preformTaskRunner');
 const preformTaskRunner = createPreformTaskRunner({ store: sessionsStore });
 const { preformErrorDiagnostics } = require('./preformPackingDiagnostics');
+const { getPreformPlanningContext } = require('./preformPlanningContext');
 const { formatAwaitingPartsChat } = require('./awaitingPartsNotifications');
 const { getPreformReviewStatus, getPreformReviewFilename } = require('./preformReviewStatus');
 const { createOrderSummaryLoader, mergeOrderPageSummary } = require('./orderPageSummaryService');
@@ -6370,7 +6371,12 @@ router.post('/api/print-queue/preform-build', async function preparePrintQueueBu
       });
     }
     if (req.body?.async === true) {
-      return await preformTaskRunner.respond({ res, auth, operation: 'prepare', input: { queueKey },
+      const reservations = sessionsStore.getPrintBuildReservations({ shop: auth.shop });
+      const items = sessionsStore.getActivePrintQueueItems({ shop: auth.shop, queueKey })
+        .filter(item => item.stageKey === DEFAULT_PRINT_QUEUE_STAGE && !reservations[item.id]);
+      const planning = getPreformPlanningContext({ store: sessionsStore, shop: auth.shop, items,
+        operation: 'prepare', input: { queueKey } });
+      return await preformTaskRunner.respond({ res, auth, operation: 'prepare', input: { queueKey, planning },
         handler: preparePrintQueueBuild });
     }
     const currentTask = sessionsStore.getCurrentPreformTask?.({ shop: auth.shop });
@@ -6418,6 +6424,8 @@ router.post('/api/print-queue/preform-build', async function preparePrintQueueBu
       shop: auth.shop,
       skus: orientationSkus,
     });
+    printQueueSettings.planning = getPreformPlanningContext({ store: sessionsStore, shop: auth.shop,
+      items: needsPrintedItems, operation: 'prepare', input: { queueKey }, taskId: req.preformTaskId });
     const { buildResult, project } = await prepareAndSavePreformProject({
       store: sessionsStore, shop: auth.shop, userId: auth.userId, items: needsPrintedItems,
       settings: printQueueSettings, onProgress: req.preformTaskProgress,

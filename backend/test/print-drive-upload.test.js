@@ -43,6 +43,9 @@ function fixture({ existing = [], failStart = false, badChecksum = false, badSes
       : name === './preformCaging' ? require('../preformCaging')
       : name === './preformCageTopUp' ? require('../preformCageTopUp')
       : name === './preformCagePolicy' ? require('../preformCagePolicy')
+      : name === './preformPartMetrics' ? require('../preformPartMetrics')
+      : name === './preformModelImporter' ? require('../preformModelImporter')
+      : name === './preformCandidatePlanner' ? require('../preformCandidatePlanner')
         : name === 'node-fetch' ? fetch : name === './pickListService' ? { normalizeSku: (s) => String(s || '').trim().toUpperCase() } : name === './preformProjects' ? require('../preformProjects') : name === './printQueueService' ? require('../printQueueService') : require(name),
   });
   vm.runInContext(source, context);

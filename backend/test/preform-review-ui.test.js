@@ -136,3 +136,50 @@ test('a proven invalid layout cannot be released, while eligible partial-build w
   assert.equal(f.element('buildRelease').disabled, false);
   assert.equal(f.element('buildReviewWarning').hidden, false);
 });
+
+test('planned builds show compact printer batches while keeping absolute build numbers and saved states', () => {
+  const f = fixture('print-build.js');
+  const initial = project();
+  initial.builds = Array.from({ length: 6 }, (_, index) => ({ ...clone(initial.builds[0]),
+    key: `scene-${index + 1}`, index: index + 1, count: 4,
+    planning: { batchIndex: Math.floor(index / 4), batchSize: 4, awaitingCount: index === 4 ? 2 : 0 },
+    ...(index === 1 ? { releasedAt: '2026-12-14T12:00:00Z' } : {}),
+    ...(index === 4 ? { readiness: { eligible: false, heightRatio: .7, density: .17 } } : {}),
+  }));
+  f.setProject(initial);
+  assert.equal(f.element('buildPlanningSummary').textContent, 'Printer batch 1 · build 1 of 4');
+  assert.match(f.element('buildSceneSelect').innerHTML, /Batch 1 · Build 2 · released/);
+  f.run("activeBuildKey = 'scene-5'; renderBuildProject();");
+  assert.equal(f.element('buildPlanningSummary').hidden, false);
+  assert.equal(f.element('buildPlanningSummary').textContent, 'Printer batch 2 · build 1 of 4 · 2 parts for waiting orders');
+  assert.match(f.element('buildSceneSelect').innerHTML, /Batch 2 · Build 5 · open · 70% height \/ 17% density/);
+  assert.equal(f.element('buildState').textContent, 'Open — saved');
+  assert.equal(f.element('buildRelease').disabled, true);
+});
+
+test('legacy and invalid batch metadata keep existing labels and cannot inject batch markup', () => {
+  const f = fixture('print-build.js');
+  f.setProject();
+  assert.equal(f.element('buildPlanningSummary').hidden, true);
+  assert.doesNotMatch(f.element('buildSceneSelect').innerHTML, /Batch/);
+  const invalid = project();
+  invalid.builds[0].planning = { batchIndex: '<img src=x>', batchSize: 4, awaitingCount: 999 };
+  f.setProject(invalid);
+  assert.equal(f.element('buildPlanningSummary').hidden, true);
+  assert.doesNotMatch(f.element('buildSceneSelect').innerHTML, /img|Batch/);
+  f.run("savedProject = null; renderBuildProject();");
+  assert.equal(f.element('buildPlanningSummary').textContent, '');
+});
+
+test('batch details do not hide failed-review warnings or enable invalid layouts for release', () => {
+  const f = fixture('print-build.js');
+  const invalid = project({ ...failure, issues: [{ code: 'PACKING_INVALID', message: 'Invalid layout' }] });
+  invalid.builds[0].planning = { batchIndex: 0, batchSize: 4, awaitingCount: 1 };
+  f.setProject(invalid);
+  assert.equal(f.element('buildPlanningSummary').textContent, 'Printer batch 1 · build 1 of 4 · 1 part for waiting orders');
+  assert.equal(f.element('buildReviewWarning').hidden, false);
+  assert.equal(f.element('buildRelease').disabled, true);
+  assert.equal(f.element('buildReviewDownload').hidden, false);
+  const html = fs.readFileSync(path.join(frontend, '../print_build.html'), 'utf8');
+  assert.match(html, /id="buildPlanningSummary"[^>]*role="status"[^>]*aria-live="polite"/);
+});

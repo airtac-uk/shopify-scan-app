@@ -311,6 +311,15 @@ function currentBuild() {
   return savedProject?.builds.find((build) => build.key === activeBuildKey) || null;
 }
 
+function buildPrinterBatch(build) {
+  const planning = build?.planning;
+  if (planning?.batchSize !== 4 || !Number.isSafeInteger(build?.index) || build.index < 1
+    || !Number.isSafeInteger(planning.batchIndex) || planning.batchIndex !== Math.floor((build.index - 1) / 4)) return null;
+  return { number: planning.batchIndex + 1, position: (build.index - 1) % 4 + 1,
+    awaitingCount: Number.isSafeInteger(planning.awaitingCount) && planning.awaitingCount > 0
+      && planning.awaitingCount <= build.count ? planning.awaitingCount : 0 };
+}
+
 function summarizeBuildContents(builds) {
   const rows = new Map();
   for (const build of builds) {
@@ -443,6 +452,14 @@ function renderBuildProject() {
   $('buildReviewDownload').hidden = !savedProject?.reviewDownloadUrl;
   if (savedProject?.reviewDownloadUrl) $('buildReviewDownload').href = savedProject.reviewDownloadUrl;
   $('buildWorkspace').hidden = !build;
+  const batch = buildPrinterBatch(build);
+  const planningSummary = $('buildPlanningSummary');
+  if (planningSummary) {
+    planningSummary.hidden = !batch;
+    planningSummary.textContent = batch
+      ? `Printer batch ${batch.number} · build ${batch.position} of 4${batch.awaitingCount
+        ? ` · ${batch.awaitingCount} ${batch.awaitingCount === 1 ? 'part' : 'parts'} for waiting orders` : ''}` : '';
+  }
   if (!build) return;
   const previewWarnings = build.previewWarnings || [];
   $('buildPreviewNotice').hidden = !previewWarnings.length;
@@ -450,7 +467,10 @@ function renderBuildProject() {
   $('buildViewerHint').textContent = previewWarnings.length
     ? 'Use Download for review (.form) above to inspect the saved build in PreForm.'
     : 'Download the .form file above to review in PreForm, or load the optional 3D view here.';
-  $('buildSceneSelect').innerHTML = savedProject.builds.map((entry) => `<option value="${escapeHtml(entry.key)}">Build ${entry.index} · ${returned ? 'redundant' : entry.releasedAt ? 'released' : entry.readiness.eligible ? 'ready for review' : 'open'} · ${percent(entry.readiness.heightRatio)} height / ${percent(entry.readiness.density)} density</option>`).join('');
+  $('buildSceneSelect').innerHTML = savedProject.builds.map((entry) => {
+    const printerBatch = buildPrinterBatch(entry);
+    return `<option value="${escapeHtml(entry.key)}">${printerBatch ? `Batch ${printerBatch.number} · ` : ''}Build ${entry.index} · ${returned ? 'redundant' : entry.releasedAt ? 'released' : entry.readiness.eligible ? 'ready for review' : 'open'} · ${percent(entry.readiness.heightRatio)} height / ${percent(entry.readiness.density)} density</option>`;
+  }).join('');
   $('buildSceneSelect').value = activeBuildKey;
   $('buildHeight').textContent = `${percent(build.readiness.heightRatio)} · ${Math.round(build.buildHeightMm || 0)} mm`;
   $('buildDensity').textContent = percent(build.readiness.density);
