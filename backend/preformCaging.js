@@ -1,10 +1,10 @@
-const { CAGE_POLICY, getOrientedBounds, planCageBatches } = require('./preformCagePolicy');
+const { CAGE_POLICY, planCageBatches } = require('./preformCagePolicy');
 const { reportPreformProgress } = require('./preformProgress');
 
-// The native spacing parameter is a minimum: its packer can leave wider gaps.
-// Place oriented copies on a 1.5 mm grid before caging. Reopen the complete
-// scene to materialize native cage geometry, then pack ordinary parts and
-// whole cages together. Never select their children separately.
+// PreForm packs each small-part batch in an otherwise empty native scene,
+// then generates its cage around those poses. Reopen the complete scene to
+// materialize cage geometry before the single mixed packing pass. Never select
+// cage children independently in that outer pass.
 
 function cleanCageJob(job) {
   const { modelId, cageModelId, cageName, cageSettings, ...source } = job;
@@ -101,8 +101,10 @@ function createPreformCaging({ request, getScene, importModel, deleteModel,
       ordinary.push(await importJob(job));
     }
     for (const job of jobs.filter(job => job.requiresCage)) imported.push(await importJob(job));
-    const scene = await getScene(sceneId);
-    const dimensions = scene.build_volume?.dimensions_mm;
+    // Keep the retention-hole estimate tied to each saved orientation. Native
+    // Z rotations during retries can change its scene-space bounding box.
+    const importedScene = await getScene(sceneId);
+    const originalBounds = new Map(importedScene.models.map(model => [model.id, model]));
     const cohorts = new Map();
     let units = [];
     for (const job of imported) {
@@ -112,43 +114,88 @@ function createPreformCaging({ request, getScene, importModel, deleteModel,
     }
     let sequence = 0, cagedCount = 0;
     async function makeCages(cohort) {
-      const current = await getScene(sceneId);
-      const models = new Map(current.models.map(model => [model.id, model]));
-      const plans = planCageBatches({ bounds: cohort.map(job => models.get(job.modelId)),
-        buildDimensions: dimensions, wallSpacingMm: packingConfig.wallSpacingMm,
+      const plans = planCageBatches({ bounds: cohort.map(job => originalBounds.get(job.modelId)),
         ...(maxPartsPerCage ? { maxPartsPerCage } : {}), partLabel: label(cohort[0]) });
       for (const plan of plans) {
         const members = plan.indices.map(index => cohort[index]);
-        for (const placement of plan.placements) {
-          const job = cohort[placement.index];
-          const bounds = getOrientedBounds(models.get(job.modelId), { partLabel: label(job) });
-          const position = Object.fromEntries(['x', 'y', 'z'].map(axis => [axis,
-            placement.minCorner[axis] - bounds.min[axis]]));
-          await request('/v1/scene/model/translate/', {
-            scene_id: sceneId, model_ids: [job.modelId], position, mode: 'RELATIVE',
-          });
-        }
         const contentLabel = `${label(members[0])} x${members.length}`;
         let name = contentLabel;
         while (names.has(name)) name = `${contentLabel} #${++sequence}`;
         names.add(name);
         let generated;
         reportPreformProgress({ stage: 'caging', completed: cagedCount, total: imported.length, unit: 'models' });
+        const settings = before.scene_settings;
+        if (!settings) throw fail('PreForm did not return the build settings needed for native cage packing. No changes were saved.');
+        const created = await request('/v1/scene/create/', {
+          machine_type: settings.machine_type, material_code: settings.material_code,
+          print_setting: settings.print_setting, layer_thickness_mm: Number(settings.layer_thickness_mm),
+        });
+        const scratchId = created?.scene_id || created?.id || created?.sceneId;
+        if (!scratchId || scratchId === sceneId) throw fail('PreForm did not create a separate scene for cage packing. No changes were saved.');
+        const memberIds = members.map(job => job.modelId);
+        let fitError;
         try {
+          await request('/v1/scene/model/send-to-scene/', {
+            scene_id: sceneId, target_scene_id: scratchId, model_ids: memberIds,
+          });
+          const isolated = await getScene(scratchId);
+          if (isolated.groups?.length || isolated.models.length !== memberIds.length
+            || isolated.models.some(model => !memberIds.includes(model.id) || model.lock !== lockMode)) {
+            throw fail('PreForm did not isolate all cage contents with their saved orientation locks. No changes were saved.');
+          }
+          // Unselected geometry is a fixed obstacle to the native packer.
+          // Isolate the complete batch so existing builds and other queued
+          // models cannot distort its cage layout or cause a false fit failure.
+          const packed = await request('/v1/scene/model/auto-pack/?async=false', {
+            scene_id: scratchId, model_ids: memberIds, model_spacing_mm: plan.modelSpacingMm,
+            distance_from_wall_mm: packingConfig.wallSpacingMm + plan.barThicknessMm + plan.distanceToCageMm,
+            packing_mode: 'PACK_VOLUME', seed: 42, on_pack_failure: 'FAIL_AND_LEAVE_SCENE_UNCHANGED',
+          });
+          const partition = partitionPackResult(packed, members);
+          if (partition.overflowJobs.length) {
+            const message = 'Not all selected cage contents fit inside the build volume.';
+            const error = fail(message);
+            error.data = { error: { code: 'OPERATION_FAILED', message } };
+            throw error;
+          }
           generated = await request('/v1/scene/model/cage/', {
-            scene_id: sceneId, model_ids: members.map(job => job.modelId), cage_label: name,
+            scene_id: scratchId, model_ids: memberIds, cage_label: name,
             generate_mesh_label: true, bar_spacing_mm: plan.holeSizeMm,
             bar_thickness_mm: plan.barThicknessMm, bar_width_mm: plan.barWidthMm,
             distance_to_cage_mm: plan.distanceToCageMm, enable_round_edges: false, enable_square_bars: true,
           });
+          const scratch = await getScene(scratchId);
+          const group = scratch.groups?.find(entry => entry.id === generated?.cage_model_id && entry.type === 'CAGE');
+          if (!group || group.model_ids.length !== memberIds.length
+            || group.model_ids.some(id => !memberIds.includes(id))) {
+            throw fail('PreForm did not return the expected cage and its complete contents. No build was saved.');
+          }
+          await request('/v1/scene/model/send-to-scene/', {
+            scene_id: scratchId, target_scene_id: sceneId, model_ids: [generated.cage_model_id],
+          });
         } catch (error) {
           if (!cageFitFailure(error)) throw error;
+          fitError = error;
+          const scratch = await getScene(scratchId);
+          // A native fit rejection is expected to be atomic. Do not retry a
+          // partially generated cage, or silently lose any of its parts.
+          if (scratch.groups?.length || scratch.models.length !== memberIds.length
+            || scratch.models.some(model => !memberIds.includes(model.id))) throw error;
+          await request('/v1/scene/model/send-to-scene/', {
+            scene_id: scratchId, target_scene_id: sceneId, model_ids: memberIds,
+          });
+        } finally {
+          try { await request('/v1/scene/delete/', { scene_id: scratchId }, 'DELETE'); }
+          catch (error) { console.warn('Could not clean up a native cage packing scene:', error.message); }
+        }
+        if (fitError) {
           if (members.length === 1) {
-            throw fail(`The cage and label for ${label(members[0])} cannot fit in the build volume. Check its saved orientation or CAGE flag.`,
+            const reason = fitError.data?.error?.message || fitError.message;
+            throw fail(`PreForm could not fit a cage for ${label(members[0])} inside an empty build volume: ${reason}. No changes were saved.`,
               'PREFORM_CAGE_TOO_LARGE', 422);
           }
-          // The native generator can require slightly more room than its bar
-          // settings suggest. Split only a rejected batch; never print it bare.
+          // Split only after PreForm rejects a real packed batch. Bounding-box
+          // grids and guessed cage dimensions must never decide the layout.
           const middle = Math.ceil(members.length / 2);
           await makeCages(members.slice(0, middle));
           await makeCages(members.slice(middle));
@@ -221,6 +268,9 @@ function createPreformCaging({ request, getScene, importModel, deleteModel,
       throw fail('An existing part disappeared while adding cages. No changes were saved.');
     }
     const byId = new Map(after.models.map(model => [model.id, model]));
+    if (fitted.some(job => job.requiresCage && byId.get(job.modelId)?.lock !== lockMode)) {
+      throw fail('PreForm did not retain the saved orientation locks for the cage contents. No changes were saved.');
+    }
     if (fitted.some(job => byId.get(job.modelId)?.in_bounds !== true
       || (job.requiresCage && byId.get(job.modelId)?.group_id !== job.cageModelId))) {
       throw fail('A packed cage or one of its contents is outside the build volume. No changes were saved.');

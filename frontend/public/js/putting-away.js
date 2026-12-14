@@ -582,7 +582,7 @@ function renderScannedItems() {
     if (item.hideOwnPickRow) {
       meta.appendChild(createMetaPill('Show-pick: No', 'warn'));
     }
-    if (item.requiresCage) meta.appendChild(createMetaPill('CAGE · 1.5 mm spacing'));
+    if (item.requiresCage) meta.appendChild(createMetaPill('CAGE · 1.5 mm minimum spacing'));
     heading.appendChild(meta);
 
     header.appendChild(heading);
@@ -731,7 +731,7 @@ function createCageFlagControl(item) {
   label.append(input, document.createTextNode(saving ? ' Saving CAGE…' : ' Cage small parts'));
   const note = document.createElement('p');
   note.className = 'print-catalog-result__note';
-  note.textContent = 'Use a protective cage with 1.5 mm spacing between parts. Saved to CAGE in the pick-list sheet.';
+  note.textContent = 'Use a protective cage with 1.5 mm minimum spacing between parts. Saved to CAGE in the pick-list sheet.';
   panel.append(heading, label, note);
   return panel;
 }

@@ -12,9 +12,12 @@ const job = (sku, options = {}) => ({ sourceType: 'catalog', purpose: 'queued', 
   queueItemIds: [++sequence], instanceName: `${sku} instance ${sequence}`, ...options });
 
 function fixture({ fitsRoot = () => true, maximumCageChildren = Infinity, fillCapacity = Infinity,
-  moveExistingOnPack = false, mutateCage, labelFitFailure = () => false, refreshIds = false, mutateRefresh } = {}) {
+  moveExistingOnPack = false, mutateCage, labelFitFailure = () => false, refreshIds = false, mutateRefresh,
+  internalPackError, partialInternalPack = false, mutateInternalPack } = {}) {
   const scene = { id: 'fixture-scene', models: [], groups: [],
-    build_volume: { dimensions_mm: { x: 165, y: 165, z: 300 } }, layer_count: 100 };
+    build_volume: { dimensions_mm: { x: 165, y: 165, z: 300 } }, layer_count: 100,
+    scene_settings: { machine_type: 'FS30-1-0', material_code: 'FLP12G01', print_setting: 'DEFAULT', layer_thickness_mm: '0.11' } };
+  const scenes = new Map([[scene.id, scene]]);
   const calls = [];
   let modelId = 0, groupId = 0, refreshed = 0;
   function translate(model, delta) {
@@ -24,10 +27,10 @@ function fixture({ fitsRoot = () => true, maximumCageChildren = Infinity, fillCa
       model.bounding_box.max_corner[axis] += delta[axis];
     }
   }
-  function rootModels(id) {
-    const group = scene.groups.find(group => group.id === id);
-    return group ? scene.models.filter(model => group.model_ids.includes(model.id))
-      : scene.models.filter(model => model.id === id);
+  function rootModels(id, target = scene) {
+    const group = target.groups.find(group => group.id === id);
+    return group ? target.models.filter(model => group.model_ids.includes(model.id))
+      : target.models.filter(model => model.id === id);
   }
   function addModel(value, fixed = false) {
     const dimensions = value.fixtureDimensions || { x: 6, y: 8, z: 12 };
@@ -42,18 +45,39 @@ function fixture({ fitsRoot = () => true, maximumCageChildren = Infinity, fillCa
   async function request(path, body, method = 'POST') {
     calls.push({ path: path.split('?')[0], body: clone(body), method });
     const endpoint = path.split('?')[0];
-    assert.equal(body.scene_id, scene.id);
-    if (endpoint === '/v1/scene/model/translate/') {
-      assert.equal(body.mode, 'RELATIVE');
-      assert(body.model_ids?.length, 'Manual part moves require explicit model IDs');
+    if (endpoint === '/v1/scene/create/') {
+      assert.deepEqual(body, { ...scene.scene_settings, layer_thickness_mm: 0.11 });
+      const scratch = { ...clone(scene), id: `scratch-${++groupId}`, models: [], groups: [] };
+      scenes.set(scratch.id, scratch);
+      return { scene_id: scratch.id };
+    }
+    const targetScene = scenes.get(body.scene_id);
+    assert(targetScene, `Unknown scene ${body.scene_id}`);
+    if (endpoint === '/v1/scene/delete/') {
+      assert.equal(method, 'DELETE');
+      assert.notEqual(body.scene_id, scene.id);
+      scenes.delete(body.scene_id);
+      return {};
+    }
+    if (endpoint === '/v1/scene/model/send-to-scene/') {
+      const target = scenes.get(body.target_scene_id);
+      assert(target);
       for (const id of body.model_ids) {
-        const model = scene.models.find(model => model.id === id);
-        assert(model, `Unknown model ${id}`);
-        assert.equal(model.group_id, null, 'Caged parts cannot be translated independently');
-        translate(model, body.position);
+        const members = rootModels(id, targetScene);
+        assert(members.length, `Unknown transfer root ${id}`);
+        const group = targetScene.groups.find(group => group.id === id);
+        if (group) {
+          targetScene.groups = targetScene.groups.filter(entry => entry.id !== id);
+          target.groups.push(group);
+        }
+        const ids = new Set(members.map(model => model.id));
+        targetScene.models = targetScene.models.filter(model => !ids.has(model.id));
+        target.models.push(...members);
       }
       return { modified_model_ids: body.model_ids };
     }
+    return sceneRequest(targetScene);
+    async function sceneRequest(scene) {
     if (endpoint === '/v1/scene/model/cage/') {
       assert(body.model_ids?.length, 'Never cage unselected or pre-existing parts');
       const labelDoesNotFit = labelFitFailure(body);
@@ -87,12 +111,33 @@ function fixture({ fitsRoot = () => true, maximumCageChildren = Infinity, fillCa
     }
     if (endpoint === '/v1/scene/model/auto-pack/') {
       assert(body.model_ids?.length, 'Packing must explicitly select root IDs');
+      if (body.packing_mode === 'PACK_VOLUME') {
+        assert(scene.id.startsWith('scratch-'), 'Internal packing must use an isolated scene');
+        assert.deepEqual(scene.models.map(model => model.id).sort(), [...body.model_ids].sort(),
+          'Unselected queued or fixed parts cannot obstruct cage packing');
+        assert.equal(scene.groups.length, 0);
+        assert.equal(body.model_spacing_mm, 1.5);
+        assert.equal(body.distance_from_wall_mm, 8);
+        assert.equal(body.on_pack_failure, 'FAIL_AND_LEAVE_SCENE_UNCHANGED');
+        assert(scene.models.every(model => model.lock === lockMode), 'Retain every saved XY tilt');
+        if (internalPackError) throw internalPackError;
+        const partial = partialInternalPack && body.model_ids.length > 2;
+        const packed_model_ids = partial ? body.model_ids.slice(0, 2) : [...body.model_ids];
+        for (const [index, id] of packed_model_ids.entries()) {
+          const model = scene.models.find(model => model.id === id);
+          const desired = { x: index * 7.5, y: 8, z: 8 };
+          translate(model, Object.fromEntries(axes.map(axis => [axis, desired[axis] - model.bounding_box.min_corner[axis]])));
+          model.in_bounds = true;
+        }
+        if (mutateInternalPack) mutateInternalPack(scene);
+        return { packed_model_ids, unpacked_model_ids: body.model_ids.filter(id => !packed_model_ids.includes(id)) };
+      }
       assert.equal(new Set(body.model_ids).size, body.model_ids.length);
       assert.equal(body.model_spacing_mm, 4);
       assert.equal(body.distance_from_wall_mm, 5);
       assert.equal(body.on_pack_failure, 'PARK_OUTSIDE_BUILD_VOLUME');
       assert.equal(body.packing_mode, 'PACK_HEIGHT');
-      const selectedChildren = new Set(body.model_ids.flatMap(id => rootModels(id).map(model => model.id)));
+      const selectedChildren = new Set(body.model_ids.flatMap(id => rootModels(id, scene).map(model => model.id)));
       if (moveExistingOnPack) {
         const existing = scene.models.find(model => !selectedChildren.has(model.id));
         if (existing) translate(existing, { x: 1, y: 0, z: 0 });
@@ -101,7 +146,7 @@ function fixture({ fitsRoot = () => true, maximumCageChildren = Infinity, fillCa
       const result = { packed_model_ids: [], unpacked_model_ids: [] };
       for (const [index, id] of body.model_ids.entries()) {
         const group = scene.groups.find(group => group.id === id);
-        const models = rootModels(id);
+        const models = rootModels(id, scene);
         assert(models.length, `Unknown packing root ${id}`);
         if (!group) assert.equal(models[0].group_id, null, 'Never pack a child without its cage');
         const fits = acceptedParts + models.length <= fillCapacity && fitsRoot({ id, group, models });
@@ -121,16 +166,17 @@ function fixture({ fitsRoot = () => true, maximumCageChildren = Infinity, fillCa
         const group = scene.groups.find(group => group.id === id);
         if (group) {
           // Actual PreForm removes the cage geometry but retains/ungroups its parts.
-          for (const model of rootModels(id)) model.group_id = null;
+          for (const model of rootModels(id, scene)) model.group_id = null;
           scene.groups = scene.groups.filter(group => group.id !== id);
         } else scene.models = scene.models.filter(model => model.id !== id);
       }
       return {};
     }
     throw new Error(`Unexpected endpoint ${endpoint}`);
+    }
   }
   const service = createPreformCaging({ request,
-    getScene: async id => { assert.equal(id, scene.id); return clone(scene); },
+    getScene: async id => { assert(scenes.has(id), `Unknown scene ${id}`); return clone(scenes.get(id)); },
     refreshScene: async id => {
       assert.equal(id, scene.id);
       calls.push({ path: 'refreshScene', sceneId: id });
@@ -138,7 +184,9 @@ function fixture({ fitsRoot = () => true, maximumCageChildren = Infinity, fillCa
       if (refreshIds) {
         const models = new Map(scene.models.map(model => [model.id, `reopened-${refreshed}-${model.id}`]));
         const groups = new Map(scene.groups.map(group => [group.id, `reopened-${refreshed}-${group.id}`]));
+        scenes.delete(scene.id);
         scene.id = `reopened-scene-${refreshed}`;
+        scenes.set(scene.id, scene);
         scene.models.forEach(model => { model.id = models.get(model.id); model.group_id = groups.get(model.group_id) || null; });
         scene.groups.forEach(group => { group.id = groups.get(group.id); group.model_ids = group.model_ids.map(id => models.get(id)); });
       }
@@ -163,7 +211,7 @@ function fixture({ fitsRoot = () => true, maximumCageChildren = Infinity, fillCa
     partLabel: value => value.sku || value.title,
     lockMode,
   });
-  return { service, scene, calls, addFixed: value => addModel(value, true),
+  return { service, scene, scenes, calls, addFixed: value => addModel(value, true),
     pack: jobs => service.pack({ sceneId: scene.id, jobs, packingConfig }) };
 }
 
@@ -177,7 +225,7 @@ function minimumSeparation(models) {
   return gap;
 }
 
-test('manual cages preserve 1.5 mm part gaps while outer packing selects each cage once', async () => {
+test('PreForm packs isolated cage contents at 1.5 mm, then outer packing selects each cage once', async () => {
   const f = fixture(), jobs = Array.from({ length: 8 }, () => job('TINY', { requiresCage: true }));
   const result = await f.pack(jobs);
   assert.equal(result.buildJobs.length, 8);
@@ -190,8 +238,10 @@ test('manual cages preserve 1.5 mm part gaps while outer packing selects each ca
   assert.equal(cage.model_ids.length, 8);
   assert(f.scene.models.every(model => JSON.stringify(model.orientation) === JSON.stringify({ x: 10, y: 20, z: 0 })));
   assert(Math.abs(minimumSeparation(f.scene.models) - 1.5) < 1e-7);
-  const packing = f.calls.filter(call => call.path === '/v1/scene/model/auto-pack/');
+  const packing = f.calls.filter(call => call.path === '/v1/scene/model/auto-pack/' && call.body.packing_mode === 'PACK_HEIGHT');
   assert.equal(packing.length, 1);
+  assert.equal(f.calls.some(call => call.path === '/v1/scene/model/translate/'), false);
+  assert.equal(f.scenes.size, 1, 'Temporary cage scenes are always cleaned up');
   assert.deepEqual(packing[0].body.model_ids, [cage.id]);
   const caging = f.calls.find(call => call.path === '/v1/scene/model/cage/').body;
   assert.equal(caging.bar_spacing_mm, 2.8);
@@ -231,7 +281,7 @@ test('only flagged parts cage, with queued and overstock quantities kept in sepa
 test('mixed builds create cages, reopen their geometry, then pack ordinary models and cage roots in one pass', async () => {
   const f = fixture();
   const result = await f.pack([job('NORMAL'), job('NORMAL'), job('TINY', { requiresCage: true }), job('TINY', { requiresCage: true })]);
-  const packs = f.calls.filter(call => call.path === '/v1/scene/model/auto-pack/');
+  const packs = f.calls.filter(call => call.path === '/v1/scene/model/auto-pack/' && call.body.packing_mode === 'PACK_HEIGHT');
   assert.equal(packs.length, 1);
   const ordinaryIds = result.buildJobs.filter(value => !value.requiresCage).map(value => value.modelId);
   assert.deepEqual(packs[0].body.model_ids, [...ordinaryIds, ...f.scene.groups.map(group => group.id)]);
@@ -275,7 +325,7 @@ test('reopening remaps every new ordinary and cage member ID before selecting pa
   assert.notEqual(result.sceneId, 'fixture-scene');
   assert(result.buildJobs.every(value => value.modelId.startsWith('reopened-1-')));
   assert(result.buildJobs.filter(value => value.requiresCage).every(value => value.cageModelId.startsWith('reopened-1-')));
-  const selected = f.calls.find(call => call.path === '/v1/scene/model/auto-pack/').body.model_ids;
+  const selected = f.calls.find(call => call.path === '/v1/scene/model/auto-pack/' && call.body.packing_mode === 'PACK_HEIGHT').body.model_ids;
   assert(selected.every(id => id.startsWith('reopened-1-')));
   assert.equal(selected.length, 2);
 });
@@ -319,10 +369,56 @@ test('cage fit failures split batches and account for every real part', async ()
   }
 });
 
-test('a single part that cannot be caged fails visibly without saving an uncaged substitute', async () => {
+test('a partial native internal pack retries smaller cages without losing or repeating any part', async () => {
+  const f = fixture({ partialInternalPack: true });
+  const jobs = Array.from({ length: 7 }, () => job('SMALL', { requiresCage: true }));
+  const result = await f.pack(jobs);
+  assert.equal(result.buildJobs.length, jobs.length);
+  assert.equal(new Set(result.buildJobs.map(value => value.modelId)).size, jobs.length);
+  assert.equal(f.scene.models.length, jobs.length);
+  assert(f.scene.groups.every(group => group.model_ids.length <= 2));
+  assert.equal(f.scenes.size, 1);
+  assert.equal(f.calls.some(call => call.path === '/v1/scene/model/translate/'), false);
+});
+
+test('a single part rejected by native caging retains the cause without blaming its orientation', async () => {
   const f = fixture({ maximumCageChildren: 0 });
-  await assert.rejects(f.pack([job('SMALL', { requiresCage: true })]), /cage and label.*SMALL.*cannot fit/i);
-  assert.equal(f.calls.some(call => call.path === '/v1/scene/model/auto-pack/'), false);
+  await assert.rejects(f.pack([job('SMALL', { requiresCage: true })]), error => {
+    assert.equal(error.code, 'PREFORM_CAGE_TOO_LARGE');
+    assert.match(error.message, /PreForm could not fit a cage for SMALL.*Not all models fit/i);
+    assert.doesNotMatch(error.message, /check.*orientation|CAGE flag/i);
+    return true;
+  });
+  assert.equal(f.calls.some(call => call.path === '/v1/scene/model/auto-pack/' && call.body.packing_mode === 'PACK_HEIGHT'), false);
+  assert.equal(f.scenes.size, 1, 'Failed native cage scenes are also cleaned up');
+});
+
+test('an unrelated native error is retained and cleans up the scratch scene without splitting', async () => {
+  const error = Object.assign(new Error('Native packer unavailable'), {
+    data: { error: { code: 'SERVICE_UNAVAILABLE', message: 'Native packer unavailable' } },
+  });
+  const f = fixture({ internalPackError: error });
+  await assert.rejects(f.pack([job('SMALL', { requiresCage: true }), job('SMALL', { requiresCage: true })]), value => value === error);
+  assert.equal(f.scenes.size, 1);
+  assert.equal(f.calls.filter(call => call.path === '/v1/scene/create/').length, 1);
+  assert.equal(f.calls.some(call => call.path === '/v1/scene/model/cage/'), false);
+});
+
+test('native retry Z rotations cannot enlarge holes calculated from the original saved orientation', async () => {
+  const f = fixture({ maximumCageChildren: 2, mutateInternalPack: scene => {
+    for (const model of scene.models) {
+      for (const axis of axes) model.bounding_box.max_corner[axis] = model.bounding_box.min_corner[axis] + 60;
+      model.orientation.z = 45;
+    }
+  } });
+  const result = await f.pack(Array.from({ length: 5 }, () => job('SMALL', { requiresCage: true })));
+  assert.equal(result.buildJobs.length, 5);
+  assert(f.calls.filter(call => call.path === '/v1/scene/model/cage/').every(call => call.body.bar_spacing_mm === 2.8));
+});
+
+test('checkpoint reopening cannot silently discard cage-content orientation locks', async () => {
+  const f = fixture({ mutateRefresh: scene => { scene.models[0].lock = 'FREE'; } });
+  await assert.rejects(f.pack([job('SMALL', { requiresCage: true })]), /retain the saved orientation locks/i);
 });
 
 test('cage descriptions count only jobs in actual native cage groups', async () => {
@@ -404,7 +500,7 @@ test('a malformed native cage response cannot silently drop a recorded part', as
   const f = fixture({ mutateCage: group => group.model_ids.pop() });
   await assert.rejects(f.pack([job('SMALL', { requiresCage: true }), job('SMALL', { requiresCage: true })]),
     /expected cage|complete contents|recorded parts/i);
-  assert.equal(f.calls.some(call => call.path === '/v1/scene/model/auto-pack/'), false);
+  assert.equal(f.calls.some(call => call.path === '/v1/scene/model/auto-pack/' && call.body.packing_mode === 'PACK_HEIGHT'), false);
 });
 
 test('unexpected movement of a previously packed part stops the update', async () => {
