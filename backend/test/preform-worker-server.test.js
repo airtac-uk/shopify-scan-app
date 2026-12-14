@@ -256,6 +256,70 @@ test('structured orientation errors persist while a subsequent queued job still 
   assert.equal(completed.status, 'succeeded');
 });
 
+test('packing errors persist bounded collision diagnostics without raw scenes, paths or credentials', async t => {
+  const normal = fakeService();
+  const f = await fixture(t, { service: { ...normal, preparePreformBuildFromQueueItems: async () => {
+    throw Object.assign(new Error('Cage collision detected'), { status: 502, code: 'PREFORM_PACKING_INVALID',
+      packingValidation: { valid: false, version: 2, stage: 'cage-physical-clearance', cageCount: 1,
+        collisionPairCount: 20, rawScene: { localPath: '/private/worker/model.form', token },
+        collisionPairs: Array.from({ length: 20 }, () => ({ kind: 'external', rawBody: 'do not forward', models: [
+          { id: 'cage-a', type: 'cage', name: `SHIM x20 ${token}`, localPath: '/private/worker/cage.form' },
+          { id: 'model-a', type: 'part', name: '/private/worker/model.stl' },
+        ] })),
+      },
+    });
+  } } });
+  const submitted = await f.submit();
+  const failed = await f.finish(submitted.data.job.id);
+  assert.equal(failed.error.packingValidation.collisionPairs.length, 12);
+  assert.equal(failed.error.packingValidation.collisionPairCount, 20);
+  assert.equal(failed.error.packingValidation.collisionPairsTruncated, true);
+  assert.equal(failed.error.packingValidation.collisionPairs[0].models[1].name, 'Part');
+  for (const error of [failed.error, f.storage.readJob(failed.id).error]) {
+    const text = JSON.stringify(error);
+    assert.doesNotMatch(text, /private|localPath|rawScene|rawBody/);
+    assert.ok(!text.includes(token));
+    assert.match(text, /\[redacted\]/);
+  }
+});
+
+test('a preserved failed FORM is encoded as a tenant artifact without becoming a successful build', async t => {
+  const normal = fakeService();
+  const f = await fixture(t, { service: { ...normal, preparePreformBuildFromQueueItems: async () => {
+    const directory = path.join(process.env.PRINT_STL_DOWNLOAD_DIR, 'sls-build-failed');
+    fs.mkdirSync(directory, { recursive: true });
+    const formFilePath = path.join(directory, 'failed.form');
+    fs.writeFileSync(formFilePath, 'failed geometry for review only');
+    throw Object.assign(new Error('Cage collision detected'), { status: 502, code: 'PREFORM_PACKING_INVALID',
+      buildDiagnostics: { formFilePath, filename: 'WARNING-REVIEW-ONLY-failed.form', rawScene: 'not allowed' } });
+  } } });
+  const accepted = await f.submit();
+  const failed = await f.finish(accepted.data.job.id);
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.result, undefined);
+  assert.equal(failed.error.buildDiagnostics.filename, 'WARNING-REVIEW-ONLY-failed.form');
+  assert.match(failed.error.buildDiagnostics.formFilePath, new RegExp(`^preform-worker://${tenantHash(shop)}/`));
+  assert.ok(!JSON.stringify(failed.error).includes(f.directory));
+  assert.equal(failed.error.buildDiagnostics.rawScene, undefined);
+  const file = encodeURIComponent(failed.error.buildDiagnostics.formFilePath);
+  const downloaded = await f.request(`/v1/artifacts?shop=${shop}&file=${file}`);
+  assert.equal(downloaded.status, 200);
+  assert.equal(downloaded.data, 'failed geometry for review only');
+  assert.equal((await f.request(`/v1/artifacts?shop=other-shop&file=${file}`)).status, 403);
+});
+
+test('failed-layout error metadata cannot publish files outside its tenant', async t => {
+  const normal = fakeService();
+  const f = await fixture(t, { service: { ...normal, preparePreformBuildFromQueueItems: async () => {
+    throw Object.assign(new Error('Cage collision detected'), { code: 'PREFORM_PACKING_INVALID',
+      buildDiagnostics: { formFilePath: '/private/outside-tenant.form', filename: 'WARNING-REVIEW-ONLY-failed.form' } });
+  } } });
+  const accepted = await f.submit();
+  const failed = await f.finish(accepted.data.job.id);
+  assert.equal(failed.error.buildDiagnostics, undefined);
+  assert.doesNotMatch(JSON.stringify(failed.error), /outside-tenant/);
+});
+
 test('restart resumes queued work but marks running work interrupted instead of repeating it', async (t) => {
   const queuedId = crypto.randomUUID(), runningId = crypto.randomUUID();
   const payload = { items: [{ sku: 'PART' }], settings: {} };

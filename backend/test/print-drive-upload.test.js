@@ -41,6 +41,7 @@ function fixture({ existing = [], failStart = false, badChecksum = false, badSes
       : name === './preformNativeValidation' ? require('../preformNativeValidation')
       : name === './preformPackingValidation' ? require('../preformPackingValidation')
       : name === './preformCaging' ? require('../preformCaging')
+      : name === './preformCageTopUp' ? require('../preformCageTopUp')
       : name === './preformCagePolicy' ? require('../preformCagePolicy')
         : name === 'node-fetch' ? fetch : name === './pickListService' ? { normalizeSku: (s) => String(s || '').trim().toUpperCase() } : name === './preformProjects' ? require('../preformProjects') : name === './printQueueService' ? require('../printQueueService') : require(name),
   });

@@ -1,6 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { pipeline } = require('node:stream/promises');
+const { normalizePreformBuildDiagnostics } = require('./preformPackingDiagnostics');
 
 const isRemotePreformManifest = (manifest) => manifest?.execution?.mode === 'remote';
 
@@ -103,6 +104,32 @@ function createPreformExecutionService({ localService = require('./preformBuildS
       if (filename) res.setHeader('Content-Disposition', `attachment; filename="${String(filename).replace(/[^A-Za-z0-9._-]/g, '_')}"`);
       await pipeline(response.body, res);
     },
+    async sendPreformTaskDiagnostic({ shop, task, res }) {
+      const diagnostic = task?.status === 'failed' && task.error?.code === 'PREFORM_PACKING_INVALID'
+        ? normalizePreformBuildDiagnostics(task.error.buildDiagnostics, { allowLocal: true }) : undefined;
+      const missing = () => Object.assign(new Error('Failed build review file not found.'), { status: 404 });
+      if (!diagnostic) throw missing();
+      const file = diagnostic.formFilePath;
+      let source;
+      if (file.startsWith('preform-worker://')) {
+        require('./preformWorkerClient').validateArtifactHandle({ shop: requireShop(shop), file });
+        source = (await remote().openArtifact({ shop, file })).body;
+      } else {
+        let target;
+        try {
+          const directory = fs.realpathSync(path.resolve(env.PRINT_STL_DOWNLOAD_DIR || path.join(__dirname, 'tmp/preform-builds')));
+          target = fs.realpathSync(file);
+          if (!target.startsWith(`${directory}${path.sep}`) || !fs.statSync(target).isFile()) throw missing();
+        } catch (_) { throw missing(); }
+        source = fs.createReadStream(target);
+      }
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('Content-Disposition', `attachment; filename="${diagnostic.filename}"`);
+      res.setHeader('X-PreForm-Review-Status', 'invalid');
+      res.setHeader('X-PreForm-Review-Warning', 'Failed layout: review only. Do not print this file.');
+      await pipeline(source, res);
+    },
   };
 }
 
@@ -114,4 +141,5 @@ module.exports = { createPreformExecutionService, isRemotePreformManifest,
   openDriveModelFileStreamForSku: (...args) => getService().openDriveModelFileStreamForSku(...args),
   sendPreformArtifact: (...args) => getService().sendPreformArtifact(...args),
   completePreformWorkerRequest: (...args) => getService().completePreformWorkerRequest(...args),
+  sendPreformTaskDiagnostic: (...args) => getService().sendPreformTaskDiagnostic(...args),
 };

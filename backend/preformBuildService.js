@@ -6,6 +6,7 @@ const { normalizeSku } = require('./pickListService');
 const { isPreformQueueItemEligible, isManualCadQueueItem } = require('./printQueueService');
 const { getBuildReadiness, projectError } = require('./preformProjects');
 const { createPreformCaging, cleanCageJob } = require('./preformCaging');
+const { rebuildCagedTopUp } = require('./preformCageTopUp');
 const { CAGE_POLICY } = require('./preformCagePolicy');
 const { reportPreformProgress, withPreformProgress } = require('./preformProgress');
 const { createPreformNativeValidation } = require('./preformNativeValidation');
@@ -1627,14 +1628,17 @@ function partitionPreformPackResult(result, jobs) {
   return { buildJobs, overflowJobs };
 }
 
+const preformNativeValidation = createPreformNativeValidation({ request: (...args) => preformRequest(...args) });
 const preformCaging = createPreformCaging({
   request: (...args) => preformRequest(...args), getScene: getPreformScene,
   importModel: importPreformModel, deleteModel: deletePreformModel,
   partitionPackResult: partitionPreformPackResult, partKey: getBuildPartKey,
   partLabel: getPreformJobLabel, lockMode: PREFORM_ROTATION_LOCK,
+  validateScene: args => preformNativeValidation.validateCages(args),
+  validateCage: args => preformNativeValidation.validateCage(args),
 });
-const preformNativeValidation = createPreformNativeValidation({ request: (...args) => preformRequest(...args) });
 const packingCheckpoints = new Map();
+const failedLayoutCaptures = new WeakSet();
 
 async function refreshPreformPackingScene({ sceneId, buildDir, createdSceneIds }) {
   const folder = path.join(buildDir, '.packing-checkpoints');
@@ -1661,6 +1665,35 @@ async function deletePreformPackingScene(sceneId) {
   finally {
     for (const file of packingCheckpoints.get(sceneId) || []) fs.rmSync(file, { force: true });
     packingCheckpoints.delete(sceneId);
+  }
+}
+
+async function preserveFailedPreformLayout({ error, buildId, buildDir, sceneIds }) {
+  if (error?.code !== 'PREFORM_PACKING_INVALID' || !sceneIds.size || failedLayoutCaptures.has(error)) return;
+  // Nested repacks also own the original, unchanged scene. Only the closest
+  // failing operation may capture this error; an outer catch must not replace
+  // its rejected layout with the older project or make a second export attempt.
+  failedLayoutCaptures.add(error);
+  try {
+    // Keep rejected geometry separate from saved projects and queue changes.
+    // A unique review-only file survives cleanup and cannot replace any valid
+    // revision, including when normal exports use a shared output directory.
+    const directory = path.join(buildDir, 'failed-review', crypto.randomUUID());
+    fs.mkdirSync(directory, { recursive: true });
+    const filename = `WARNING-REVIEW-ONLY-${sanitizeFilePart(buildId)}.form`;
+    const formFilePath = path.join(directory, filename);
+    reportPreformProgress({ stage: 'saving' });
+    await preformRequest('/v1/scene/save/?async=false', {
+      scene_ids: [...sceneIds], project_name: `FAILED REVIEW ONLY ${buildId}`, file: formFilePath,
+    });
+    if (!fs.existsSync(formFilePath) || !fs.statSync(formFilePath).isFile() || !fs.statSync(formFilePath).size) {
+      throw new Error('PreForm did not save the failed layout.');
+    }
+    error.buildDiagnostics = { formFilePath, filename };
+  } catch (_) {
+    // Diagnostic export must never turn a failed check into a success or hide
+    // the original packing error if PreForm cannot save its rejected scene.
+    console.warn('Could not preserve the rejected PreForm layout for review.');
   }
 }
 
@@ -2107,6 +2140,9 @@ async function createPreformBuilds({ buildId, buildDir, parts }) {
       importedCount,
       formFilePath,
     };
+  } catch (error) {
+    await preserveFailedPreformLayout({ error, buildId, buildDir, sceneIds: createdSceneIds });
+    throw error;
   } finally {
     // Keep every packed scene alive until the combined project has been saved.
     // Include partially imported scenes in cleanup when any step fails.
@@ -2455,6 +2491,7 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
     let notFitParts = [];
     let repackedBuildCount = 0;
     let cageFillLimitReached = false;
+    let layoutRepacked = false;
     const originalBuildCount = builds.length;
     if (planning) {
       const selected = builds.filter((build) => repacking || !build.releasedAt);
@@ -2520,21 +2557,61 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
       });
     } else if (operation === 'overstock' || operation === 'fill_queue') {
       const packingConfig = getPreformPackingConfig();
-      const refreshScene = id => refreshPreformPackingScene({ sceneId: id, buildDir: directory, createdSceneIds });
       const acceptScene = id => { if (id) { targetId = id; sceneIds[targetIndex] = id; } };
-      const partition = await packPreformJobs({
-        sceneId: targetId, jobs: additions, packingConfig, buildDir: directory, createdSceneIds,
-      });
-      acceptScene(partition.sceneId);
+      if (scene.groups?.some(group => group.type === 'CAGE')) preformCaging.describeCages(scene, originalJobs);
+      const hasCages = originalJobs.some(job => job.requiresCage || job.cageModelId)
+        || additions.some(job => job.requiresCage) || fillAddition?.requiresCage;
+      let partition;
       let unfilled = [];
-      if (fillAddition) {
-        if (fillAddition.requiresCage) {
-          const filled = await preformCaging.fillRemaining({ sceneId: targetId, job: fillAddition, packingConfig, refreshScene });
-          acceptScene(filled.sceneId);
-          partition.buildJobs.push(...filled.buildJobs);
-          cageFillLimitReached = filled.fillLimitReached;
-          if (!filled.buildJobs.length) unfilled = [{ ...fillAddition, fillRemaining: true }];
-        } else {
+      if (hasCages) {
+        // A cage is created in the unpacked scene that will be packed. Never
+        // insert new cages into a saved, already packed layout. Rebuild the
+        // complete target from authoritative source jobs, retaining every
+        // saved part even when the native packer prefers incoming overstock.
+        const sources = originalJobs.map(cleanCageJob);
+        for (const job of sources) {
+          if (!usesNativeFormOrientation(job) && !normalizePreformOrientation(job.orientation)) {
+            throw projectError('Every saved STL/3MF part needs a valid orientation before topping up a caged build.');
+          }
+          if (!job.localPath || !fs.existsSync(job.localPath)) {
+            throw projectError(`The saved model file for ${getPreformJobLabel(job)} is unavailable. No changes were saved.`, 404);
+          }
+        }
+        const existingNames = new Set([...sources, ...additions].map(job => job.instanceName));
+        const fillJobs = fillAddition ? namePreformJobs(Array.from({ length: 1000 }, (_, index) => ({
+          ...cleanCageJob(fillAddition), instanceName: `${fillAddition.instanceName} fill ${index + 1}`,
+          instanceIndex: index + 1, instanceTotal: 1000, sourcePartQuantity: 1000,
+        })), existingNames) : [];
+        const rebuilt = await rebuildCagedTopUp({ originalJobs: sources, additions, fillJobs,
+          createCandidate: jobs => createPreformBuildFromJobGroup({
+            buildId: sceneKey, buildDir: path.join(directory, `candidate-${crypto.randomUUID()}`),
+            scenePayload: manifest.preformSceneSettings || {
+              machine_type: scene.scene_settings.machine_type, material_code: scene.scene_settings.material_code,
+              print_setting: scene.scene_settings.print_setting, layer_thickness_mm: Number(scene.scene_settings.layer_thickness_mm),
+            }, jobs, packingConfig, createdSceneIds,
+          }),
+          discardCandidate: async candidate => {
+            await deletePreformPackingScene(candidate.sceneId);
+            createdSceneIds.delete(candidate.sceneId);
+          },
+        });
+        if (!rebuilt.build) throw projectError('None of the suggested parts fit. The saved build is unchanged; try different parts or quantities.');
+        acceptScene(rebuilt.build.sceneId);
+        const originalNames = new Set(sources.map(job => job.instanceName));
+        originalJobs = remapPreformJobs(await getPreformScene(targetId),
+          rebuilt.build.jobs.filter(job => originalNames.has(job.instanceName)));
+        partition = { sceneId: targetId,
+          buildJobs: remapPreformJobs(await getPreformScene(targetId), rebuilt.acceptedJobs),
+          overflowJobs: rebuilt.overflowJobs };
+        cageFillLimitReached = rebuilt.fillLimitReached;
+        if (fillAddition && !rebuilt.fillCount) unfilled = [{ ...fillAddition, fillRemaining: true }];
+        layoutRepacked = true;
+      } else {
+        partition = await packPreformJobs({
+          sceneId: targetId, jobs: additions, packingConfig, buildDir: directory, createdSceneIds,
+        });
+        acceptScene(partition.sceneId);
+        if (fillAddition) {
           const seed = await packPreformJobs({ sceneId: targetId, jobs: [fillAddition], packingConfig,
             buildDir: directory, createdSceneIds });
           acceptScene(seed.sceneId);
@@ -2594,7 +2671,10 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
     }
     fs.writeFileSync(path.join(directory, 'manifest.json'), JSON.stringify(manifest, null, 2));
     return { manifest, addedCount, notFitCount, acceptedParts, notFitParts, unavailableParts, recoveredParts, repackedBuildCount,
-      createdBuildCount: Math.max(0, builds.length - originalBuildCount), cageFillLimitReached };
+      createdBuildCount: Math.max(0, builds.length - originalBuildCount), cageFillLimitReached, layoutRepacked };
+  } catch (error) {
+    await preserveFailedPreformLayout({ error, buildId: project.id, buildDir: directory, sceneIds: createdSceneIds });
+    throw error;
   } finally {
     for (const sceneId of createdSceneIds) {
       try { await deletePreformPackingScene(sceneId); }

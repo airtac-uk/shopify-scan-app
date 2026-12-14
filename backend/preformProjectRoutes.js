@@ -4,6 +4,7 @@ const path = require('path');
 const { getBuildReadiness, projectError } = require('./preformProjects');
 const { getPreformReviewStatus, getPreformReviewFilename } = require('./preformReviewStatus');
 const { applySheetPackingFlags, canCageSheetRow, isPreformQueueItemEligible } = require('./printQueueService');
+const { preformErrorDiagnostics } = require('./preformPackingDiagnostics');
 
 function serializePreformProject(project, { recovery } = {}) {
   const manifest = project.manifest;
@@ -158,7 +159,7 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatal
         : 'Review only: this saved file has unresolved build warnings.');
     }
   }
-  function fail(res, err, auth, projectId, projectRevision, project, recovery) {
+  function fail(res, err, auth, projectId, projectRevision, project, recovery, taskId) {
     if (res.headersSent) { res.destroy(err); return; }
     const projectStatus = project ? { project: serializePreformProject(project, { recovery }),
       reviewStatus: getPreformReviewStatus(project, { recovery }), ...(recovery ? { recovery } : {}) } : {};
@@ -169,6 +170,8 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatal
         orientationRequired: requirements, ...projectStatus });
     }
     return res.status(err.status || 500).json({ success: false, error: err.message || 'Saved build operation failed.',
+      ...(err.code ? { code: err.code } : {}),
+      ...preformErrorDiagnostics(err, { includeArtifact: Boolean(taskId) }),
       ...(err.workerJobId ? { workerJobId: err.workerJobId, mayStillBeRunning: err.mayStillBeRunning === true } : {}),
       ...projectStatus });
   }
@@ -381,6 +384,7 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatal
         reviewStatus: getPreformReviewStatus(updated), repackedBuildCount: result.repackedBuildCount || 0, addedCount: result.addedCount || 0,
         notFitCount: result.notFitCount || 0, createdBuildCount: result.createdBuildCount || 0,
         cageFillLimitReached: result.cageFillLimitReached === true,
+        layoutRepacked: result.layoutRepacked === true,
         acceptedParts: result.acceptedParts || [], notFitParts: result.notFitParts || [],
         unavailableParts: result.unavailableParts || [], recoveredParts: result.recoveredParts || [] });
     } catch (err) {
@@ -393,7 +397,7 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatal
         project ||= store.getPreformProject({ shop: auth.shop, id: attemptedProject.id });
       }
       return fail(res, err, auth, req.body?.operation === 'overstock' ? req.params.id : null,
-        req.body?.revision, project, recovery);
+        req.body?.revision, project, recovery, req.preformTaskId);
     }
     finally { if (lock) updating.delete(lock); }
   });

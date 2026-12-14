@@ -18,9 +18,40 @@ function fixture({ bounds, physical = [], exterior = [], interior = [], reject, 
     const pairs = body.collision_offset_mm === 0 ? physical : body.collision_offset_mm === 3.999 ? exterior : interior;
     return pairs?.response || { model_ids: pairs };
   } });
-  return { calls, scene, run: () => validator.validateCages({ sceneId: 'scene-a', scene,
-    packingConfig: { modelSpacingMm: 4, wallSpacingMm: 5 } }) };
+  const args = () => ({ sceneId: 'scene-a', scene, packingConfig: { modelSpacingMm: 4, wallSpacingMm: 5 } });
+  return { calls, scene, run: () => validator.validateCages(args()),
+    runCage: (cageModelId = 'cage-a') => validator.validateCage({ ...args(), cageModelId }) };
 }
+
+test('construction checks only the new cage interior; the final mixed pack checks external collisions', async () => {
+  const f = fixture({ physical: [['cage-a', 'ordinary-a'], ['child-a', 'child-c']],
+    exterior: [['cage-a', 'cage-b']], interior: [['child-c', 'child-d']], configure(scene) {
+      scene.models.push({ id: 'child-c', group_id: 'cage-b' }, { id: 'child-d', group_id: 'cage-b' });
+      scene.groups.push({ id: 'cage-b', type: 'CAGE', model_ids: ['child-c', 'child-d'] });
+    } });
+  const result = await f.runCage();
+  assert.equal(result.cageCount, 1);
+  assert.deepEqual(result.checks, [], 'An internal construction check cannot certify the final packed build');
+  assert.equal(result.cageFrameValidation.exteriorOffsetMm, undefined);
+  assert.deepEqual(f.calls.map(call => call.body), [
+    { scene_id: 'scene-a', model_ids: ['cage-a'] },
+    { scene_id: 'scene-a', collision_offset_mm: 0 },
+    { scene_id: 'scene-a', collision_offset_mm: 1.499 },
+  ]);
+  await assert.rejects(f.run(), error => error.packingValidation.stage === 'cage-physical-clearance');
+});
+
+test('construction rejects new-cage frame contacts, internal overlaps, invalid bounds and missing cage metadata', async () => {
+  for (const pair of [['cage-a', 'child-a'], ['child-a', 'child-b']]) {
+    await assert.rejects(fixture({ physical: [pair] }).runCage(), error => error.packingValidation.stage === 'cage-physical-clearance');
+  }
+  await assert.rejects(fixture({ interior: [['child-a', 'child-b']] }).runCage(),
+    error => error.packingValidation.stage === 'cage-internal-spacing');
+  await assert.rejects(fixture({ bounds: {} }).runCage(), error => error.packingValidation.stage === 'cage-bounds');
+  const unknown = fixture();
+  await assert.rejects(unknown.runCage('missing'), error => error.packingValidation.stage === 'cage-membership');
+  assert.equal(unknown.calls.length, 0);
+});
 
 test('native cage checks include complete frame roots and distinguish exterior spacing from internal part spacing', async () => {
   const f = fixture({ exterior: [['cage-a', 'child-a'], ['child-a', 'child-b']],
@@ -52,6 +83,45 @@ test('physical overlap rejects cage frames, contents and their own frame contact
       && error.packingValidation.version === 2 && error.packingValidation.stage === 'cage-physical-clearance');
     assert.equal(f.calls.length, 2);
   }
+});
+
+test('collision diagnostics identify safe names and classify frame contacts, internal parts and external units', async () => {
+  const pairs = [['cage-a', 'child-a'], ['child-a', 'child-b'], ['cage-a', 'ordinary-a']];
+  const f = fixture({ physical: pairs, configure(scene) {
+    scene.groups[0].name = 'SHIM x20';
+    scene.models[0].name = 'ADAPTER 1/3';
+    scene.models[2].name = 'SHIM 1/20';
+    scene.models[3].name = 'SHIM 2/20';
+  } });
+  await assert.rejects(f.run(), error => {
+    const diagnostics = error.packingValidation;
+    assert.equal(diagnostics.collisionPairCount, 3);
+    assert.equal(diagnostics.collisionPairsTruncated, false);
+    assert.deepEqual(diagnostics.collisionPairs.map(pair => pair.kind), ['root-child', 'internal', 'external']);
+    assert.deepEqual(diagnostics.collisionPairs[0].models, [
+      { id: 'cage-a', type: 'cage', name: 'SHIM x20' },
+      { id: 'child-a', type: 'part', name: 'SHIM 1/20' },
+    ]);
+    assert.match(error.message, /Involved: SHIM x20 and SHIM 1\/20/);
+    return true;
+  });
+});
+
+test('collision diagnostics are bounded and never copy paths, URLs or raw scene data', async () => {
+  const pairs = Array.from({ length: 30 }, () => ['cage-a', 'ordinary-a']);
+  const f = fixture({ physical: pairs, configure(scene) {
+    scene.groups[0].name = '/private/secret/cage.form';
+    scene.models[0].name = 'https://private.example/model?token=secret';
+    scene.models[0].original_file = '/private/secret/model.stl';
+  } });
+  await assert.rejects(f.run(), error => {
+    const diagnostics = error.packingValidation;
+    assert.equal(diagnostics.collisionPairCount, 30);
+    assert.equal(diagnostics.collisionPairs.length, 12);
+    assert.equal(diagnostics.collisionPairsTruncated, true);
+    assert.doesNotMatch(JSON.stringify(diagnostics) + error.message, /private|secret|https|original_file/);
+    return true;
+  });
 });
 
 test('exterior clearance rejects cage-to-part, child-to-part and cage-to-cage spacing failures', async () => {

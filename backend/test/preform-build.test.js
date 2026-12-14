@@ -202,6 +202,7 @@ function fixture(t, { files = [file('A'), file('B')], capacity = 2, mutatePack, 
       if (name === './printQueueService') return require('../printQueueService');
       if (name === './preformProjects') return require('../preformProjects');
       if (name === './preformCaging') return require('../preformCaging');
+      if (name === './preformCageTopUp') return require('../preformCageTopUp');
       if (name === './preformProgress') return require('../preformProgress');
       if (name === './preformNativeValidation') return require('../preformNativeValidation');
       if (name === './preformPackingValidation') return require('../preformPackingValidation');
@@ -262,7 +263,7 @@ test('local preparation reports measured file and model counts with indeterminat
   assert.ok(progress.every(value => value.percent == null && value.file == null));
 });
 
-test('claimed packing success cannot save coincident identical models', async t => {
+test('coincident models are rejected and retained only as a warning-marked review file', async t => {
   const f = fixture(t, { mutatePack: (result, scene) => {
     scene.models.forEach(model => { model.position = { x: 10, y: 10, z: 10 }; });
     return result;
@@ -271,9 +272,13 @@ test('claimed packing success cannot save coincident identical models', async t 
     assert.equal(error.code, 'PREFORM_PACKING_INVALID');
     assert.match(error.message, /overlapping copies/);
     assert.deepEqual(clean(error.packingValidation.skus), ['A']);
+    assert.match(error.buildDiagnostics.filename, /^WARNING-REVIEW-ONLY-.*\.form$/);
+    assert.ok(error.buildDiagnostics.formFilePath.includes(`${path.sep}failed-review${path.sep}`));
+    assert.ok(fs.statSync(error.buildDiagnostics.formFilePath).size > 0);
     return true;
   });
-  assert.equal(f.forms.length, 0, 'No failed layout becomes a FORM download');
+  assert.equal(f.forms.length, 1, 'Only the separate diagnostic FORM is saved');
+  assert.ok(f.calls.filter(call => call.path === '/v1/scene/save/').every(call => path.basename(call.body.file).startsWith('WARNING-REVIEW-ONLY-')));
   assert.equal(f.scenes.size, 0, 'Temporary scenes are removed after failure');
 });
 
@@ -294,8 +299,39 @@ test('missing or invalid packed transforms cannot be presented as verified', asy
       scene.models[0].position = position; return result;
     } });
     await assert.rejects(f.prepare([item('A')]), { code: 'PREFORM_PACKING_INVALID' });
-    assert.equal(f.forms.length, 0);
+    assert.equal(f.forms.length, 1);
+    assert.ok(f.calls.filter(call => call.path === '/v1/scene/save/').every(call => path.basename(call.body.file).startsWith('WARNING-REVIEW-ONLY-')));
   }
+});
+
+test('a failed diagnostic export preserves the original packing error and still cleans up', async t => {
+  const f = fixture(t, { failPath: '/v1/scene/save/', mutatePack: (result, scene) => {
+    scene.models.forEach(model => { model.position = { x: 10, y: 10, z: 10 }; });
+    return result;
+  } });
+  await assert.rejects(f.prepare([item('A', 2)]), error => {
+    assert.equal(error.code, 'PREFORM_PACKING_INVALID');
+    assert.match(error.message, /overlapping copies/);
+    assert.equal(error.buildDiagnostics, undefined);
+    return true;
+  });
+  assert.equal(f.forms.length, 0);
+  assert.equal(f.scenes.size, 0);
+});
+
+test('a later rejected scene preserves every current scene in one diagnostic project', async t => {
+  let packs = 0;
+  const f = fixture(t, { mutatePack: (result, scene) => {
+    if (++packs === 2) scene.models.forEach(model => { model.position = { x: 10, y: 10, z: 10 }; });
+    return result;
+  } });
+  await assert.rejects(f.prepare([item('A', 5)]), error => {
+    const scenes = JSON.parse(fs.readFileSync(error.buildDiagnostics.formFilePath));
+    assert.deepEqual(scenes.map(models => models.length), [2, 2]);
+    assert.equal(error.code, 'PREFORM_PACKING_INVALID');
+    return true;
+  });
+  assert.equal(f.scenes.size, 0);
 });
 
 test('a shared FORM output directory preserves successful checkpoints through repacks and failures', async t => {
@@ -320,10 +356,21 @@ test('a shared FORM output directory preserves successful checkpoints through re
   collide = true;
   await assert.rejects(f.service.updateSavedPreformProject({
     project: { id: initial.manifest.buildId, revision: 2, manifest: repacked.manifest }, operation: 'repack', settings: f.settings,
-  }), { code: 'PREFORM_PACKING_INVALID' });
+  }), error => {
+    assert.equal(error.code, 'PREFORM_PACKING_INVALID');
+    const captured = JSON.parse(fs.readFileSync(error.buildDiagnostics.formFilePath));
+    assert.ok(captured.some(models => models.length === 2
+      && JSON.stringify(models[0].position) === JSON.stringify(models[1].position)),
+    'The diagnostic must include the rejected layout, even when original source scenes are still loaded');
+    return true;
+  });
   assert.deepEqual(fs.readFileSync(firstPath), firstBytes);
   assert.deepEqual(fs.readFileSync(nextPath), nextBytes);
-  assert.equal(f.forms.length, 2);
+  const diagnosticSaves = f.calls.filter(call => call.path === '/v1/scene/save/' && path.basename(call.body.file).startsWith('WARNING-REVIEW-ONLY-'));
+  assert.equal(diagnosticSaves.length, 1);
+  const diagnosticSave = diagnosticSaves[0];
+  assert.ok(diagnosticSave.body.file.includes(`${path.sep}failed-review${path.sep}`));
+  assert.equal(path.resolve(diagnosticSave.body.file).startsWith(`${path.resolve(output)}${path.sep}`), false);
 });
 
 test('explicit recovery during Repack All includes newly available oriented parts', async t => {
@@ -355,12 +402,11 @@ test('an unrecorded cage cannot become a valid top-up checkpoint or replace its 
     operation: 'overstock', sceneKey: initial.manifest.preformBuilds[0].buildId,
     parts: [{ sku: 'B', quantity: 1 }], settings: f.settings,
   }), { code: 'PREFORM_CAGE_INVALID', status: 502 });
-  assert.equal(f.calls.slice(start).some(call => call.path === '/v1/scene/model/import/'), true);
+  assert.equal(f.calls.slice(start).some(call => call.path === '/v1/scene/model/import/'), false,
+    'unrecorded cage settings are rejected before any new model is imported');
   assert.deepEqual(fs.readFileSync(initial.manifest.preformFormFilePath), before);
   const checkpoints = f.calls.slice(start).filter(call => call.path === '/v1/scene/save/');
-  assert.equal(checkpoints.length, 1);
-  assert.ok(checkpoints[0].body.file.includes('.packing-checkpoints'));
-  assert.equal(fs.existsSync(checkpoints[0].body.file), false, 'temporary packing files are removed on failure');
+  assert.equal(checkpoints.length, 0);
 });
 
 test('a single build is exported as one project with one scene', async (t) => {
@@ -856,6 +902,7 @@ function route(f, items, settings = f.settings, taskRunner, taskStore) {
     console: { error() {} },
     router: { post: (_, callback) => { handler = callback; } },
     preformTaskRunner: taskRunner,
+    preformErrorDiagnostics: require('../preformPackingDiagnostics').preformErrorDiagnostics,
     DEFAULT_PRINT_QUEUE_KEY: 'sls', DEFAULT_PRINT_QUEUE_STAGE: 'needs_printed',
     resolveAuthenticatedRequest: () => ({ shop: 'fixture', userId: 'operator' }),
     getPrintQueueKeyFromRequest: () => 'sls',

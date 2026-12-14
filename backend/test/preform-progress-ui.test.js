@@ -124,6 +124,24 @@ test('worker reconnection stays active and explains that it is checking the same
   assert.ok(f.calls.every(call => !call.options.method));
 });
 
+test('failed packing shows a review-only diagnostic download without starting another build', async () => {
+  const f = fixture(); f.monitor();
+  f.state.current = { ...running(), status: 'failed', error: { code: 'PREFORM_PACKING_INVALID', message: 'Cage collision',
+    buildDiagnostics: { downloadUrl: '/api/preform-tasks/task-1/diagnostics/form', filename: 'WARNING-REVIEW-ONLY-failed.form' } } };
+  await f.run('monitor.discover()');
+  assert.equal(f.run('monitor.active'), false);
+  assert.match(f.element('testProgressDetail').innerHTML, /\/api\/preform-tasks\/task-1\/diagnostics\/form/);
+  assert.match(f.element('testProgressDetail').innerHTML, /REVIEW ONLY/);
+  assert.match(f.element('testProgressDetail').innerHTML, /Do not print this layout/);
+  assert.ok(f.calls.every(call => !call.options.method));
+  f.state.current.error.buildDiagnostics.downloadUrl = 'https://outside.example/failed.form';
+  // The real DOM clears children when textContent changes; emulate that for
+  // this small element fixture before checking the untrusted URL case.
+  f.element('testProgressDetail').innerHTML = '';
+  await f.run('monitor.discover()');
+  assert.equal(f.element('testProgressDetail').innerHTML, '');
+});
+
 test('queue task progress stays read-only, leaves queue controls available and links to the build workspace', async () => {
   const f = fixture({ script: 'print-queue.js' });
   f.state.current = running();

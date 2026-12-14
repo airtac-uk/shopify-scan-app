@@ -129,6 +129,48 @@ test('remote downloads stream native bytes and reject traversal, other projects 
   assert.equal(f.calls.filter(entry => entry[0] === 'artifact').length, 1);
 });
 
+test('failed task diagnostics stream only the stored FORM with warning headers', async t => {
+  const f = fixture(t, { mode: 'remote' });
+  const chunks = [], headers = {};
+  const response = new Writable({ write(chunk, encoding, done) { chunks.push(chunk); done(); } });
+  response.setHeader = (key, value) => { headers[key] = value; };
+  const task = { status: 'failed', error: { code: 'PREFORM_PACKING_INVALID', buildDiagnostics: {
+    formFilePath: `${root}/failed.form`, filename: 'untrusted-print-ready.form',
+  } } };
+  await f.service.sendPreformTaskDiagnostic({ shop, task, res: response });
+  assert.equal(Buffer.concat(chunks).toString(), 'native FORM bytes');
+  assert.equal(f.calls.at(-1)[1].file, `${root}/failed.form`);
+  assert.match(headers['Content-Disposition'], /WARNING-REVIEW-ONLY/);
+  assert.equal(headers['X-PreForm-Review-Status'], 'invalid');
+  assert.match(headers['X-PreForm-Review-Warning'], /Do not print/);
+  assert.equal(headers['Cache-Control'], 'private, no-store');
+  await assert.rejects(f.service.sendPreformTaskDiagnostic({ shop: 'other-shop', task, res: response }));
+  for (const invalid of [{ ...task, status: 'running' }, { ...task, error: { ...task.error, code: 'OTHER_ERROR' } }]) {
+    await assert.rejects(f.service.sendPreformTaskDiagnostic({ shop, task: invalid, res: response }), error => error.status === 404);
+  }
+  assert.equal(f.calls.filter(call => call[0] === 'artifact').length, 1);
+});
+
+test('local failed-layout downloads require a real regular FORM inside the configured build directory', async t => {
+  const f = fixture(t);
+  const file = path.join(f.directory, 'failed.form'); fs.writeFileSync(file, 'local failed geometry');
+  const task = formFilePath => ({ status: 'failed', error: { code: 'PREFORM_PACKING_INVALID',
+    buildDiagnostics: { formFilePath, filename: 'WARNING-REVIEW-ONLY-failed.form' } } });
+  const chunks = [], headers = {};
+  const response = new Writable({ write(chunk, encoding, done) { chunks.push(chunk); done(); } });
+  response.setHeader = (key, value) => { headers[key] = value; };
+  await f.service.sendPreformTaskDiagnostic({ shop, task: task(file), res: response });
+  assert.equal(Buffer.concat(chunks).toString(), 'local failed geometry');
+  assert.match(headers['Content-Disposition'], /WARNING-REVIEW-ONLY/);
+  const outside = path.join(f.requestDirectory, 'outside.form'); fs.writeFileSync(outside, 'private outside file');
+  const symlink = path.join(f.directory, 'symlink.form'); fs.symlinkSync(outside, symlink);
+  const directory = path.join(f.directory, 'folder.form'); fs.mkdirSync(directory);
+  for (const invalid of [outside, symlink, directory, path.join(f.directory, 'missing.form'), 'https://outside.example/file.form']) {
+    await assert.rejects(f.service.sendPreformTaskDiagnostic({ shop, task: task(invalid), res: response }), error => error.status === 404);
+  }
+  assert.deepEqual(f.calls, []);
+});
+
 test('unknown execution modes and missing remote shop context fail before sending jobs', async t => {
   const invalid = fixture(t, { mode: 'typo' });
   await assert.rejects(invalid.service.preparePreformBuildFromQueueItems([], {}), /must be local or remote/);

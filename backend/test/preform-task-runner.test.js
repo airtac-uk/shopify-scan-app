@@ -24,16 +24,16 @@ function fixture(t) {
   const store = createPreformTaskStore(db);
   const scheduled = [];
   const runner = createPreformTaskRunner({ store, recover: false, schedule: callback => scheduled.push(callback) });
-  const router = () => createPreformTaskRouter({ store, resolveAuth(req, res) {
+  const router = (options = {}) => createPreformTaskRouter({ store, resolveAuth(req, res) {
     if (req.auth) return req.auth;
     res.status(401).json({ success: false, error: 'Sign in required' });
     return null;
-  } });
-  const call = async (endpoint, { requestAuth = auth, id, instance = router() } = {}) => {
+  }, ...options });
+  const call = async (endpoint, { requestAuth = auth, id, query = {}, instance = router() } = {}) => {
     const route = instance.stack.find(layer => layer.route?.path === endpoint);
     assert.ok(route, endpoint);
     const res = response();
-    await route.route.stack[0].handle({ auth: requestAuth, params: { id } }, res);
+    await route.route.stack[0].handle({ auth: requestAuth, params: { id }, query }, res);
     return res;
   };
   const dispatch = async () => {
@@ -147,6 +147,46 @@ test('failed background responses preserve orientation details and a saved revie
   assert.deepEqual(task.error.orientationRequired, error.orientationRequired);
   assert.deepEqual(task.error.project, error.project);
   assert.equal(task.error.message, error.error);
+});
+
+test('failed layouts keep their stored file private and expose only an authenticated task download URL', async t => {
+  const f = fixture(t);
+  const artifact = { formFilePath: '/private/builds/sls-build-failed/failed.form', filename: 'WARNING-REVIEW-ONLY-failed.form' };
+  const accepted = await f.start(async () => { throw Object.assign(new Error('Cage collision'), {
+    code: 'PREFORM_PACKING_INVALID', status: 502, buildDiagnostics: artifact,
+    packingValidation: { valid: false, version: 2, stage: 'cage-physical-clearance', cageCount: 1 },
+  }); });
+  await f.dispatch(); await f.runner.waitForIdle();
+  const id = accepted.data.task.id;
+  const byId = (await f.call('/api/preform-tasks/:id', { id })).data.task;
+  assert.deepEqual(byId.error.buildDiagnostics, { filename: artifact.filename,
+    downloadUrl: `/api/preform-tasks/${id}/diagnostics/form` });
+  assert.doesNotMatch(JSON.stringify(byId), /private\/builds|formFilePath/);
+  assert.equal(f.store.getPreformTask({ shop: auth.shop, id }).error.buildDiagnostics.formFilePath, artifact.formFilePath);
+  assert.equal(byId.error.packingValidation.stage, 'cage-physical-clearance');
+  const downloads = [];
+  const instance = f.router({ sendDiagnostic: async args => { downloads.push(args); args.res.json({ downloaded: true }); } });
+  const endpoint = '/api/preform-tasks/:id/diagnostics/form';
+  assert.equal((await f.call(endpoint, { id, instance, requestAuth: null })).statusCode, 401);
+  assert.equal((await f.call(endpoint, { id, instance, requestAuth: { shop: 'other-shop' } })).statusCode, 404);
+  assert.equal((await f.call(endpoint, { id, instance, query: { file: '/etc/passwd' } })).statusCode, 200);
+  assert.equal(downloads.length, 1);
+  assert.equal(downloads[0].task.error.buildDiagnostics.formFilePath, artifact.formFilePath,
+    'The requested query cannot replace the stored diagnostic artifact');
+});
+
+test('diagnostic downloads are unavailable for running tasks and unrelated failures', async t => {
+  const f = fixture(t);
+  let downloads = 0;
+  const instance = f.router({ sendDiagnostic: async () => { downloads++; } });
+  const accepted = await f.start(async () => { throw Object.assign(new Error('Unavailable'), {
+    code: 'PREFORM_WORKER_UNAVAILABLE', buildDiagnostics: { formFilePath: '/private/not-a-failed-layout.form' },
+  }); });
+  const endpoint = '/api/preform-tasks/:id/diagnostics/form';
+  assert.equal((await f.call(endpoint, { id: accepted.data.task.id, instance })).statusCode, 404);
+  await f.dispatch(); await f.runner.waitForIdle();
+  assert.equal((await f.call(endpoint, { id: accepted.data.task.id, instance })).statusCode, 404);
+  assert.equal(downloads, 0);
 });
 
 test('a thrown background error becomes a terminal task and current status follows the latest completion', async t => {

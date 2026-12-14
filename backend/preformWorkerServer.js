@@ -47,10 +47,23 @@ function publicJob(job) {
   return { id, shop, operation, status, createdAt, startedAt, completedAt, result, error,
     ...(progress ? { progress: normalizePreformProgress(progress) } : {}) };
 }
-function structuredError(error) {
+function structuredError(error, { storage, shop } = {}) {
   const status = Number(error.status);
+  const packingValidation = require('./preformPackingDiagnostics').normalizePreformPackingDiagnostics(error.packingValidation);
+  let buildDiagnostics;
+  if (error.code === 'PREFORM_PACKING_INVALID' && storage && shop) {
+    const source = require('./preformPackingDiagnostics').normalizePreformBuildDiagnostics(error.buildDiagnostics, { allowLocal: true });
+    if (source) {
+      try {
+        buildDiagnostics = storage.encodeResult(shop, source);
+        storage.decodePath(shop, buildDiagnostics.formFilePath, { mustExist: true, regularFile: true });
+      } catch (_) { buildDiagnostics = undefined; }
+    }
+  }
   return { message: String(error.message || 'PreForm worker operation failed.'), status: status >= 400 && status <= 599 ? status : 500,
     ...(error.code ? { code: String(error.code) } : {}),
+    ...(packingValidation ? { packingValidation } : {}),
+    ...(buildDiagnostics ? { buildDiagnostics } : {}),
     ...(Array.isArray(error.orientationRequired) ? { orientationRequired: error.orientationRequired } : {}) };
 }
 function redactWorkerData(value, token) {
@@ -151,7 +164,7 @@ function createPreformWorker({ dataDir = process.env.PREFORM_WORKER_DATA_DIR || 
         job.progress = normalizePreformProgress({ stage: 'starting' });
         storage.saveJob(job);
         try { job.result = await execute(job); job.status = 'succeeded'; }
-        catch (error) { job.error = redactWorkerData(structuredError(error), token); job.status = 'failed'; }
+        catch (error) { job.error = redactWorkerData(structuredError(error, { storage, shop: job.shop }), token); job.status = 'failed'; }
         job.completedAt = new Date().toISOString();
         storage.saveJob(job);
       }

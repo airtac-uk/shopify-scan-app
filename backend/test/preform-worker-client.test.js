@@ -188,6 +188,63 @@ test('terminal failures retain orientation details, status and job ID without re
   assert.equal(f.requests.length, 1);
 });
 
+test('terminal packing failures forward only bounded safe collision diagnostics', async () => {
+  const collisionPairs = Array.from({ length: 20 }, () => ({ kind: 'external', rawScene: { token }, models: [
+    { id: 'cage-a', type: 'cage', name: `SHIM x20 ${token}`, localPath: '/private/model.form' },
+    { id: 'part-a', type: 'part', name: '/private/model.stl' },
+  ] }));
+  const f = fixture([job('failed', { error: { status: 502, code: 'PREFORM_PACKING_INVALID', message: 'Native collision check failed',
+    packingValidation: { valid: false, version: 2, stage: 'cage-physical-clearance', cageCount: 1,
+      collisionPairCount: 20, collisionPairs, rawScene: { token, localPath: '/private/full-scene' } },
+  } })]);
+  await assert.rejects(f.client.runJob(input), error => {
+    assert.equal(error.mayStillBeRunning, false);
+    assert.equal(error.packingValidation.collisionPairs.length, 12);
+    assert.equal(error.packingValidation.collisionPairCount, 20);
+    assert.equal(error.packingValidation.collisionPairsTruncated, true);
+    assert.equal(error.packingValidation.collisionPairs[0].models[1].name, 'Part');
+    const safe = JSON.stringify(error.packingValidation);
+    assert.doesNotMatch(safe, /private|rawScene|localPath/);
+    assert.ok(!safe.includes(token));
+    assert.match(safe, /\[redacted\]/);
+    return true;
+  });
+  assert.equal(f.requests.length, 1);
+});
+
+test('unknown diagnostic stages and malformed model references cannot cross the worker boundary', async () => {
+  for (const packingValidation of [
+    { valid: false, version: 2, stage: '/private/raw-scene' },
+    { valid: true, version: 2, stage: 'cage-bounds', secret: token },
+  ]) {
+    const f = fixture([job('failed', { error: { code: 'PREFORM_PACKING_INVALID', packingValidation } })]);
+    await assert.rejects(f.client.runJob(input), error => error.packingValidation === undefined);
+  }
+  const f = fixture([job('failed', { error: { code: 'PREFORM_PACKING_INVALID', packingValidation: {
+    valid: false, version: 2, stage: 'cage-physical-clearance', collisionPairs: [
+      { kind: 'unknown', models: [{ id: 'cage-a', type: 'cage' }, { id: 'part-a', type: 'part' }] },
+      { kind: 'external', models: [{ id: '/private/id', type: 'cage' }, { id: 'part-a', type: 'part' }] },
+    ],
+  } } })]);
+  await assert.rejects(f.client.runJob(input), error => error.packingValidation.collisionPairs.length === 0);
+});
+
+test('failed-layout artifact handles must belong to the authenticated shop and remain review-only', async () => {
+  const buildDiagnostics = { formFilePath: handle('failed-layout.form'), filename: 'WARNING-REVIEW-ONLY-failed-layout.form',
+    rawScene: 'do not forward' };
+  const f = fixture([job('failed', { error: { code: 'PREFORM_PACKING_INVALID', buildDiagnostics } })]);
+  await assert.rejects(f.client.runJob(input), error => {
+    assert.deepEqual(error.buildDiagnostics, { formFilePath: buildDiagnostics.formFilePath, filename: buildDiagnostics.filename });
+    return true;
+  });
+  for (const file of [handle('failed.form', 'another-shop'), handle('../failed.form'), '/private/worker/failed.form',
+    'https://outside.example/failed.form', handle('failed.form?token=private')]) {
+    const invalid = fixture([job('failed', { error: { code: 'PREFORM_PACKING_INVALID', buildDiagnostics: { ...buildDiagnostics, formFilePath: file } } })]);
+    await assert.rejects(invalid.client.runJob(input), error => error.buildDiagnostics === undefined && error.code === 'PREFORM_PACKING_INVALID');
+  }
+});
+
+
 test('authorization and idempotency conflicts fail immediately rather than resubmitting jobs', async () => {
   for (const status of [401, 403, 409]) {
     const f = fixture([json({ success: false, error: { message: 'Rejected', code: 'WORKER_REJECTED' } }, status)]);

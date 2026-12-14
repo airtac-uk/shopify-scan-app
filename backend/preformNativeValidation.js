@@ -1,5 +1,6 @@
 const { CAGE_POLICY } = require('./preformCagePolicy');
 const { CAGE_FRAME_CLEARANCE_CHECK } = require('./preformPackingValidation');
+const { MAX_COLLISION_PAIRS, safePackingLabel, normalizePreformPackingDiagnostics } = require('./preformPackingDiagnostics');
 
 const INTERFERENCE_TOLERANCE_MM = 0.001;
 
@@ -11,7 +12,7 @@ function createPreformNativeValidation({ request }) {
     error.packingValidation = { valid: false, version: 2, ...details };
     return error;
   };
-  async function validateCages({ sceneId, scene, packingConfig } = {}) {
+  async function validateCages({ sceneId, scene, jobs = [], packingConfig, cageModelId } = {}) {
     if (scene?.groups != null && !Array.isArray(scene.groups)) {
       throw invalid('PreForm returned invalid cage membership metadata.', { stage: 'cage-membership' });
     }
@@ -19,6 +20,10 @@ function createPreformNativeValidation({ request }) {
       throw invalid('PreForm returned invalid cage membership metadata.', { stage: 'cage-membership' });
     }
     const cages = (scene?.groups || []).filter(group => group.type === 'CAGE');
+    const scoped = cageModelId != null;
+    if (scoped && !cages.some(cage => cage.id === cageModelId)) {
+      throw invalid('The newly generated cage could not be identified for validation.', { stage: 'cage-membership' });
+    }
     if (!cages.length) return { checks: [], cageCount: 0, cageFrameValidation: null };
     const spacing = packingConfig?.modelSpacingMm;
     if (typeof sceneId !== 'string' || !sceneId || !Number.isFinite(spacing) || spacing < 0
@@ -63,7 +68,33 @@ function createPreformNativeValidation({ request }) {
         throw invalid('PreForm could not verify cage frame clearance. Check the server connection and repack before printing.', { stage });
       }
     }
-    const roots = cages.map(cage => cage.id);
+    const roots = cages.filter(cage => !scoped || cage.id === cageModelId).map(cage => cage.id);
+    const rootIds = new Set(cages.map(cage => cage.id));
+    const groups = new Map(cages.map(cage => [cage.id, cage]));
+    const jobsById = new Map((Array.isArray(jobs) ? jobs : []).map(job => [job.modelId, job]));
+    function collisionDetails(pairs, stage) {
+      const collisionPairs = pairs.slice(0, MAX_COLLISION_PAIRS).map(([a, b]) => {
+        const sameCage = cageById.has(a) && cageById.get(a) === cageById.get(b);
+        return {
+          kind: sameCage ? (rootIds.has(a) || rootIds.has(b) ? 'root-child' : 'internal') : 'external',
+          models: [a, b].map(id => {
+            const entity = groups.get(id) || models.get(id);
+            const job = jobsById.get(id);
+            const type = rootIds.has(id) ? 'cage' : 'part';
+            return { id, type, name: safePackingLabel(entity?.name) || safePackingLabel(job?.sku)
+              || safePackingLabel(job?.title) || (type === 'cage' ? 'Cage' : 'Part') };
+          }),
+        };
+      });
+      return normalizePreformPackingDiagnostics({ valid: false, version: 2, stage, cageCount: cages.length,
+        collisionPairCount: pairs.length, collisionPairs, collisionPairsTruncated: pairs.length > collisionPairs.length });
+    }
+    function failCollisions(message, pairs, stage, extra = {}) {
+      const details = collisionDetails(pairs, stage);
+      const first = details.collisionPairs[0];
+      const involved = first ? ` Involved: ${first.models.map(model => model.name).join(' and ')}.` : '';
+      throw invalid(`${message}${involved}`, { ...details, ...extra });
+    }
     const bounds = await check('/v1/scene/model/validate/in-bounds/', { model_ids: roots }, 'cage-bounds');
     const perRoot = bounds?.per_model_results;
     if (bounds?.all_in_bounds !== true || !perRoot || typeof perRoot !== 'object' || Array.isArray(perRoot)
@@ -82,29 +113,36 @@ function createPreformNativeValidation({ request }) {
       return result.model_ids;
     }
     const physical = await interferences(0, 'cage-physical-clearance');
-    if (physical.some(pair => pair.some(id => cageById.has(id)))) {
-      throw invalid('A cage frame or its contents physically overlap another model.', { stage: 'cage-physical-clearance', cageCount: cages.length });
+    const physicalCollisions = physical.filter(pair => scoped
+      ? pair.every(id => cageById.get(id) === cageModelId) : pair.some(id => cageById.has(id)));
+    if (physicalCollisions.length) {
+      failCollisions('A cage frame or its contents physically overlap another model.', physicalCollisions, 'cage-physical-clearance');
     }
     const exteriorOffsetMm = Math.max(0, spacing - INTERFERENCE_TOLERANCE_MM);
-    const exterior = await interferences(exteriorOffsetMm, 'cage-exterior-spacing');
-    if (exterior.some(([a, b]) => (cageById.has(a) || cageById.has(b)) && cageById.get(a) !== cageById.get(b))) {
-      throw invalid('A cage does not have the required spacing from the other packed parts or cages.',
-        { stage: 'cage-exterior-spacing', cageCount: cages.length, requiredSpacingMm: spacing });
+    // Before the final mixed pack, different completed cages may overlap.
+    // Check only a new cage's own frame and contents during its construction;
+    // the final full-scene validation still verifies every exterior pair.
+    const exterior = scoped ? [] : await interferences(exteriorOffsetMm, 'cage-exterior-spacing');
+    const exteriorCollisions = exterior.filter(([a, b]) => (cageById.has(a) || cageById.has(b)) && cageById.get(a) !== cageById.get(b));
+    if (exteriorCollisions.length) {
+      failCollisions('A cage does not have the required spacing from the other packed parts or cages.',
+        exteriorCollisions, 'cage-exterior-spacing', { requiredSpacingMm: spacing });
     }
     const internalOffsetMm = Math.max(0, CAGE_POLICY.modelSpacingMm - INTERFERENCE_TOLERANCE_MM);
     const interior = await interferences(internalOffsetMm, 'cage-internal-spacing');
-    const rootIds = new Set(roots);
-    if (interior.some(([a, b]) => cageById.has(a) && cageById.get(a) === cageById.get(b)
-      && !rootIds.has(a) && !rootIds.has(b))) {
-      throw invalid('Parts inside a cage do not have the required 1.5 mm spacing.',
-        { stage: 'cage-internal-spacing', cageCount: cages.length, requiredSpacingMm: CAGE_POLICY.modelSpacingMm });
+    const internalCollisions = interior.filter(([a, b]) => cageById.has(a) && cageById.get(a) === cageById.get(b)
+      && (!scoped || cageById.get(a) === cageModelId)
+      && !rootIds.has(a) && !rootIds.has(b));
+    if (internalCollisions.length) {
+      failCollisions('Parts inside a cage do not have the required 1.5 mm spacing.',
+        internalCollisions, 'cage-internal-spacing', { requiredSpacingMm: CAGE_POLICY.modelSpacingMm });
     }
     return {
-      checks: [CAGE_FRAME_CLEARANCE_CHECK], cageCount: cages.length,
-      cageFrameValidation: { native: true, inBounds: true, physicalOffsetMm: 0, exteriorOffsetMm, internalOffsetMm },
+      checks: scoped ? [] : [CAGE_FRAME_CLEARANCE_CHECK], cageCount: roots.length,
+      cageFrameValidation: { native: true, inBounds: true, physicalOffsetMm: 0, ...(!scoped ? { exteriorOffsetMm } : {}), internalOffsetMm },
     };
   }
-  return { validateCages };
+  return { validateCages, validateCage: args => validateCages({ ...args, cageModelId: args?.cageModelId || '' }) };
 }
 
 module.exports = { createPreformNativeValidation };

@@ -62,6 +62,11 @@
           : terminal ? (task.error?.message || task.error?.error || 'The build stopped. Review the message below before retrying.')
             : progress.stage === 'reconnecting' ? `${elapsed} elapsed · Checking the saved worker job after a lost connection. This page will reconnect automatically without starting another build.`
               : `${elapsed} elapsed · ${task.status === 'recovering' ? 'Reconnecting to the saved worker task.' : 'You can leave or refresh this page; the build continues.'}${!measured ? ' This step does not report a percentage.' : ''}`;
+      const diagnosticUrl = `/api/preform-tasks/${encodeURIComponent(task.id)}/diagnostics/form`;
+      if (detail && task.status === 'failed' && task.error?.code === 'PREFORM_PACKING_INVALID'
+        && task.error.buildDiagnostics?.downloadUrl === diagnosticUrl) {
+        detail.innerHTML += `<br><a href="${diagnosticUrl}" download>Download failed layout (.form) — REVIEW ONLY</a><br><strong>Do not print this layout. It failed packing validation.</strong>`;
+      }
     }
     function notify() { render(); onState(task, { active: active(), discovering }); }
     function schedule() {

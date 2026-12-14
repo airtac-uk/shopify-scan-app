@@ -1,5 +1,6 @@
 const express = require('express');
 const crypto = require('node:crypto');
+const { normalizePreformBuildDiagnostics, preformErrorDiagnostics } = require('./preformPackingDiagnostics');
 
 const OPERATIONS = new Set(['prepare', 'repack', 'rebuild', 'overstock', 'fill_queue', 'remove_overstock', 'release']);
 
@@ -42,7 +43,8 @@ function createPreformTaskRunner({ store, schedule = setImmediate, recover = tru
       }
     } catch (error) {
       update({ status: 'failed', error: { message: error.message || 'The build operation failed.',
-        code: error.code || 'PREFORM_TASK_FAILED', status: Number(error.status) || 500 } });
+        code: error.code || 'PREFORM_TASK_FAILED', status: Number(error.status) || 500,
+        ...preformErrorDiagnostics(error, { includeArtifact: true }) } });
     }
   }
 
@@ -75,8 +77,33 @@ function createPreformTaskRunner({ store, schedule = setImmediate, recover = tru
   };
 }
 
-function createPreformTaskRouter({ store, resolveAuth }) {
+function serializePreformTask(task) {
+  if (!task?.error) return task;
+  const { buildDiagnostics: source, ...error } = task.error;
+  const diagnostic = task.status === 'failed' && error.code === 'PREFORM_PACKING_INVALID'
+    ? normalizePreformBuildDiagnostics(source, { allowLocal: true }) : undefined;
+  return { ...task, error: { ...error, ...(diagnostic ? { buildDiagnostics: { filename: diagnostic.filename,
+    downloadUrl: `/api/preform-tasks/${encodeURIComponent(task.id)}/diagnostics/form` } } : {}) } };
+}
+
+function createPreformTaskRouter({ store, resolveAuth,
+  sendDiagnostic = args => require('./preformExecutionService').sendPreformTaskDiagnostic(args) }) {
   const router = express.Router();
+  router.get('/api/preform-tasks/:id/diagnostics/form', async (req, res) => {
+    try {
+      const auth = resolveAuth(req, res);
+      if (!auth) return;
+      const task = store.getPreformTask({ shop: auth.shop, id: req.params.id });
+      if (!task || task.status !== 'failed' || task.error?.code !== 'PREFORM_PACKING_INVALID'
+        || !normalizePreformBuildDiagnostics(task.error.buildDiagnostics, { allowLocal: true })) {
+        return res.status(404).json({ success: false, error: 'Failed build review file not found.' });
+      }
+      return await sendDiagnostic({ shop: auth.shop, task, res });
+    } catch (error) {
+      if (res.headersSent) { res.destroy(error); return; }
+      return res.status(error.status || 500).json({ success: false, error: error.message || 'Could not download the failed build.' });
+    }
+  });
   for (const route of ['/api/preform-tasks/current', '/api/preform-tasks/:id']) {
     router.get(route, (req, res) => {
       try {
@@ -86,7 +113,7 @@ function createPreformTaskRouter({ store, resolveAuth }) {
           : store.getPreformTask({ shop: auth.shop, id: req.params.id });
         if (!task && !route.endsWith('/current')) return res.status(404).json({ success: false, error: 'Build task not found.' });
         res.setHeader('Cache-Control', 'private, no-store');
-        return res.json({ success: true, task });
+        return res.json({ success: true, task: serializePreformTask(task) });
       } catch (error) {
         return res.status(error.status || 500).json({ success: false, error: error.message || 'Could not check build progress.' });
       }
@@ -95,4 +122,4 @@ function createPreformTaskRouter({ store, resolveAuth }) {
   return router;
 }
 
-module.exports = { createPreformTaskRunner, createPreformTaskRouter };
+module.exports = { createPreformTaskRunner, createPreformTaskRouter, serializePreformTask };

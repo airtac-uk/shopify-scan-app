@@ -9,6 +9,7 @@ const { ZipArchive } = require('archiver');
 const sessionsStore = require('./sessionsStore'); // your SQLite session store
 const { createPreformTaskRunner, createPreformTaskRouter } = require('./preformTaskRunner');
 const preformTaskRunner = createPreformTaskRunner({ store: sessionsStore });
+const { preformErrorDiagnostics } = require('./preformPackingDiagnostics');
 const { formatAwaitingPartsChat } = require('./awaitingPartsNotifications');
 const { getPreformReviewStatus, getPreformReviewFilename } = require('./preformReviewStatus');
 const { createOrderSummaryLoader, mergeOrderPageSummary } = require('./orderPageSummaryService');
@@ -6457,6 +6458,8 @@ router.post('/api/print-queue/preform-build', async function preparePrintQueueBu
     return res.status(err.status === 409 ? 409 : 500).json({
       success: false,
       error: err.message || 'Server error',
+      ...(err.code ? { code: err.code } : {}),
+      ...preformErrorDiagnostics(err, { includeArtifact: Boolean(req.preformTaskId) }),
       ...(err.workerJobId ? { workerJobId: err.workerJobId, mayStillBeRunning: err.mayStillBeRunning === true } : {}),
     });
   }

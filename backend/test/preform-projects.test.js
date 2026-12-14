@@ -64,6 +64,7 @@ function fixture(t, { capacity = 3, builds = [['A']], queueItems = [card(1)], fa
     process: { env: { PREFORM_SERVER_URL: 'http://preform.fixture', GOOGLE_API_KEY: 'fixture', PREFORM_VERBOSE_LOGS: '0', PREFORM_LOG_FULL_RESPONSES: '0', PRINT_STL_DOWNLOAD_DIR: dir } },
     require: (name) => {
       if (name === './preformCaging') return require('../preformCaging');
+      if (name === './preformCageTopUp') return require('../preformCageTopUp');
       if (name === './preformProgress') return require('../preformProgress');
       if (name === './preformNativeValidation') return require('../preformNativeValidation');
       if (name === './preformPackingValidation') return require('../preformPackingValidation');
@@ -224,11 +225,16 @@ test('release checks retained scenes too and refuses a different scene whose cag
   f.db.prepare("UPDATE print_queue_items SET stageKey = 'in_build' WHERE id = 2").run();
   const stages = f.db.prepare('SELECT id,stageKey FROM print_queue_items ORDER BY id').all();
   const before = fs.readFileSync(f.form);
-  await assert.rejects(f.act('release'), { code: 'PREFORM_PACKING_INVALID' });
+  await assert.rejects(f.act('release'), error => {
+    assert.equal(error.code, 'PREFORM_PACKING_INVALID');
+    assert.match(error.buildDiagnostics.filename, /^WARNING-REVIEW-ONLY-/);
+    assert.equal(JSON.parse(fs.readFileSync(error.buildDiagnostics.formFilePath)).length, 2);
+    return true;
+  });
   assert.equal(f.project.revision, 1);
   assert.deepEqual(f.db.prepare('SELECT id,stageKey FROM print_queue_items ORDER BY id').all(), stages);
   assert.deepEqual(fs.readFileSync(f.form), before);
-  assert.equal(f.calls.filter(call => call.path === '/v1/scene/save/').length, 0);
+  assert.equal(f.calls.filter(call => call.path === '/v1/scene/save/').length, 1);
 });
 
 test('overstock fills available space while existing parts stay fixed, and non-fitting quantities stay out', async (t) => {
