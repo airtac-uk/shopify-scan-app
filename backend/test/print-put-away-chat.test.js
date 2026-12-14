@@ -1,0 +1,86 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const vm = require('node:vm');
+
+const source = fs.readFileSync(path.join(__dirname, '../routes.js'), 'utf8');
+const formatterSource = source.slice(source.indexOf('function formatPrintPutAwayAwaitingPartsChat('), source.indexOf('function syncAwaitingPartsToPrintQueue('));
+const normalizeSku = (value) => String(value || '').trim().toUpperCase();
+const format = vm.runInNewContext(`${formatterSource}\nformatPrintPutAwayAwaitingPartsChat`, { normalizeSku });
+const item = { id: 1, sku: 'PARENT', stageKey: 'complete', childItems: [{ sku: 'CHILD' }] };
+const matches = [{ partSku: 'CHILD', orders: [{ orderNumber: '#AT123', quantity: 2 }] }];
+
+test('put-away chat lists parent and child overstock destinations alongside staff and waiting orders', () => {
+  const message = format({ item, matches, staff: 'Alex', secondaryLocations: [
+    { sku: 'parent', location: 'Rack 4' }, { sku: 'CHILD', location: ' Shelf 2 ' },
+  ] });
+  assert.match(message, /Printed parts put away: PARENT/);
+  assert.match(message, /Put away by: Alex/);
+  assert.match(message, /Put into overstock:\n- PARENT → Rack 4\n- CHILD → Shelf 2/);
+  assert.match(message, /Orders waiting on these parts:\n- CHILD: #AT123 x2/);
+});
+
+test('overstock destinations appear even when no orders are waiting', () => {
+  const message = format({ item, matches: [], secondaryLocations: [{ sku: 'CHILD', location: 'Rack 9' }] });
+  assert.match(message, /CHILD → Rack 9/);
+  assert.match(message, /No open awaiting-parts orders/);
+});
+
+test('main-stock put-away and clearing old overstock are not reported as new overstock', () => {
+  const original = format({ item, matches, staff: 'Alex' });
+  assert.doesNotMatch(original, /overstock/i);
+  assert.equal(format({ item, matches, staff: 'Alex', secondaryLocations: [{ sku: 'CHILD', location: '' }] }), original);
+});
+
+function routeFixture({ failCommit = false } = {}) {
+  let handler, payload;
+  const sent = [];
+  const context = vm.createContext({
+    normalizeSku, formatPrintPutAwayAwaitingPartsChat: format,
+    console: { error() {} }, process: { env: { GCHAT_WEBHOOK_URL: 'https://chat.fixture/webhook' } },
+    router: { post(route, callback) { handler = callback; } },
+    resolveAuthenticatedRequest: () => ({ shop: 'shop-a', userId: 'Alex' }),
+    collectPrintQueueSkus: () => ['PARENT', 'CHILD'],
+    fetchSecondaryLocationSheet: async () => ({ skuMap: new Map([['CHILD', { type: 'SLS' }]]) }),
+    isOverstockType: () => true, secondaryLocationSyncToSheet: true,
+    secondaryLocationSheetSync: { sync: async () => {} },
+    summarizeAwaitingPartsMatches: () => matches,
+    sendGoogleChatMessage: async (url, message) => { sent.push(message); },
+    sessionsStore: {
+      getPrintQueueItem: () => item,
+      putAwayPrintQueueItem: () => ({ item: { ...item, putAwayAt: '2026-12-14T12:00:00.000Z' }, reason: null }),
+      commitSecondaryLocationUpdates(updates, action) {
+        if (failCommit) throw Object.assign(new Error('Location changed; refresh first'), { status: 409 });
+        return { result: action(), locations: updates.map(({ sku, location }) => ({ sku, location: location.trim() })) };
+      },
+      // A later sheet refresh must not rewrite where this batch was actually put.
+      getSecondaryLocation: () => ({ sku: 'CHILD', location: 'Subsequent sheet edit' }),
+      getOpenAwaitingPartsItemsForSkus: () => [],
+    },
+  });
+  vm.runInContext(source.slice(source.indexOf("router.post('/api/print-queue/:id/put-away'"), source.indexOf("router.post('/api/qc-fail'")), context);
+  return {
+    sent, response: () => payload,
+    run: () => handler({ params: { id: '1' }, body: { secondaryLocations: [{ sku: 'CHILD', location: 'Rack 9', token: 'fixture' }] } }, {
+      status() { return this; }, json(value) { payload = value; return value; },
+    }),
+  };
+}
+
+test('put-away route sends committed destinations, rather than a subsequent sheet value, to Chat', async () => {
+  const fixture = routeFixture();
+  await fixture.run();
+  assert.equal(fixture.response().success, true);
+  assert.equal(fixture.response().awaitingPartsChatSent, true);
+  assert.equal(fixture.sent.length, 1);
+  assert.match(fixture.sent[0], /CHILD → Rack 9/);
+  assert.doesNotMatch(fixture.sent[0], /Subsequent sheet edit/);
+});
+
+test('failed put-away or location save sends no overstock announcement', async () => {
+  const fixture = routeFixture({ failCommit: true });
+  await fixture.run();
+  assert.equal(fixture.response().success, false);
+  assert.equal(fixture.sent.length, 0);
+});

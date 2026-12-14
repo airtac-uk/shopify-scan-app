@@ -54,9 +54,9 @@ function fixture(t) {
 
 test('writes only matching SKU Secondary Location cells and verifies before accepting the sheet as truth', async (t) => {
   const f = fixture(t);
-  f.save('A', 'RACK 8');
+  f.save('A', 'R-08-A');
   await f.syncer.sync();
-  assert.equal(f.rows[0].location, 'RACK 8');
+  assert.equal(f.rows[0].location, 'R-08-A');
   assert.equal(f.store.getPendingSecondaryLocationSyncs().length, 0);
   f.rows[0].location = 'MANUAL SHEET EDIT';
   const source = await f.syncer.readSecondaryLocations({ force: true });
@@ -72,16 +72,16 @@ test('clearing exhausted overstock empties its sheet cell without changing its m
 });
 
 test('temporary sync failures remain durable and are retried', async (t) => {
-  const f = fixture(t); f.save('A', 'RACK 8'); f.state.failWrite = true;
+  const f = fixture(t); f.save('A', 'R-08-A'); f.state.failWrite = true;
   await f.syncer.sync();
   assert.equal(f.store.getPendingSecondaryLocationSyncs().length, 1);
-  assert.equal(f.store.getSecondaryLocation(f.args('A')).location, 'RACK 8');
+  assert.equal(f.store.getSecondaryLocation(f.args('A')).location, 'R-08-A');
   f.state.failWrite = false; await f.syncer.sync();
-  assert.equal(f.rows[0].location, 'RACK 8'); assert.equal(f.store.getPendingSecondaryLocationSyncs().length, 0);
+  assert.equal(f.rows[0].location, 'R-08-A'); assert.equal(f.store.getPendingSecondaryLocationSyncs().length, 0);
 });
 
 test('a manual sheet edit wins over an unsynced app update', async (t) => {
-  const f = fixture(t); f.save('A', 'RACK 8'); f.rows[0].location = 'MANUAL';
+  const f = fixture(t); f.save('A', 'R-08-A'); f.rows[0].location = 'MANUAL';
   await f.syncer.sync();
   assert.equal(f.rows[0].location, 'MANUAL'); assert.equal(f.state.writes.length, 0);
   assert.equal(f.store.getPendingSecondaryLocationSyncs().length, 0);
@@ -89,9 +89,9 @@ test('a manual sheet edit wins over an unsynced app update', async (t) => {
 });
 
 test('formula cells, validation constraints and a newly permanent type are preserved', async (t) => {
-  const f = fixture(t); f.save('A', 'RACK 8'); f.state.formula = true;
+  const f = fixture(t); f.save('A', 'R-08-A'); f.state.formula = true;
   await f.syncer.sync(); assert.equal(f.state.writes.length, 0);
-  f.state.formula = false; f.state.validation = true; f.save('A', 'RACK 9');
+  f.state.formula = false; f.state.validation = true; f.save('A', 'R-09-A');
   await f.syncer.sync(); assert.equal(f.state.writes.length, 0);
   f.state.validation = false; f.save('A', ''); f.rows[0].type = 'Fixing';
   await f.syncer.sync(); assert.equal(f.state.writes.length, 0); assert.equal(f.rows[0].location, 'RACK 4');

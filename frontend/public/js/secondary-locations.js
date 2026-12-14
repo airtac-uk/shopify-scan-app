@@ -1,4 +1,21 @@
 (() => {
+  const LOCATION_FORMAT_HELP = 'Start the location with a letter and use at least three groups of letters or digits separated by dashes, e.g. A-12-B or AB-1234-CD.';
+  const normalizeLocation = (value) => String(value || '').trim().toUpperCase().replace(/\s*[-\u2010-\u2015\u2212]\s*/g, '-');
+  const isValidLocation = (value) => value.length <= 120 && /^[A-Z][A-Z0-9]*(?:-[A-Z0-9]+){2,}$/.test(value);
+  function prepareLocationInput(input) {
+    input.setAttribute('autocapitalize', 'characters');
+    input.setAttribute('spellcheck', 'false');
+    input.setAttribute('pattern', '[A-Z][A-Z0-9]*(?:-[A-Z0-9]+){2,}');
+    input.title = LOCATION_FORMAT_HELP;
+    input.placeholder = 'e.g. A-12-B or AB-1234-CD';
+    input.addEventListener('input', () => {
+      const start = input.selectionStart, end = input.selectionEnd;
+      input.value = input.value.toUpperCase();
+      input.setSelectionRange(start, end);
+      input.removeAttribute('aria-invalid');
+    });
+    input.addEventListener('blur', () => { input.value = normalizeLocation(input.value); });
+  }
   const escape = (value) => String(value || '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
   async function request(url, body) {
     const response = await fetch(url, body === undefined ? { cache: 'no-store' } : {
@@ -96,11 +113,11 @@
     let busy = false;
     const dialog = openDialog(`Secondary location · ${sku}`, `
       <p>${escape(state.isOverstock ? 'Adapter/SLS overstock location. Clear it only when the location is empty.' : 'Permanent secondary location. Stock checks will keep this location recorded.')}</p>
-      <label>Location<input type="text" maxlength="120" autocomplete="off" /></label>
+      <label>Location<input type="text" maxlength="120" autocomplete="off" /><small>Start with a letter; use letters/digits in at least three dash-separated groups.</small></label>
       <div class="secondary-location-actions"><button type="button" data-action="cancel">Cancel</button>
       ${state.isOverstock && state.location ? '<button type="button" data-action="clear">Clear empty overstock</button>' : ''}
       <button type="button" data-action="save">Save location</button></div>`);
-    const input = dialog.querySelector('input'); input.value = state.location; input.focus();
+    const input = dialog.querySelector('input'); input.value = state.location; prepareLocationInput(input); input.focus();
     const error = dialog.querySelector('[role="alert"]');
     return new Promise((resolve) => {
       let result = null;
@@ -111,6 +128,10 @@
         if (!action || busy) return;
         if (action === 'cancel') { dialog.close(); return; }
         if (action === 'save' && !input.value.trim()) { error.textContent = 'Enter a location, or use Clear empty overstock.'; return; }
+        if (action === 'save') {
+          input.value = normalizeLocation(input.value);
+          if (!isValidLocation(input.value)) { error.textContent = LOCATION_FORMAT_HELP; input.setAttribute('aria-invalid', 'true'); input.focus(); return; }
+        }
         busy = true;
         dialog.querySelector('.secondary-location-progress').hidden = false;
         dialog.querySelectorAll('button').forEach((button) => { button.disabled = true; });
@@ -131,5 +152,5 @@
       });
     });
   }
-  window.SecondaryLocations = { read, getStates, checkRequests, edit };
+  window.SecondaryLocations = { read, getStates, checkRequests, edit, normalizeLocation, isValidLocation, prepareLocationInput, LOCATION_FORMAT_HELP };
 })();

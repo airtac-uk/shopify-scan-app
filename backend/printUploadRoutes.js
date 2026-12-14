@@ -45,7 +45,9 @@ function createPrintUploadRouter({ store, resolveAuth, service }) {
       const upload = store.beginPrintQueueUpload({ shop, id: body.id, metadata: {
         fileName, title, notes, size, quantity, folderId: folder.id, queueKey: body.queueKey === 'fdm' ? 'fdm' : 'sls',
       } });
-      return res.json({ success: true, uploadId: upload.id, contentUrl: `/api/print-queue/uploads/${upload.id}/content`, complete: Boolean(upload.queueItemId) });
+      return res.json({ success: true, uploadId: upload.id, contentUrl: `/api/print-queue/uploads/${upload.id}/content`, complete: Boolean(upload.queueItemId),
+        createdItems: upload.queueItemId ? [store.getPrintQueueItem({ shop, id: upload.queueItemId })].filter(Boolean) : [],
+      });
     } catch (err) { return fail(res, err); }
   });
   router.put('/api/print-queue/uploads/:id/content', authenticate, express.raw({ type: 'application/octet-stream', limit: MAX_FILE_BYTES }), async (req, res) => {

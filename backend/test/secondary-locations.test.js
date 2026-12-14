@@ -22,7 +22,7 @@ function fixture(t) {
 test('sheet locations seed the flag, and app updates are scoped by shop and SKU', (t) => {
   const f = fixture(t);
   assert.equal(f.state().hasSecondaryLocation, true); assert.equal(f.state('S').hasSecondaryLocation, false);
-  assert.equal(f.save('S', 'RACK 9').location, 'RACK 9');
+  assert.equal(f.save('S', 'R-09-A').location, 'R-09-A');
   assert.equal(f.store.getSecondaryLocation(f.args('S', 'other-shop')).location, '');
   assert.throws(() => f.save('S', 'C3'), /different from/);
 });
@@ -48,9 +48,9 @@ test('not finding parts can clear confirmed empty overstock but never clears a p
 
 test('an old prompt cannot clear a location updated by another operator', (t) => {
   const f = fixture(t); const token = f.state().token;
-  f.save('A', 'RACK 7');
+  f.save('A', 'R-07-A');
   assert.throws(() => f.check('A', 'found', true, token), (error) => error.status === 409);
-  assert.equal(f.state().location, 'RACK 7');
+  assert.equal(f.state().location, 'R-07-A');
 });
 
 test('put-away and its location changes commit together, with rollback on an invalid or stale location', (t) => {
@@ -58,14 +58,14 @@ test('put-away and its location changes commit together, with rollback on an inv
   f.db.exec('CREATE TABLE job (putAwayAt TEXT); INSERT INTO job VALUES (NULL)');
   const action = () => { f.db.prepare("UPDATE job SET putAwayAt = 'now'").run(); return { reason: null }; };
   const updates = [
-    { ...f.args('S'), location: 'RACK 8', expectedToken: f.state('S').token },
+    { ...f.args('S'), location: 'R-08-A', expectedToken: f.state('S').token },
     { ...f.args('F'), location: '', expectedToken: f.state('F').token },
   ];
   assert.throws(() => f.store.commitSecondaryLocationUpdates(updates, action), /permanent/);
   assert.equal(f.db.prepare('SELECT putAwayAt FROM job').get().putAwayAt, null);
   assert.equal(f.state('S').location, '');
   f.store.commitSecondaryLocationUpdates([updates[0]], action);
-  assert.equal(f.state('S').location, 'RACK 8');
+  assert.equal(f.state('S').location, 'R-08-A');
   assert.equal(f.db.prepare('SELECT putAwayAt FROM job').get().putAwayAt, 'now');
 });
 
@@ -84,6 +84,12 @@ test('location endpoints enforce authentication and permanent-location policy', 
   assert.equal(read.data.secondaryLocation.location, 'RACK 4');
   assert.equal((await call('post', '/api/parts/:sku/secondary-location/check', { token: f.state('F').token, outcome: 'not_found', clear: true }, 'F')).status, 400);
   assert.equal((await call('post', '/api/secondary-locations/check-required', { skus: ['A', 'S', 'UNKNOWN'] })).data.secondaryLocations.length, 2);
+  const invalid = await call('post', '/api/parts/:sku/secondary-location', { token: f.state('A').token, location: '1-12-B' });
+  assert.equal(invalid.status, 400);
+  assert.match(invalid.data.error, /Start the location with a letter/);
+  const saved = await call('post', '/api/parts/:sku/secondary-location', { token: f.state('A').token, location: ' ab - 1234 - cd ' });
+  assert.equal(saved.status, 200);
+  assert.equal(saved.data.secondaryLocation.location, 'AB-1234-CD');
   authenticated = false;
-  assert.equal((await call('post', '/api/parts/:sku/secondary-location', { location: 'RACK 8' })).status, 401);
+  assert.equal((await call('post', '/api/parts/:sku/secondary-location', { location: 'R-08-A' })).status, 401);
 });

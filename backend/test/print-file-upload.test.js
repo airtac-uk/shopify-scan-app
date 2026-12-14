@@ -76,7 +76,9 @@ test('file drops create a custom Needs Printed card with quantity and instructio
 
 test('retrying a successful upload never creates a duplicate file or queue item', async (t) => {
   const f = fixture(t); await f.begin(); const first = await f.content();
-  assert.equal((await f.begin()).data.complete, true);
+  const existing = (await f.begin()).data;
+  assert.equal(existing.complete, true);
+  assert.equal(existing.createdItems[0].id, first.data.createdItems[0].id);
   const retry = await f.content();
   assert.equal(retry.data.createdItems[0].id, first.data.createdItems[0].id);
   assert.equal(f.state.uploads, 1); assert.equal(f.db.prepare('SELECT COUNT(*) n FROM jobs').get().n, 1);

@@ -13020,6 +13020,10 @@ html.theme-light .print-saved-build-row .print-build-recovery-notice { color: #8
 .print-queue-column.is-file-drop-target { outline: 3px solid #65b7ff; background: #20344b; }
 .print-file-upload-dialog { width: min(700px, calc(100vw - 40px)); max-height: 85vh; box-sizing: border-box; overflow-y: auto; color: #e7eef7; background: #161e28; border: 1px solid #52667c; border-radius: 14px; padding: 24px; }
 .print-file-upload-dialog::backdrop { background: #000a; }
+.print-file-upload-dialog[aria-busy="true"] { cursor: wait; }
+.print-file-upload-dialog form[inert] { opacity: 0.7; }
+.print-file-upload-busy { padding: 10px 12px; border: 1px solid #6ea8ff; border-radius: 8px; }
+.print-queue-card.is-new-upload { border-color: #60d6a0; box-shadow: 0 0 0 3px #60d6a0; }
 .print-file-upload-dialog h2 { margin-top: 0; }
 .print-file-upload-dialog label { display: grid; gap: 5px; margin: 8px 0; font-size: 13px; }
 .print-file-upload-dialog input, .print-file-upload-dialog textarea, .print-file-upload-dialog select { width: 100%; min-width: 0; box-sizing: border-box; padding: 9px; }

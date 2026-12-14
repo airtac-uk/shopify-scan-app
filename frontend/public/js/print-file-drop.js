@@ -24,6 +24,9 @@
     el('printFileUploadStatus').dataset.type = error ? 'error' : 'info';
   }
   function controls() {
+    el('printFileUploadForm').inert = busy;
+    el('printFileUploadDialog').setAttribute('aria-busy', String(busy));
+    el('printFileUploadBusy').hidden = !busy;
     for (const node of el('printFileUploadForm').querySelectorAll('input,textarea,select,button')) node.disabled = busy || Boolean(node.closest('[data-upload-complete="true"]'));
     el('printFileUploadSubmit').disabled = busy || !configReady || !files.some((file) => file.state !== 'queued');
     el('printFileUploadCancel').disabled = busy;
@@ -102,35 +105,43 @@
     event.preventDefault();
     if (busy || !configReady || !el('printFileUploadForm').reportValidity()) return;
     busy = true; controls();
-    for (const entry of files.filter((file) => file.state !== 'queued')) {
-      entry.state = 'uploading'; progress(entry, 0, 'Preparing the upload…');
-      try {
-        const data = await read(await fetch('/api/print-queue/uploads', {
-          method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-          body: JSON.stringify({ id: entry.id, fileName: entry.file.name, size: entry.file.size, title: entry.title, quantity: entry.quantity, notes: entry.notes, folderId: el('printFileUploadFolder').value, queueKey: PRINT_QUEUE_KEY }),
-        }));
-        if (!data.complete) {
-          if (!String(data.contentUrl).startsWith('/api/print-queue/uploads/')) throw new Error('The app returned an invalid upload destination.');
-          await upload(entry, data.contentUrl);
-        }
-        entry.state = 'queued'; progress(entry, 100, 'Added to Needs Printed · saved in Google Drive');
-      } catch (err) { entry.state = 'error'; progress(entry, entry.progress, err.message); }
-    }
-    busy = false; controls();
-    const done = files.filter((file) => file.state === 'queued');
-    const failed = files.filter((file) => file.state === 'error');
-    message(`${done.length} ${done.length === 1 ? 'job added' : 'jobs added'} to Needs Printed.${failed.length ? ` ${failed.length} uploads need a retry; your quantities and instructions are kept.` : ' Files are saved in Google Drive.'}`, failed.length > 0);
-    if (done.length) {
-      await fetchPrintQueue({ silent: true, includeCatalog: false });
-      const needsOrientation = PRINT_QUEUE_CONFIG.supportsPreformBuild && done.some((file) => /\.(stl|3mf)$/i.test(file.file.name));
-      setStatus(`Added ${done.length} custom print ${done.length === 1 ? 'job' : 'jobs'} from uploaded files.`, 'success', needsOrientation ? [{ href: '/print_config.html?walkthrough=urgent', label: 'Orient uploaded files' }] : []);
+    message('Uploading files and adding them to Needs Printed. Please wait…');
+    try {
+      for (const entry of files.filter((file) => file.state !== 'queued')) {
+        entry.state = 'uploading'; progress(entry, 0, 'Preparing the upload…');
+        try {
+          let data = await read(await fetch('/api/print-queue/uploads', {
+            method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: JSON.stringify({ id: entry.id, fileName: entry.file.name, size: entry.file.size, title: entry.title, quantity: entry.quantity, notes: entry.notes, folderId: el('printFileUploadFolder').value, queueKey: PRINT_QUEUE_KEY }),
+          }));
+          if (!data.complete) {
+            if (!String(data.contentUrl).startsWith('/api/print-queue/uploads/')) throw new Error('The app returned an invalid upload destination.');
+            data = await upload(entry, data.contentUrl);
+          }
+          entry.queueItemIds = (data.createdItems || []).map((item) => item.id);
+          entry.state = 'queued'; progress(entry, 100, 'Added to Needs Printed · saved in Google Drive');
+        } catch (err) { entry.state = 'error'; progress(entry, entry.progress, err.message); }
+      }
+      const done = files.filter((file) => file.state === 'queued');
+      const failed = files.filter((file) => file.state === 'error');
+      message(`${done.length} ${done.length === 1 ? 'job added' : 'jobs added'} to Needs Printed.${failed.length ? ` ${failed.length} uploads need a retry; your quantities and instructions are kept.` : ' Files are saved in Google Drive.'}`, failed.length > 0);
+      if (done.length) {
+        await fetchPrintQueue({ silent: true, includeCatalog: false });
+        const needsOrientation = PRINT_QUEUE_CONFIG.supportsPreformBuild && done.some((file) => /\.(stl|3mf)$/i.test(file.file.name));
+        setStatus(`Added ${done.length} custom print ${done.length === 1 ? 'job' : 'jobs'} from uploaded files.${failed.length ? ` ${failed.length} uploads need a retry.` : ''}`, failed.length ? 'error' : 'success', needsOrientation ? [{ href: '/print_config.html?walkthrough=urgent', label: 'Orient uploaded files' }] : []);
+      }
+      if (!failed.length) el('printFileUploadDialog').close();
+    } finally {
+      busy = false; controls();
     }
   }
   document.addEventListener('DOMContentLoaded', () => {
     const board = el('printQueueBoard');
     if (!board) return;
     document.body.insertAdjacentHTML('beforeend', `<input id="printFileDropInput" type="file" accept=".stl,.3mf,.form,.step,.stp" multiple hidden />
-      <dialog id="printFileUploadDialog" class="print-file-upload-dialog" aria-labelledby="printFileUploadTitle"><form id="printFileUploadForm">
+      <dialog id="printFileUploadDialog" class="print-file-upload-dialog" aria-labelledby="printFileUploadTitle">
+        <p id="printFileUploadBusy" class="print-file-upload-busy" role="status" hidden>Uploading… Your files are being saved. Please wait.</p>
+        <form id="printFileUploadForm">
         <h2 id="printFileUploadTitle">Add files to Needs Printed</h2><p>Set a quantity and any special instructions for each file.</p>
         <label>Google Drive folder<select id="printFileUploadFolder" aria-label="Google Drive upload folder"></select></label>
         <button id="printFileUploadRecheck" type="button">Recheck folder access</button>
@@ -148,7 +159,11 @@
     el('printFileUploadRecheck').addEventListener('click', () => { if (!busy) loadFolders(); });
     el('printFileUploadCancel').addEventListener('click', () => { if (!busy) el('printFileUploadDialog').close(); });
     el('printFileUploadDialog').addEventListener('cancel', (event) => { if (busy) event.preventDefault(); });
-    el('printFileUploadDialog').addEventListener('close', () => { files = []; returnFocus?.focus(); });
+    el('printFileUploadDialog').addEventListener('close', () => {
+      const addedIds = files.filter((file) => file.state === 'queued').flatMap((file) => file.queueItemIds || []);
+      files = [];
+      if (!highlightUploadedPrintItems(addedIds)) returnFocus?.focus();
+    });
     board.addEventListener('click', (event) => { if (event.target.closest('[data-print-file-browse]') && !busy) el('printFileDropInput').click(); });
     board.addEventListener('dragover', (event) => {
       if (!externalFiles(event)) return;

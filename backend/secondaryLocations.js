@@ -2,6 +2,9 @@ const crypto = require('node:crypto');
 
 const skuKey = (sku) => String(sku || '').trim().toUpperCase();
 const isOverstockType = (type) => /\b(?:ADAPTER|SLS)\b/i.test(String(type || ''));
+const LOCATION_FORMAT_HELP = 'Start the location with a letter and use at least three groups of letters or digits separated by dashes, e.g. A-12-B or AB-1234-CD.';
+const normalizeLocation = (value) => String(value || '').trim().toUpperCase().replace(/\s*[-\u2010-\u2015\u2212]\s*/g, '-');
+const isValidLocation = (value) => value.length <= 120 && /^[A-Z][A-Z0-9]*(?:-[A-Z0-9]+){2,}$/.test(value);
 function locationError(message, status = 400) { const error = new Error(message); error.status = status; return error; }
 
 function createSecondaryLocationStore(db) {
@@ -39,9 +42,10 @@ function createSecondaryLocationStore(db) {
       const current = state({ shop, sku, row, syncToSheet });
       if (!expectedToken || expectedToken !== current.token) throw locationError('This secondary location changed. Refresh it before saving.', 409);
       if (typeof location !== 'string' || location.length > 120) throw locationError('Enter a location of up to 120 characters.');
-      const next = location.trim();
+      const next = normalizeLocation(location);
       if (!next && !current.isOverstock && current.location) throw locationError('This part has a permanent secondary location. It is kept when stock is checked.');
       if (next && next.toUpperCase() === current.primaryLocation.toUpperCase()) throw locationError('Choose a secondary location different from the main stock location.');
+      if (next && !isValidLocation(next)) throw locationError(LOCATION_FORMAT_HELP);
       const record = read(shop, sku);
       db.prepare(`INSERT INTO part_secondary_locations (shop,sku,location,revision,updatedAt,updatedBy,syncPending,sheetLocation)
         VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(shop,sku) DO UPDATE SET location=excluded.location,
@@ -91,4 +95,4 @@ function createSecondaryLocationStore(db) {
   };
 }
 
-module.exports = { createSecondaryLocationStore, isOverstockType, locationError };
+module.exports = { createSecondaryLocationStore, isOverstockType, locationError, normalizeLocation, isValidLocation, LOCATION_FORMAT_HELP };

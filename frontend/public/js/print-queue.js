@@ -54,6 +54,8 @@ let printCatalogAddedFeedback = new Map();
 let printQueueLoading = false;
 let printQueuePollId = null;
 let draggedPrintItemId = '';
+let highlightedUploadItemIds = new Set();
+let uploadHighlightTimeoutId = null;
 let pendingPrintDeleteItemId = '';
 let expandedPrintChildItemIds = new Set();
 let activePutAwayItemId = '';
@@ -752,7 +754,8 @@ function renderPutAwayPart(part, index) {
               <option value="overstock">Overstock · secondary location</option></select>
           </label>
           <label data-secondary-input-label hidden>Overstock location
-            <input data-secondary-location type="text" maxlength="120" value="${escapeHtmlAttribute(part.secondaryState.location)}" placeholder="e.g. RACK 4 / SHELF B" />
+            <input data-secondary-location type="text" maxlength="120" value="${escapeHtmlAttribute(part.secondaryState.location)}" placeholder="e.g. A-12-B or AB-1234-CD" />
+            <small>Start with a letter; use letters/digits in at least three dash-separated groups.</small>
           </label>
           ${part.secondaryState.location ? `<p>Existing overstock: ${escapeHtml(part.secondaryState.location)}</p>
             <label data-secondary-clear-label><input type="checkbox" data-secondary-clear /> All remaining overstock has also been moved to main stock</label>` : ''}
@@ -1023,6 +1026,7 @@ async function openPutAwayReview(itemId) {
     ? parts.map(renderPutAwayPart).join('')
     : '<p class="print-queue-empty">No parts found for this card.</p>';
   partList.querySelectorAll('[data-secondary-destination]').forEach((select) => {
+    window.SecondaryLocations.prepareLocationInput(select.closest('[data-secondary-storage-index]').querySelector('[data-secondary-location]'));
     select.addEventListener('change', () => {
       const block = select.closest('[data-secondary-storage-index]');
       block.querySelector('[data-secondary-input-label]').hidden = select.value !== 'overstock';
@@ -1057,11 +1061,14 @@ async function confirmPutAwayReview() {
     const isOverstock = block.querySelector('[data-secondary-destination]').value === 'overstock';
     const clear = block.querySelector('[data-secondary-clear]')?.checked;
     if (!isOverstock && !clear) continue;
-    const location = isOverstock ? block.querySelector('[data-secondary-location]').value.trim() : '';
-    if (isOverstock && !location) {
-      setStatus(`Enter an overstock location for ${part.sku}.`, 'error');
-      document.getElementById('printPutAwayError').textContent = `Enter an overstock location for ${part.sku}.`;
-      block.querySelector('[data-secondary-location]').focus(); return;
+    const input = block.querySelector('[data-secondary-location]');
+    const location = isOverstock ? window.SecondaryLocations.normalizeLocation(input.value) : '';
+    if (isOverstock) input.value = location;
+    if (isOverstock && !window.SecondaryLocations.isValidLocation(location)) {
+      const error = `${part.sku}: ${window.SecondaryLocations.LOCATION_FORMAT_HELP}`;
+      setStatus(error, 'error');
+      document.getElementById('printPutAwayError').textContent = error;
+      input.setAttribute('aria-invalid', 'true'); input.focus(); return;
     }
     secondaryLocations.push({ sku: part.sku, token: part.secondaryState.token, location });
   }
@@ -1349,7 +1356,7 @@ function renderQueueCard(item) {
 
   return `
     <article
-      class="print-queue-card${hasAwaitingPartsOrders ? ' print-queue-card--awaiting-parts' : ''}${item.isRework ? ' print-queue-card--rework' : ''}"
+      class="print-queue-card${hasAwaitingPartsOrders ? ' print-queue-card--awaiting-parts' : ''}${item.isRework ? ' print-queue-card--rework' : ''}${highlightedUploadItemIds.has(String(item.id)) ? ' is-new-upload' : ''}"
       draggable="${item.savedBuild ? 'false' : 'true'}"
       data-print-item-id="${escapeHtmlAttribute(item.id)}"
       data-print-item-stage="${escapeHtmlAttribute(item.stageKey)}"
@@ -1389,6 +1396,25 @@ function renderQueueCard(item) {
       </div>
     </article>
   `;
+}
+
+function highlightUploadedPrintItems(ids) {
+  if (!ids.length) return false;
+  ids.forEach((id) => highlightedUploadItemIds.add(String(id)));
+  clearTimeout(uploadHighlightTimeoutId);
+  renderBoard();
+  const first = [...document.querySelectorAll('#printQueueBoard [data-print-item-id]')]
+    .find((card) => ids.some((id) => String(id) === card.dataset.printItemId));
+  if (first) {
+    first.tabIndex = -1;
+    first.focus({ preventScroll: true });
+    first.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth', block: 'center', inline: 'center' });
+  }
+  uploadHighlightTimeoutId = setTimeout(() => {
+    highlightedUploadItemIds.clear();
+    document.querySelectorAll('#printQueueBoard .is-new-upload').forEach((card) => card.classList.remove('is-new-upload'));
+  }, 5000);
+  return Boolean(first);
 }
 
 function renderBoard() {

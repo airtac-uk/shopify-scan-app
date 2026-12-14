@@ -2851,12 +2851,20 @@ function attachAwaitingPartsMatchesToPrintQueueItems({ shop, items }) {
   });
 }
 
-function formatPrintPutAwayAwaitingPartsChat({ item, matches, staff }) {
+function formatPrintPutAwayAwaitingPartsChat({ item, matches, staff, secondaryLocations = [] }) {
   const label = normalizeSku(item?.sku) || String(item?.title || item?.customFileName || item?.id || '').trim();
   const lines = [
     `✅ Printed parts put away${label ? `: ${label}` : ''}`,
     staff ? `Put away by: ${staff}` : '',
   ].filter(Boolean);
+
+  const overstock = secondaryLocations.filter((part) => String(part.location || '').trim());
+  if (overstock.length) {
+    lines.push('', '📦 Put into overstock:');
+    overstock.forEach((part) => {
+      lines.push(`- ${normalizeSku(part.sku)} → ${String(part.location).trim()}`);
+    });
+  }
 
   if (!Array.isArray(matches) || matches.length === 0) {
     lines.push('', 'No open awaiting-parts orders are currently waiting on these SKUs.');
@@ -6577,6 +6585,9 @@ router.post('/api/print-queue/:id/put-away', async (req, res) => {
         : sessionsStore.putAwayPrintQueueItem({ shop: auth.shop, id });
     });
     const result = committed.result;
+    // Report where this batch was put, even if a later sheet refresh changes
+    // the part's current secondary location.
+    const putAwayLocations = committed.locations.map(({ sku, location }) => ({ sku, location }));
     if (committed.locations.length) {
       await secondaryLocationSheetSync.sync();
       const updatedSheet = await fetchSecondaryLocationSheet();
@@ -6617,6 +6628,7 @@ router.post('/api/print-queue/:id/put-away', async (req, res) => {
             item: result.item,
             matches: awaitingPartsMatches,
             staff: auth.userId,
+            secondaryLocations: putAwayLocations,
           })
         );
         awaitingPartsChatSent = true;
