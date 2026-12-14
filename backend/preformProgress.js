@@ -9,6 +9,7 @@ const labels = {
   importing: 'Adding models to the build',
   caging: 'Creating small-part cages',
   packing: 'Packing parts into the build',
+  validating: 'Checking cage collisions and clearance',
   saving: 'Saving build files',
 };
 const units = new Set(['files', 'models', 'cages', 'builds']);

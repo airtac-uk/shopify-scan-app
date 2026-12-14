@@ -2,31 +2,64 @@ const { CAGE_POLICY, getOrientedBounds, planCageBatches } = require('./preformCa
 const { reportPreformProgress } = require('./preformProgress');
 
 // The native spacing parameter is a minimum: its packer can leave wider gaps.
-// Place oriented copies on a 1.5 mm grid before caging, then pack only whole
-// cages with the ordinary 4 mm spacing. Never pack their children separately.
+// Place oriented copies on a 1.5 mm grid before caging. Reopen the complete
+// scene to materialize native cage geometry, then pack ordinary parts and
+// whole cages together. Never select their children separately.
 
 function cleanCageJob(job) {
   const { modelId, cageModelId, cageName, cageSettings, ...source } = job;
   return source;
 }
 
-function assertPreformNormalPackingSupported(scene, jobs) {
-  if (jobs.some(job => !job.requiresCage) && (scene.groups || []).some(group => group.type === 'CAGE')) {
-    const error = new Error('PreForm cannot reliably add ordinary parts to a build that already contains cages. Put these parts into a new build. The saved build is unchanged.');
-    error.code = 'PREFORM_CAGE_PACKING_UNSUPPORTED';
-    error.status = 409;
-    throw error;
-  }
-}
-
 function createPreformCaging({ request, getScene, importModel, deleteModel,
-  partitionPackResult, partKey, partLabel, lockMode }) {
+  partitionPackResult, partKey, partLabel, lockMode, refreshScene: defaultRefreshScene }) {
   const label = (job) => job.sku || job.title || partLabel(job);
   const fail = (message, code = 'PREFORM_CAGE_INVALID', status = 502) => {
     const error = new Error(message); error.code = code; error.status = status; return error;
   };
   const selectionIds = (jobs) => [...new Set(jobs.map(job => job.cageModelId || job.modelId))];
-  const fixedPose = model => JSON.stringify([model.position, model.orientation, model.scale, model.lock, model.name, model.group_id]);
+  const fixedPose = (model, scene) => ({ position: model.position, orientation: model.orientation,
+    scale: model.scale, lock: model.lock, name: model.name,
+    group: (scene.groups || []).find(group => group.id === model.group_id)?.name || null });
+  function sameValues(first, second, tolerance) {
+    if (typeof first === 'number' && typeof second === 'number') return Math.abs(first - second) <= tolerance;
+    if (first && second && typeof first === 'object' && typeof second === 'object') {
+      const keys = Object.keys(first);
+      return keys.length === Object.keys(second).length && keys.every(key => sameValues(first[key], second[key], tolerance));
+    }
+    return first === second;
+  }
+  function sameFixedPose(first, second) {
+    // FORM round trips can perturb single-precision Euler values by ~0.00002
+    // degrees. Compare within tolerance rather than rounding into bins, which
+    // can reject values either side of a rounding boundary.
+    return sameValues(first.position, second.position, 0.0001)
+      && sameValues(first.orientation, second.orientation, 0.0001)
+      && sameValues(first.scale, second.scale, 0.000001)
+      && first.lock === second.lock && first.name === second.name && first.group === second.group;
+  }
+  function namedEntries(entries, kind) {
+    const result = new Map();
+    for (const entry of entries || []) {
+      if (!entry.name || result.has(entry.name)) throw fail(`The ${kind} names are not unique. No changes were saved.`);
+      result.set(entry.name, entry);
+    }
+    return result;
+  }
+  function remapJobs(scene, jobs) {
+    const models = namedEntries(scene.models, 'model');
+    const groups = namedEntries(scene.groups, 'group');
+    return jobs.map(job => {
+      const model = models.get(job.instanceName);
+      const group = job.cageName ? groups.get(job.cageName) : null;
+      if (!model || job.cageName && (!group || group.type !== 'CAGE'
+        || !group.model_ids.includes(model.id) || model.group_id !== group.id)) {
+        throw fail('PreForm did not retain the complete named parts and cages when reopening the build. No changes were saved.');
+      }
+      const { cageModelId, ...source } = job;
+      return { ...source, modelId: model.id, ...(group ? { cageModelId: group.id } : {}) };
+    });
+  }
   function describeCages(scene, jobs) {
     return (scene.groups || []).filter(group => group.type === 'CAGE').map(group => {
       const ids = new Set(group.model_ids || []);
@@ -46,11 +79,14 @@ function createPreformCaging({ request, getScene, importModel, deleteModel,
     return error.data?.error?.code === 'OPERATION_FAILED'
       && /fit|volume|too (?:large|big)/i.test(error.data?.error?.message || error.message || '');
   }
-  async function pack({ sceneId, jobs, packingConfig, maxPartsPerCage }) {
-    if (!jobs.length) return { buildJobs: [], overflowJobs: [] };
+  async function pack({ sceneId, jobs, packingConfig, maxPartsPerCage, refreshScene = defaultRefreshScene }) {
+    if (!jobs.length) return { sceneId, buildJobs: [], overflowJobs: [] };
     const before = await getScene(sceneId);
-    assertPreformNormalPackingSupported(before, jobs);
-    const fixed = new Map((before.models || []).map(model => [model.id, fixedPose(model)]));
+    const fixed = new Map((before.models || []).map(model => [model.name, fixedPose(model, before)]));
+    const needsRefresh = jobs.some(job => job.requiresCage) || (before.groups || []).some(group => group.type === 'CAGE');
+    if (needsRefresh && typeof refreshScene !== 'function') {
+      throw fail('Native cages must be saved and reopened before packing. No changes were saved.', 'PREFORM_CAGE_REFRESH_REQUIRED');
+    }
     const names = new Set([...(before.models || []), ...(before.groups || [])].map(model => model.name));
     const imported = [], templates = new Map();
     let importCount = 0;
@@ -60,36 +96,15 @@ function createPreformCaging({ request, getScene, importModel, deleteModel,
       reportPreformProgress({ stage: 'importing', completed: ++importCount, total: jobs.length, unit: 'models' });
       return result;
     };
-    const ordinary = [];
+    let ordinary = [];
     for (const job of jobs.filter(job => !job.requiresCage)) {
       ordinary.push(await importJob(job));
-    }
-    const ordinaryOverflow = [];
-    let ordinaryFitted = [];
-    if (ordinary.length) {
-      reportPreformProgress({ stage: 'packing' });
-      // PreForm 3.66 can report normal models as packed while leaving them
-      // coincident when cages are present. Pack ordinary models first, before
-      // creating any new cages; the cage pass must then leave them fixed.
-      const result = await request('/v1/scene/model/auto-pack/?async=false', {
-        scene_id: sceneId, model_ids: ordinary.map(job => job.modelId),
-        model_spacing_mm: packingConfig.modelSpacingMm, distance_from_wall_mm: packingConfig.wallSpacingMm,
-        packing_mode: 'PACK_HEIGHT', seed: 42, on_pack_failure: 'PARK_OUTSIDE_BUILD_VOLUME',
-      });
-      const partition = partitionPackResult(result, ordinary);
-      ordinaryFitted = partition.buildJobs;
-      for (const job of partition.overflowJobs) {
-        await deleteModel(sceneId, job.modelId);
-        ordinaryOverflow.push(cleanCageJob(job));
-      }
-      const fittedIds = new Set(ordinaryFitted.map(job => job.modelId));
-      const packed = await getScene(sceneId);
-      for (const model of packed.models || []) if (fittedIds.has(model.id)) fixed.set(model.id, fixedPose(model));
     }
     for (const job of jobs.filter(job => job.requiresCage)) imported.push(await importJob(job));
     const scene = await getScene(sceneId);
     const dimensions = scene.build_volume?.dimensions_mm;
-    const cohorts = new Map(), units = [];
+    const cohorts = new Map();
+    let units = [];
     for (const job of imported) {
       const key = partKey(job);
       if (!cohorts.has(key)) cohorts.set(key, []);
@@ -158,6 +173,21 @@ function createPreformCaging({ request, getScene, importModel, deleteModel,
       }
     }
     for (const cohort of cohorts.values()) await makeCages(cohort);
+    if (needsRefresh) {
+      const refreshed = await refreshScene(sceneId);
+      if (!refreshed?.id) throw fail('PreForm did not reopen the complete cage scene. No changes were saved.');
+      sceneId = refreshed.id;
+      ordinary = remapJobs(refreshed, ordinary);
+      units = units.map(unit => {
+        const members = remapJobs(refreshed, unit.members);
+        return { modelId: members[0].cageModelId, members };
+      });
+      // Reassert the intended cage lock on the reopened native roots.
+      for (const unit of units) await request('/v1/scene/model/update/', {
+        scene_id: sceneId, model_ids: [unit.modelId], lock: lockMode,
+      });
+    }
+    units = [...ordinary.map(job => ({ modelId: job.modelId, members: [job] })), ...units];
     // A cage is a group, but this endpoint selects it through model_ids. An
     // implicit all-model selection also includes its children, breaking counts.
     reportPreformProgress({ stage: 'packing' });
@@ -167,7 +197,7 @@ function createPreformCaging({ request, getScene, importModel, deleteModel,
       packing_mode: 'PACK_HEIGHT', seed: 42, on_pack_failure: 'PARK_OUTSIDE_BUILD_VOLUME',
     });
     const partition = partitionPackResult(result, units);
-    const overflowJobs = [...ordinaryOverflow];
+    const overflowJobs = [];
     for (const unit of partition.overflowJobs) {
       if (unit.members[0].cageModelId) {
         // Removing a cage only ungroups its children. Remove those as well so
@@ -179,14 +209,15 @@ function createPreformCaging({ request, getScene, importModel, deleteModel,
         overflowJobs.push(cleanCageJob(job));
       }
     }
-    const fitted = [...ordinaryFitted, ...partition.buildJobs.flatMap(unit => unit.members)];
+    const fitted = partition.buildJobs.flatMap(unit => unit.members);
     const after = await getScene(sceneId);
+    const afterByName = namedEntries(after.models, 'model');
     for (const model of after.models || []) {
-      if (fixed.has(model.id) && fixed.get(model.id) !== fixedPose(model)) {
+      if (fixed.has(model.name) && !sameFixedPose(fixed.get(model.name), fixedPose(model, after))) {
         throw fail('PreForm moved an existing part while adding cages. No changes were saved.');
       }
     }
-    for (const id of fixed.keys()) if (!after.models.some(model => model.id === id)) {
+    for (const name of fixed.keys()) if (!afterByName.has(name)) {
       throw fail('An existing part disappeared while adding cages. No changes were saved.');
     }
     const byId = new Map(after.models.map(model => [model.id, model]));
@@ -194,11 +225,11 @@ function createPreformCaging({ request, getScene, importModel, deleteModel,
       || (job.requiresCage && byId.get(job.modelId)?.group_id !== job.cageModelId))) {
       throw fail('A packed cage or one of its contents is outside the build volume. No changes were saved.');
     }
-    return { buildJobs: fitted, overflowJobs };
+    return { sceneId, buildJobs: fitted, overflowJobs };
   }
-  async function fillRemaining({ sceneId, job, packingConfig }) {
+  async function fillRemaining({ sceneId, job, packingConfig, refreshScene = defaultRefreshScene }) {
     const maximum = 1000;
-    const fitted = [];
+    let fitted = [];
     let batchSize = CAGE_POLICY.maximumPartsPerCage, sequence = 0;
     const initial = await getScene(sceneId);
     const names = new Set(initial.models.map(model => model.name));
@@ -211,14 +242,16 @@ function createPreformCaging({ request, getScene, importModel, deleteModel,
         return { ...cleanCageJob(job), quantity: 1, instanceName: name,
           instanceIndex: sequence, instanceTotal: maximum, sourcePartQuantity: maximum };
       });
-      const result = await pack({ sceneId, jobs: candidates, packingConfig, maxPartsPerCage: count });
+      const result = await pack({ sceneId, jobs: candidates, packingConfig, maxPartsPerCage: count, refreshScene });
+      sceneId = result.sceneId;
+      fitted = remapJobs(await getScene(sceneId), fitted);
       fitted.push(...result.buildJobs);
       if (!result.buildJobs.length && count === 1) break;
       if (result.buildJobs.length < count) batchSize = Math.max(1, Math.floor(count / 2));
     }
-    return { buildJobs: fitted, fillLimitReached: fitted.length === maximum };
+    return { sceneId, buildJobs: fitted, fillLimitReached: fitted.length === maximum };
   }
-  return { pack, fillRemaining, describeCages, selectionIds };
+  return { pack, fillRemaining, describeCages, selectionIds, remapJobs };
 }
 
-module.exports = { createPreformCaging, cleanCageJob, assertPreformNormalPackingSupported };
+module.exports = { createPreformCaging, cleanCageJob };

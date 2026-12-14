@@ -38,6 +38,8 @@ function fixture({ existing = [], failStart = false, badChecksum = false, badSes
   const context = vm.createContext({ Buffer, URL, URLSearchParams, __dirname: path.join(__dirname, '..'), console: { info() {}, warn() {} },
     process: { env: { GOOGLE_SERVICE_ACCOUNT_JSON: JSON.stringify({ client_email: 'fixture@example.invalid', private_key }), PREFORM_VERBOSE_LOGS: '0', PREFORM_LOG_FULL_RESPONSES: '0' } }, module: { exports: {} },
     require: (name) => name === './preformProgress' ? require('../preformProgress')
+      : name === './preformNativeValidation' ? require('../preformNativeValidation')
+      : name === './preformPackingValidation' ? require('../preformPackingValidation')
       : name === './preformCaging' ? require('../preformCaging')
       : name === './preformCagePolicy' ? require('../preformCagePolicy')
         : name === 'node-fetch' ? fetch : name === './pickListService' ? { normalizeSku: (s) => String(s || '').trim().toUpperCase() } : name === './preformProjects' ? require('../preformProjects') : name === './printQueueService' ? require('../printQueueService') : require(name),

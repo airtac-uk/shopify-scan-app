@@ -344,6 +344,7 @@ test('release keeps saved cage choices even when the Sheet flag changed', async 
   const f = fixture(t, { sheetRows: [['A', { cage: 'No' }]], configureManifest(manifest) {
     manifest.sourceQueueItems[0].requiresCage = true;
     manifest.preformBuilds[0].jobs = [{ sku: 'A', requiresCage: true }];
+    manifest.preformBuilds[0].packingValidation = { valid: true, version: 2, checks: ['cage-frame-clearance'] };
   } });
   const result = await f.call('POST', '/api/preform-projects/:id/actions', { body: { operation: 'release', sceneKey: 'scene-1' } });
   assert.equal(result.status, 200);

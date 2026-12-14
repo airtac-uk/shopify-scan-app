@@ -167,6 +167,10 @@ function fixture(t, { files = [file('A'), file('B')], capacity = 2, mutatePack, 
         return response();
       case '/v1/scene/get/':
         return response({ ...scene, build_volume: { dimensions_mm: { x: 165, y: 165, z: 300 } }, layer_count: 100, material_usage: { total_sintered_powder_ml: 12, total_powder_kg: 1, mass_packing_density: 0.07, volume_packing_density: 0.15 } });
+      case '/v1/scene/model/validate/in-bounds/':
+        return response({ all_in_bounds: true, per_model_results: Object.fromEntries(body.model_ids.map(id => [id, { in_bounds: true }])) });
+      case '/v1/scene/model/validate/interferences/':
+        return response({ model_ids: [] });
       case '/v1/scene/model/export/': {
         if (rejectExport) return response({ error: rejectExport }, 422);
         const output = path.join(body.folder_path, `${body.scene_id}${body.filename_postfix}.stl`);
@@ -176,7 +180,7 @@ function fixture(t, { files = [file('A'), file('B')], capacity = 2, mutatePack, 
       case '/v1/scene/save/': {
         assert.ok(body.scene_ids.length > 0);
         const builds = body.scene_ids.map((id) => clean(scenes.get(id).models));
-        assert.ok(builds.flat().every((model) => model.in_bounds));
+        if (!body.file.includes('.packing-checkpoints')) assert.ok(builds.flat().every((model) => model.in_bounds));
         forms.push(...builds);
         fs.writeFileSync(body.file, JSON.stringify(builds));
         return response();
@@ -199,6 +203,8 @@ function fixture(t, { files = [file('A'), file('B')], capacity = 2, mutatePack, 
       if (name === './preformProjects') return require('../preformProjects');
       if (name === './preformCaging') return require('../preformCaging');
       if (name === './preformProgress') return require('../preformProgress');
+      if (name === './preformNativeValidation') return require('../preformNativeValidation');
+      if (name === './preformPackingValidation') return require('../preformPackingValidation');
       if (name === './preformCagePolicy') return require('../preformCagePolicy');
       return require(name);
     },
@@ -336,7 +342,7 @@ test('explicit recovery during Repack All includes newly available oriented part
   assert.equal(recovered.manifest.preformBuilds[0].packingValidation.valid, true);
 });
 
-test('the ordinary-only top-up path also rejects an existing cage before importing or replacing its saved FORM', async t => {
+test('an unrecorded cage cannot become a valid top-up checkpoint or replace its original saved FORM', async t => {
   const f = fixture(t, { onOpenScene: scene => {
     scene.groups = [{ id: 'existing-cage', type: 'CAGE', name: 'Existing cage', model_ids: [scene.models[0].id] }];
     scene.models[0].group_id = 'existing-cage';
@@ -348,10 +354,13 @@ test('the ordinary-only top-up path also rejects an existing cage before importi
     project: { id: initial.manifest.buildId, revision: 1, manifest: initial.manifest },
     operation: 'overstock', sceneKey: initial.manifest.preformBuilds[0].buildId,
     parts: [{ sku: 'B', quantity: 1 }], settings: f.settings,
-  }), { code: 'PREFORM_CAGE_PACKING_UNSUPPORTED', status: 409 });
-  assert.equal(f.calls.slice(start).some(call => call.path === '/v1/scene/model/import/'), false);
+  }), { code: 'PREFORM_CAGE_INVALID', status: 502 });
+  assert.equal(f.calls.slice(start).some(call => call.path === '/v1/scene/model/import/'), true);
   assert.deepEqual(fs.readFileSync(initial.manifest.preformFormFilePath), before);
-  assert.equal(f.forms.length, 1);
+  const checkpoints = f.calls.slice(start).filter(call => call.path === '/v1/scene/save/');
+  assert.equal(checkpoints.length, 1);
+  assert.ok(checkpoints[0].body.file.includes('.packing-checkpoints'));
+  assert.equal(fs.existsSync(checkpoints[0].body.file), false, 'temporary packing files are removed on failure');
 });
 
 test('a single build is exported as one project with one scene', async (t) => {

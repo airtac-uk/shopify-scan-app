@@ -13,7 +13,7 @@ const dimensions = { x: 165, y: 165, z: 300 };
 const pose = { x: 0, y: 0, z: 0 };
 const card = (id, sku = 'A', quantity = 1) => ({ id, sku, quantity, sourceType: 'catalog', stageKey: 'needs_printed', childItems: [] });
 
-function fixture(t, { capacity = 3, builds = [['A']], queueItems = [card(1)], failPack = false, failFill = false, mutateFill = (result) => result, rejectExport = () => null } = {}) {
+function fixture(t, { capacity = 3, builds = [['A']], queueItems = [card(1)], failPack = false, failFill = false, mutateFill = (result) => result, rejectExport = () => null, onSceneRead = () => {} } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'saved-preform-test-'));
   const db = new Database(':memory:');
   t.after(() => { db.close(); fs.rmSync(dir, { recursive: true, force: true }); });
@@ -65,6 +65,8 @@ function fixture(t, { capacity = 3, builds = [['A']], queueItems = [card(1)], fa
     require: (name) => {
       if (name === './preformCaging') return require('../preformCaging');
       if (name === './preformProgress') return require('../preformProgress');
+      if (name === './preformNativeValidation') return require('../preformNativeValidation');
+      if (name === './preformPackingValidation') return require('../preformPackingValidation');
       if (name === './preformCagePolicy') return require('../preformCagePolicy');
       if (name === './pickListService') return { normalizeSku: (sku) => String(sku || '').toUpperCase() };
       if (name === './printQueueService') return require('../printQueueService');
@@ -143,9 +145,14 @@ function fixture(t, { capacity = 3, builds = [['A']], queueItems = [card(1)], fa
             });
             return response({ packed_model_ids: requested.filter((model) => model.in_bounds).map((model) => model.id), unpacked_model_ids: requested.filter((model) => !model.in_bounds).map((model) => model.id) });
           }
-          case '/v1/scene/get/': return response(clone({ ...scene, build_volume: { dimensions_mm: dimensions },
+          case '/v1/scene/get/': onSceneRead(scene); return response(clone({ ...scene, build_volume: { dimensions_mm: dimensions },
             scene_settings: { machine_type: 'FS30-1-0', material_code: 'FLP12G01', print_setting: 'DEFAULT', layer_thickness_mm: '0.11' },
             material_usage: { total_sintered_powder_ml: 12, mass_packing_density: scene.models.length * .08, volume_packing_density: .4 } }));
+          case '/v1/scene/model/validate/in-bounds/':
+            return response({ all_in_bounds: true, per_model_results: Object.fromEntries(body.model_ids.map(id => [id, { in_bounds: true }])) });
+          case '/v1/scene/model/validate/interferences/':
+            return response({ model_ids: body.collision_offset_mm === 0 && scene.groups?.length
+              ? [[scene.groups[0].id, scene.models[0].id]] : [] });
           case '/v1/scene/model/delete/': scene.models = scene.models.filter((model) => !body.model_ids.includes(model.id)); return response({});
           case '/v1/scene/model/export/': {
             const error = rejectExport(body);
@@ -198,6 +205,30 @@ test('a partial build cannot be released or downloaded as ready', async (t) => {
   assert.equal(f.scenes.size, 0);
   assert.equal(f.db.prepare('SELECT stageKey FROM print_queue_items').get().stageKey, 'needs_printed');
   assert.equal(serializePreformProject(f.project).exportUrl, null);
+});
+
+test('release checks retained scenes too and refuses a different scene whose cage physically intersects its contents', async t => {
+  const f = fixture(t, { builds: [['A', 'A', 'A'], ['B', 'B', 'B']], queueItems: [card(1, 'A', 3), card(2, 'B', 3)],
+    onSceneRead(scene) {
+      if (scene.models[0]?.name.startsWith('B ')) {
+        scene.groups = [{ id: 'retained-cage', type: 'CAGE', name: 'Retained cage', model_ids: [scene.models[0].id] }];
+        scene.models[0].group_id = 'retained-cage';
+      }
+    },
+  });
+  // Simulate a previously released scene saved by an older worker, before
+  // native frame validation existed. It must not slip into the next export.
+  f.project.manifest.preformBuilds[1].releasedAt = '2026-12-14T10:00:00Z';
+  f.db.prepare('UPDATE preform_projects SET manifestJson = ? WHERE id = ?')
+    .run(JSON.stringify(f.project.manifest), f.project.id);
+  f.db.prepare("UPDATE print_queue_items SET stageKey = 'in_build' WHERE id = 2").run();
+  const stages = f.db.prepare('SELECT id,stageKey FROM print_queue_items ORDER BY id').all();
+  const before = fs.readFileSync(f.form);
+  await assert.rejects(f.act('release'), { code: 'PREFORM_PACKING_INVALID' });
+  assert.equal(f.project.revision, 1);
+  assert.deepEqual(f.db.prepare('SELECT id,stageKey FROM print_queue_items ORDER BY id').all(), stages);
+  assert.deepEqual(fs.readFileSync(f.form), before);
+  assert.equal(f.calls.filter(call => call.path === '/v1/scene/save/').length, 0);
 });
 
 test('overstock fills available space while existing parts stay fixed, and non-fitting quantities stay out', async (t) => {

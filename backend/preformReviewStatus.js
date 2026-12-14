@@ -1,3 +1,5 @@
+const { hasPreformBuildCages, isPreformBuildPackingVerified } = require('./preformPackingValidation');
+
 function getPreformReviewStatus(project, { recovery } = {}) {
   const manifest = project?.manifest || project || {};
   if (manifest.returnedToQueueAt) {
@@ -41,8 +43,11 @@ function getPreformReviewStatus(project, { recovery } = {}) {
   if (manifest.missingFiles?.length || manifest.skippedCustomItems?.length) {
     add('MISSING_PARTS', 'This saved build is incomplete: requested parts are missing from the download.');
   }
-  if (!builds.length || builds.some(build => build.packingValidation?.valid !== true)) {
-    add('PACKING_UNVERIFIED', 'The saved packing has not been verified. Inspect this file in PreForm before printing.');
+  if (!builds.length || builds.some(build => !isPreformBuildPackingVerified(build))) {
+    const uncheckedCages = builds.some(build => hasPreformBuildCages(build) && !isPreformBuildPackingVerified(build));
+    add('PACKING_UNVERIFIED', uncheckedCages
+      ? 'Cage frame clearance has not been verified for this saved layout. Repack this project before printing.'
+      : 'The saved packing has not been verified. Inspect this file in PreForm before printing.');
   }
   const level = issues.some(issue => issue.level === 'error') ? 'error' : issues.length ? 'warning' : 'ok';
   const leading = issues.find(issue => issue.level === level) || issues[0];

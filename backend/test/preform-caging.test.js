@@ -12,11 +12,11 @@ const job = (sku, options = {}) => ({ sourceType: 'catalog', purpose: 'queued', 
   queueItemIds: [++sequence], instanceName: `${sku} instance ${sequence}`, ...options });
 
 function fixture({ fitsRoot = () => true, maximumCageChildren = Infinity, fillCapacity = Infinity,
-  moveExistingOnPack = false, mutateCage, labelFitFailure = () => false } = {}) {
+  moveExistingOnPack = false, mutateCage, labelFitFailure = () => false, refreshIds = false, mutateRefresh } = {}) {
   const scene = { id: 'fixture-scene', models: [], groups: [],
     build_volume: { dimensions_mm: { x: 165, y: 165, z: 300 } }, layer_count: 100 };
   const calls = [];
-  let modelId = 0, groupId = 0;
+  let modelId = 0, groupId = 0, refreshed = 0;
   function translate(model, delta) {
     for (const axis of axes) {
       model.position[axis] += delta[axis];
@@ -131,6 +131,20 @@ function fixture({ fitsRoot = () => true, maximumCageChildren = Infinity, fillCa
   }
   const service = createPreformCaging({ request,
     getScene: async id => { assert.equal(id, scene.id); return clone(scene); },
+    refreshScene: async id => {
+      assert.equal(id, scene.id);
+      calls.push({ path: 'refreshScene', sceneId: id });
+      refreshed += 1;
+      if (refreshIds) {
+        const models = new Map(scene.models.map(model => [model.id, `reopened-${refreshed}-${model.id}`]));
+        const groups = new Map(scene.groups.map(group => [group.id, `reopened-${refreshed}-${group.id}`]));
+        scene.id = `reopened-scene-${refreshed}`;
+        scene.models.forEach(model => { model.id = models.get(model.id); model.group_id = groups.get(model.group_id) || null; });
+        scene.groups.forEach(group => { group.id = groups.get(group.id); group.model_ids = group.model_ids.map(id => models.get(id)); });
+      }
+      if (mutateRefresh) mutateRefresh(scene);
+      return clone(scene);
+    },
     importModel: async (id, value) => {
       assert.equal(id, scene.id);
       calls.push({ path: 'importModel', job: clone(value) });
@@ -214,22 +228,23 @@ test('only flagged parts cage, with queued and overstock quantities kept in sepa
   assert.equal(f.service.selectionIds(result.buildJobs).length, 3);
 });
 
-test('mixed builds pack ordinary models before cage creation and select only cage roots in the final pass', async () => {
+test('mixed builds create cages, reopen their geometry, then pack ordinary models and cage roots in one pass', async () => {
   const f = fixture();
   const result = await f.pack([job('NORMAL'), job('NORMAL'), job('TINY', { requiresCage: true }), job('TINY', { requiresCage: true })]);
   const packs = f.calls.filter(call => call.path === '/v1/scene/model/auto-pack/');
-  assert.equal(packs.length, 2);
+  assert.equal(packs.length, 1);
   const ordinaryIds = result.buildJobs.filter(value => !value.requiresCage).map(value => value.modelId);
-  assert.deepEqual(packs[0].body.model_ids, ordinaryIds);
-  assert.deepEqual(packs[1].body.model_ids, f.scene.groups.map(group => group.id));
+  assert.deepEqual(packs[0].body.model_ids, [...ordinaryIds, ...f.scene.groups.map(group => group.id)]);
   const firstPack = f.calls.indexOf(packs[0]);
   const firstCageImport = f.calls.findIndex(call => call.path === 'importModel' && call.job.requiresCage);
-  assert(firstPack < firstCageImport, 'Normal packing must finish while no cages exist in the scene');
+  const refresh = f.calls.findIndex(call => call.path === 'refreshScene');
+  const cage = f.calls.findIndex(call => call.path === '/v1/scene/model/cage/');
+  assert(firstCageImport < cage && cage < refresh && refresh < firstPack);
   assert.equal(new Set(result.buildJobs.map(value => value.modelId)).size, 4);
   assert.equal(f.scene.models.length, 4);
 });
 
-test('ordinary overflow is removed before cages are imported and remains pending exactly once', async () => {
+test('ordinary overflow remains pending exactly once after the combined cage and ordinary packing pass', async () => {
   const f = fixture({ fitsRoot: ({ group, models }) => Boolean(group) || models[0].name === 'ordinary-fit' });
   const result = await f.pack([job('NORMAL', { instanceName: 'ordinary-fit' }), job('NORMAL', { instanceName: 'ordinary-overflow' }),
     job('TINY', { requiresCage: true }), job('TINY', { requiresCage: true })]);
@@ -241,21 +256,35 @@ test('ordinary overflow is removed before cages are imported and remains pending
   assert(!f.scene.models.some(model => model.name === 'ordinary-overflow'));
   const deletion = f.calls.findIndex(call => call.path === '/v1/scene/model/delete/');
   const firstCageImport = f.calls.findIndex(call => call.path === 'importModel' && call.job.requiresCage);
-  assert(deletion >= 0 && deletion < firstCageImport);
+  assert(firstCageImport >= 0 && deletion > firstCageImport);
 });
 
-test('ordinary top-ups into existing cages fail before imports while caged top-ups keep the old contents fixed', async () => {
+test('ordinary and caged top-ups preserve existing cages while packing all new units together', async () => {
   const f = fixture();
   await f.pack([job('TINY', { requiresCage: true }), job('TINY', { requiresCage: true })]);
-  const before = clone(f.scene), calls = f.calls.length;
-  await assert.rejects(f.pack([job('NORMAL'), job('TINY', { requiresCage: true })]), {
-    code: 'PREFORM_CAGE_PACKING_UNSUPPORTED', status: 409,
-  });
-  assert.equal(f.calls.length, calls, 'Unsupported packing never imports any trial parts');
-  assert.deepEqual(f.scene, before);
-  const result = await f.pack([job('TINY', { requiresCage: true })]);
-  assert.equal(result.buildJobs.length, 1);
+  const before = clone(f.scene);
+  const result = await f.pack([job('NORMAL'), job('TINY', { requiresCage: true })]);
+  assert.equal(result.buildJobs.length, 2);
   for (const model of before.models) assert.deepEqual(f.scene.models.find(value => value.id === model.id), model);
+});
+
+test('reopening remaps every new ordinary and cage member ID before selecting packing units', async () => {
+  const f = fixture({ refreshIds: true });
+  const result = await f.pack([job('NORMAL'), job('TINY', { requiresCage: true }), job('TINY', { requiresCage: true })]);
+  assert.equal(result.sceneId, f.scene.id);
+  assert.notEqual(result.sceneId, 'fixture-scene');
+  assert(result.buildJobs.every(value => value.modelId.startsWith('reopened-1-')));
+  assert(result.buildJobs.filter(value => value.requiresCage).every(value => value.cageModelId.startsWith('reopened-1-')));
+  const selected = f.calls.find(call => call.path === '/v1/scene/model/auto-pack/').body.model_ids;
+  assert(selected.every(id => id.startsWith('reopened-1-')));
+  assert.equal(selected.length, 2);
+});
+
+test('cage packing fails before import if the checkpoint reopening hook is unavailable', async () => {
+  const service = createPreformCaging({ getScene: async () => ({ models: [], groups: [] }) });
+  await assert.rejects(service.pack({ sceneId: 'unopened', jobs: [job('TINY', { requiresCage: true })], packingConfig }), {
+    code: 'PREFORM_CAGE_REFRESH_REQUIRED',
+  });
 });
 
 test('overflow removes cage roots and their ungrouped children without moving existing parts', async () => {
@@ -356,6 +385,21 @@ test('adaptive small-part fill stops at capacity and cleans all failed trial cag
   assert(f.calls.filter(call => call.path === 'importModel').length < 1000, 'Adaptive retries must stop once one part cannot fit');
 });
 
+test('adaptive fill remaps earlier accepted cages after every checkpoint reopening', async () => {
+  const f = fixture({ fillCapacity: 7, refreshIds: true });
+  f.addFixed(job('EXISTING', { fixtureMin: { x: -70, y: -50, z: 5 } }));
+  const result = await f.service.fillRemaining({ sceneId: f.scene.id,
+    job: job('FILL', { purpose: 'overstock', requiresCage: true, queueItemIds: [] }), packingConfig });
+  assert.equal(result.sceneId, f.scene.id);
+  assert.equal(result.buildJobs.length, 6);
+  assert(f.calls.filter(call => call.path === 'refreshScene').length > 1);
+  const currentModels = new Map(f.scene.models.map(model => [model.id, model]));
+  const currentGroups = new Map(f.scene.groups.map(group => [group.id, group]));
+  assert(result.buildJobs.every(value => currentModels.has(value.modelId)
+    && currentGroups.get(value.cageModelId)?.model_ids.includes(value.modelId)));
+  assert.equal(new Set(result.buildJobs.map(value => value.modelId)).size, 6);
+});
+
 test('a malformed native cage response cannot silently drop a recorded part', async () => {
   const f = fixture({ mutateCage: group => group.model_ids.pop() });
   await assert.rejects(f.pack([job('SMALL', { requiresCage: true }), job('SMALL', { requiresCage: true })]),
@@ -367,6 +411,19 @@ test('unexpected movement of a previously packed part stops the update', async (
   const f = fixture({ moveExistingOnPack: true });
   f.addFixed(job('EXISTING'));
   await assert.rejects(f.pack([job('SMALL', { requiresCage: true })]), /moved an existing part/i);
+});
+
+test('fixed parts tolerate observed FORM float precision but reject a real pose change after reopening', async () => {
+  for (const [drift, allowed] of [[0.00002, true], [0.001, false]]) {
+    const f = fixture({ refreshIds: true, mutateRefresh: scene => {
+      const fixed = scene.models.find(model => model.name === 'EXISTING');
+      fixed.orientation.y += drift;
+    } });
+    f.addFixed(job('EXISTING', { instanceName: 'EXISTING' }));
+    const requested = f.pack([job('SMALL', { requiresCage: true })]);
+    if (allowed) assert.equal((await requested).buildJobs.length, 1);
+    else await assert.rejects(requested, /moved an existing part/i);
+  }
 });
 
 test('fill requests stop at their explicit upper limit even if the API keeps reporting space', async () => {

@@ -5,9 +5,11 @@ const fetch = require('node-fetch');
 const { normalizeSku } = require('./pickListService');
 const { isPreformQueueItemEligible, isManualCadQueueItem } = require('./printQueueService');
 const { getBuildReadiness, projectError } = require('./preformProjects');
-const { createPreformCaging, cleanCageJob, assertPreformNormalPackingSupported } = require('./preformCaging');
+const { createPreformCaging, cleanCageJob } = require('./preformCaging');
 const { CAGE_POLICY } = require('./preformCagePolicy');
 const { reportPreformProgress, withPreformProgress } = require('./preformProgress');
+const { createPreformNativeValidation } = require('./preformNativeValidation');
+const { CAGE_FRAME_CLEARANCE_CHECK } = require('./preformPackingValidation');
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 const DRIVE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
@@ -1631,10 +1633,42 @@ const preformCaging = createPreformCaging({
   partitionPackResult: partitionPreformPackResult, partKey: getBuildPartKey,
   partLabel: getPreformJobLabel, lockMode: PREFORM_ROTATION_LOCK,
 });
+const preformNativeValidation = createPreformNativeValidation({ request: (...args) => preformRequest(...args) });
+const packingCheckpoints = new Map();
 
-async function packPreformJobs({ sceneId, jobs, packingConfig }) {
-  if (jobs.some(job => job.requiresCage)) return preformCaging.pack({ sceneId, jobs, packingConfig });
-  if (jobs.length) assertPreformNormalPackingSupported(await getPreformScene(sceneId), jobs);
+async function refreshPreformPackingScene({ sceneId, buildDir, createdSceneIds }) {
+  const folder = path.join(buildDir, '.packing-checkpoints');
+  fs.mkdirSync(folder, { recursive: true });
+  const file = path.join(folder, `${crypto.randomUUID()}.form`);
+  const checkpoints = [...(packingCheckpoints.get(sceneId) || []), file];
+  packingCheckpoints.set(sceneId, checkpoints);
+  await preformRequest('/v1/scene/save/?async=false', { scene_ids: [sceneId], project_name: 'Packing checkpoint', file });
+  const opened = await preformRequest('/v1/scene/open/?async=false', { file });
+  for (const entry of opened?.scenes || []) createdSceneIds.add(entry.scene_id);
+  if (opened?.scenes?.length !== 1 || !opened.scenes[0].scene_id) {
+    throw projectError('PreForm could not reopen the complete cage geometry for packing. No build was saved.', 502);
+  }
+  const nextId = opened.scenes[0].scene_id;
+  packingCheckpoints.set(nextId, checkpoints);
+  await preformRequest('/v1/scene/delete/', { scene_id: sceneId }, 'DELETE');
+  createdSceneIds.delete(sceneId);
+  packingCheckpoints.delete(sceneId);
+  return getPreformScene(nextId);
+}
+
+async function deletePreformPackingScene(sceneId) {
+  try { await preformRequest('/v1/scene/delete/', { scene_id: sceneId }, 'DELETE'); }
+  finally {
+    for (const file of packingCheckpoints.get(sceneId) || []) fs.rmSync(file, { force: true });
+    packingCheckpoints.delete(sceneId);
+  }
+}
+
+async function packPreformJobs({ sceneId, jobs, packingConfig, buildDir, createdSceneIds }) {
+  const hasCages = jobs.some(job => job.requiresCage)
+    || (jobs.length && (await getPreformScene(sceneId)).groups?.some(group => group.type === 'CAGE'));
+  if (hasCages) return preformCaging.pack({ sceneId, jobs, packingConfig,
+    refreshScene: id => refreshPreformPackingScene({ sceneId: id, buildDir, createdSceneIds }) });
   const imported = [];
   const formTemplates = new Map();
   reportPreformProgress({ stage: 'importing', completed: 0, total: jobs.length, unit: 'models' });
@@ -1831,10 +1865,42 @@ function validatePreformPackingIntegrity(scene, jobs) {
     checks: ['complete-model-list', 'inside-build-volume', 'no-coincident-identical-models'] };
 }
 
+async function validatePreformScenePacking({ sceneId, scene, jobs, packingConfig = getPreformPackingConfig() }) {
+  const validation = validatePreformPackingIntegrity(scene, jobs);
+  if (!(scene.groups || []).some(group => group.type === 'CAGE')) return validation;
+  reportPreformProgress({ stage: 'validating' });
+  const native = await preformNativeValidation.validateCages({ sceneId, scene, jobs, packingConfig });
+  return { ...validation, version: 2, cageCount: native.cageCount,
+    cageFrameValidation: native.cageFrameValidation,
+    checks: [...validation.checks, CAGE_FRAME_CLEARANCE_CHECK] };
+}
+
+function remapPreformJobs(scene, sourceJobs) {
+  const idsByName = new Map((scene.models || []).map(model => [model.name, model.id]));
+  const cageByModel = new Map((scene.groups || []).filter(group => group.type === 'CAGE')
+    .flatMap(group => group.model_ids.map(id => [id, group.id])));
+  const jobs = sourceJobs.map(({ modelId, cageModelId, ...job }) => {
+    const id = idsByName.get(job.instanceName);
+    return { ...job, modelId: id, ...(cageByModel.has(id) ? { cageModelId: cageByModel.get(id) } : {}) };
+  });
+  if (jobs.some(job => !job.modelId)) {
+    const error = projectError('The reopened parts could not be matched to their saved names. No changes were saved.', 502);
+    error.code = 'PREFORM_PACKING_INVALID';
+    throw error;
+  }
+  return jobs;
+}
+
+async function validateSavedPreformScene({ sceneId, build, packingConfig = getPreformPackingConfig() }) {
+  const scene = await getPreformScene(sceneId);
+  const jobs = remapPreformJobs(scene, build.jobs || []);
+  build.packingValidation = await validatePreformScenePacking({ sceneId, scene, jobs, packingConfig });
+}
+
 async function capturePreformBuildScene({ buildId, buildDir, sceneId, buildJobs, overflowJobs = [], packingConfig = getPreformPackingConfig() }) {
   reportPreformProgress({ stage: 'saving' });
   const scene = await getPreformScene(sceneId);
-  const packingValidation = validatePreformPackingIntegrity(scene, buildJobs);
+  const packingValidation = await validatePreformScenePacking({ sceneId, scene, jobs: buildJobs, packingConfig });
   const cages = preformCaging.describeCages(scene, buildJobs);
   const dimensions = scene?.build_volume?.dimensions_mm || { x: 165, y: 165, z: 300 };
   const heights = (scene?.models || []).map((model) => Number(model?.bounding_box?.max_corner?.z)).filter(Number.isFinite);
@@ -1908,9 +1974,10 @@ async function createPreformBuildFromJobGroup({
     wallSpacingMm: packingConfig.wallSpacingMm,
   });
 
-  const { buildJobs, overflowJobs } = await packPreformJobs({
-    sceneId: activeScene.sceneId, jobs, packingConfig,
+  const { buildJobs, overflowJobs, sceneId: refreshedId } = await packPreformJobs({
+    sceneId: activeScene.sceneId, jobs, packingConfig, buildDir, createdSceneIds,
   });
+  if (refreshedId) activeScene.sceneId = refreshedId;
   if (!buildJobs.length) {
     const error = new Error(`None of these parts fit in an empty build with ${packingConfig.modelSpacingMm} mm between parts, ${packingConfig.wallSpacingMm} mm from the walls and their saved orientations: ${jobs.map(getPreformJobLabel).join(', ')}.`);
     error.code = 'PREFORM_UNPLACEABLE_MODELS';
@@ -2045,7 +2112,7 @@ async function createPreformBuilds({ buildId, buildDir, parts }) {
     // Include partially imported scenes in cleanup when any step fails.
     for (const sceneId of createdSceneIds) {
       try {
-        await preformRequest('/v1/scene/delete/', { scene_id: sceneId }, 'DELETE');
+        await deletePreformPackingScene(sceneId);
       } catch (err) {
         console.warn('Failed to clean up the generated PreForm scene:', err.message);
       }
@@ -2373,11 +2440,11 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
     (opened?.scenes || []).forEach((scene) => createdSceneIds.add(scene.scene_id));
     if (opened?.scenes?.length !== builds.length) throw projectError('The saved project does not contain every expected build. No changes were saved.', 502);
     const sceneIds = opened.scenes.map((scene) => scene.scene_id);
-    const targetId = sceneIds[targetIndex];
+    let targetId = sceneIds[targetIndex];
     const scene = await getPreformScene(targetId);
     const modelNames = new Map((scene.models || []).map((model) => [model.name, model.id]));
     const groupsByModel = new Map((scene.models || []).map(model => [model.id, model.group_id]));
-    const originalJobs = (builds[targetIndex].jobs || []).map((job) => ({ ...job, modelId: modelNames.get(job.instanceName),
+    let originalJobs = (builds[targetIndex].jobs || []).map((job) => ({ ...job, modelId: modelNames.get(job.instanceName),
       ...(groupsByModel.get(modelNames.get(job.instanceName)) ? { cageModelId: groupsByModel.get(modelNames.get(job.instanceName)) } : {}) }));
     if (scene.models.length !== originalJobs.length || modelNames.size !== originalJobs.length || originalJobs.some((job) => !job.modelId)) {
       throw projectError('The saved parts could not be matched to the build contents. No changes were saved.', 502);
@@ -2430,7 +2497,7 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
       manifest.preformSceneSettings = scenePayload;
       manifest.preformPacking = { ...getPreformPackingConfig(), ...PREFORM_PACKING_POLICY, finalBuildCount: builds.length };
     } else if (operation === 'release') {
-      builds[targetIndex].packingValidation = validatePreformPackingIntegrity(scene, originalJobs);
+      builds[targetIndex].packingValidation = await validatePreformScenePacking({ sceneId: targetId, scene, jobs: originalJobs });
       if (!getBuildReadiness(builds[targetIndex]).eligible) {
         throw projectError('A build needs at least 90% height and 20% packing density before release; 30% density is ideal.');
       }
@@ -2453,24 +2520,33 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
       });
     } else if (operation === 'overstock' || operation === 'fill_queue') {
       const packingConfig = getPreformPackingConfig();
+      const refreshScene = id => refreshPreformPackingScene({ sceneId: id, buildDir: directory, createdSceneIds });
+      const acceptScene = id => { if (id) { targetId = id; sceneIds[targetIndex] = id; } };
       const partition = await packPreformJobs({
-        sceneId: targetId, jobs: additions, packingConfig,
+        sceneId: targetId, jobs: additions, packingConfig, buildDir: directory, createdSceneIds,
       });
+      acceptScene(partition.sceneId);
       let unfilled = [];
       if (fillAddition) {
         if (fillAddition.requiresCage) {
-          const filled = await preformCaging.fillRemaining({ sceneId: targetId, job: fillAddition, packingConfig });
+          const filled = await preformCaging.fillRemaining({ sceneId: targetId, job: fillAddition, packingConfig, refreshScene });
+          acceptScene(filled.sceneId);
           partition.buildJobs.push(...filled.buildJobs);
           cageFillLimitReached = filled.fillLimitReached;
           if (!filled.buildJobs.length) unfilled = [{ ...fillAddition, fillRemaining: true }];
         } else {
-          const seed = await packPreformJobs({ sceneId: targetId, jobs: [fillAddition], packingConfig });
+          const seed = await packPreformJobs({ sceneId: targetId, jobs: [fillAddition], packingConfig,
+            buildDir: directory, createdSceneIds });
+          acceptScene(seed.sceneId);
           if (seed.buildJobs.length) {
             partition.buildJobs.push(...await fillPreformRemainingSpace({ sceneId: targetId, job: seed.buildJobs[0], packingConfig }));
           } else unfilled = summarizeBuildJobs(seed.overflowJobs).map((part) => ({ ...part, fillRemaining: true }));
         }
       }
       if (!partition.buildJobs.length) throw projectError('None of the suggested parts fit. The saved build is unchanged; try different parts or quantities.');
+      const packedScene = await getPreformScene(targetId);
+      originalJobs = remapPreformJobs(packedScene, originalJobs);
+      partition.buildJobs = remapPreformJobs(packedScene, partition.buildJobs);
       addedCount = partition.buildJobs.length;
       notFitCount = partition.overflowJobs.length;
       acceptedParts = summarizeBuildJobs(partition.buildJobs);
@@ -2499,7 +2575,12 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
       }
     } else throw projectError('Unknown build operation.', 400);
 
-    builds.forEach((build, index) => { build.sceneIndex = index + 1; });
+    // Combined review/export files can also contain retained or previously
+    // released scenes. Check their actual geometry, not just the edited scene.
+    for (let index = 0; index < builds.length; index += 1) {
+      await validateSavedPreformScene({ sceneId: sceneIds[index], build: builds[index] });
+      builds[index].sceneIndex = index + 1;
+    }
     manifest.preformBuilds = builds;
     manifest.preformSceneCount = builds.length;
     manifest.preformBuildCount = builds.length;
@@ -2516,7 +2597,7 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
       createdBuildCount: Math.max(0, builds.length - originalBuildCount), cageFillLimitReached };
   } finally {
     for (const sceneId of createdSceneIds) {
-      try { await preformRequest('/v1/scene/delete/', { scene_id: sceneId }, 'DELETE'); }
+      try { await deletePreformPackingScene(sceneId); }
       catch (err) { console.warn('Could not clean up build editing scene:', err.message); }
     }
   }

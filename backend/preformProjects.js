@@ -3,6 +3,7 @@ const MIN_PACKING_DENSITY = 0.2;
 const IDEAL_PACKING_DENSITY = 0.3;
 const { syncPreformOverstockQueue } = require('./preformOverstockQueue');
 const { getPreformReviewStatus, makePreformReviewError } = require('./preformReviewStatus');
+const { hasPreformBuildCages, isPreformBuildPackingVerified } = require('./preformPackingValidation');
 
 function getBuildReadiness(build) {
   const heightRatio = Number(build.heightRatio) || 0;
@@ -212,9 +213,18 @@ function createPreformProjectStore(db) {
         }
         const now = new Date().toISOString();
         const revision = (existing?.revision || 0) + 1;
+        const previousReleasedScenes = new Map((existing?.manifest.preformBuilds || [])
+          .filter(build => build.releasedAt).map(build => [build.buildId, build.releasedAt]));
         for (const build of manifest.preformBuilds || []) {
           if (build.releasedAt && !getBuildReadiness(build).eligible) {
             throw projectError('Only complete builds meeting the height and density requirements can be released.');
+          }
+          const retainedRelease = previousReleasedScenes.get(build.buildId) === build.releasedAt;
+          if (build.releasedAt && !retainedRelease && hasPreformBuildCages(build)
+            && !isPreformBuildPackingVerified(build)) {
+            const error = projectError('Cage frame clearance must be verified before releasing this layout. Repack with the updated PreForm worker and review the build first.');
+            error.code = 'PREFORM_CAGE_CLEARANCE_UNVERIFIED';
+            throw error;
           }
         }
         const sourceItems = manifest.sourceQueueItems || [];
@@ -248,8 +258,11 @@ function createPreformProjectStore(db) {
         manifest.releasedQueueItemIds = [...new Set([...previouslyReleased, ...releasedNow])];
         const previousLayoutInvalid = existing?.reviewError?.layoutInvalid
           || existing?.reviewError?.code === 'PREFORM_PACKING_INVALID';
+        const freshCheckpoint = typeof manifest.preformFormFilePath === 'string'
+          && manifest.preformFormFilePath.trim().length > 0
+          && manifest.preformFormFilePath !== existing?.manifest.preformFormFilePath;
         const retainedReviewError = previousLayoutInvalid
-          && !(manifest.preformBuilds?.length && manifest.preformBuilds.every(build => build.packingValidation?.valid === true))
+          && !(freshCheckpoint && manifest.preformBuilds?.length && manifest.preformBuilds.every(isPreformBuildPackingVerified))
           ? existing.reviewError : null;
         const summary = { ...summarizeProject(manifest),
           reviewStatus: getPreformReviewStatus({ manifest, reviewError: retainedReviewError }) };
