@@ -20,6 +20,46 @@ const $ = (id) => document.getElementById(id);
 const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
 const percent = (value) => `${Math.round((Number(value) || 0) * 100)}%`;
 
+function getSavedBuildReviewStatus() {
+  const supplied = savedProject?.reviewStatus;
+  const recovery = buildRecovery?.projectId === savedProject?.id && buildRecovery.revision === savedProject?.revision ? buildRecovery : null;
+  if (supplied?.level === 'error') return supplied;
+  if (Number(recovery?.orientationRequiredCount) > 0) return {
+    level: 'warning', reviewOnly: true,
+    message: `${recovery.orientationRequiredCount} recovered ${recovery.orientationRequiredCount === 1 ? 'model needs' : 'models need'} orientation before regeneration. These parts are absent from the saved download.`,
+  };
+  if (Number(recovery?.readyCount) > 0) return { level: 'warning', reviewOnly: true,
+    message: 'Recovered models are still absent from the saved download. Regenerate builds to include them.' };
+  if (recovery?.error) return { level: 'warning', reviewOnly: true, message: recovery.error };
+  if (supplied?.level && supplied.level !== 'ok') return supplied;
+  if (savedProject?.hasIssues) return { level: 'warning', reviewOnly: true,
+    message: 'The saved build is incomplete. Missing models were left out.' };
+  return supplied || { level: 'warning', reviewOnly: true,
+    message: 'The saved layout has not been verified. Inspect it in PreForm before printing.' };
+}
+
+function renderBuildReviewWarning() {
+  const review = getSavedBuildReviewStatus();
+  const warning = review.level !== 'ok';
+  const banner = $('buildReviewWarning');
+  if (banner) {
+    banner.hidden = !savedProject || !warning;
+    banner.dataset.reviewLevel = review.level;
+    banner.textContent = warning ? `⚠ REVIEW ONLY — ${review.message} Downloads remain available for inspection; do not print until these issues are resolved and the layout checked.` : '';
+  }
+  const download = $('buildReviewDownload');
+  if (download) {
+    download.textContent = warning ? review.level === 'error' ? '⚠ Download failed build for review (.form)' : '⚠ Download incomplete / review only (.form)' : 'Download for review (.form)';
+    download.classList.toggle('print-queue-status-action--warning', warning);
+    download.title = warning ? review.message : '';
+  }
+  const released = $('buildExport');
+  if (released) {
+    released.textContent = warning ? '⚠ Download saved released builds for inspection (.form)' : 'Download released builds (.form)';
+    released.classList.toggle('print-queue-status-action--warning', warning);
+  }
+}
+
 // Match the SKU, field filters, and fuzzy search used in Part Explorer.
 function normalizeSearchText(value) {
   return String(value || '').trim().toUpperCase();
@@ -305,7 +345,7 @@ function renderBuildRecovery() {
 }
 
 async function refreshBuildRecovery(force = false) {
-  if (!savedProject?.hasIssues) { buildRecovery = null; renderBuildRecovery(); return; }
+  if (!savedProject?.hasIssues) { buildRecovery = null; renderBuildRecovery(); renderBuildReviewWarning(); return; }
   const projectId = savedProject.id;
   const revision = savedProject.revision;
   const sequence = ++buildRecoverySequence;
@@ -314,11 +354,13 @@ async function refreshBuildRecovery(force = false) {
     if (sequence !== buildRecoverySequence || savedProject?.id !== projectId || savedProject.revision !== revision) return;
     buildRecovery = data.revision === revision ? { ...data.recovery, projectId, revision }
       : { projectId, revision, error: 'This build changed in another session. Refresh to check the latest saved version.' };
+    if (data.revision === revision && data.reviewStatus) savedProject.reviewStatus = data.reviewStatus;
   } catch (err) {
     if (sequence !== buildRecoverySequence || savedProject?.id !== projectId || savedProject.revision !== revision) return;
     buildRecovery = { projectId, revision, error: 'Could not check model availability. Refresh to retry; saved builds remain available.' };
   }
   renderBuildRecovery();
+  renderBuildReviewWarning();
 }
 function setBuildBusy(value) {
   buildBusy = value;
@@ -328,7 +370,8 @@ function setBuildBusy(value) {
 function renderBuildControls() {
   const build = currentBuild();
   const editable = !!build && !build.releasedAt && !buildBusy;
-  $('buildRelease').disabled = !editable || !build.readiness.eligible;
+  const packingInvalid = savedProject?.reviewStatus?.issues?.some(issue => issue.code === 'PACKING_INVALID');
+  $('buildRelease').disabled = !editable || !build.readiness.eligible || packingInvalid;
   $('buildPackStock').disabled = !editable || !stockCart.length;
   $('buildFillQueue').disabled = !editable || !incomingQueue.some((item) => selectedIncoming?.has(Number(item.id)));
   $('buildStockSearch').disabled = !editable;
@@ -343,6 +386,7 @@ function renderBuildControls() {
 }
 function renderBuildProject() {
   const build = currentBuild();
+  renderBuildReviewWarning();
   $('buildReviewDownload').hidden = !savedProject?.reviewDownloadUrl;
   if (savedProject?.reviewDownloadUrl) $('buildReviewDownload').href = savedProject.reviewDownloadUrl;
   $('buildWorkspace').hidden = !build;
@@ -420,7 +464,9 @@ async function loadSavedBuild(projectId = null) {
     renderBuildProject();
     refreshBuildRecovery(true);
     await Promise.all([fetchIncomingJobs(), showBuildContents()]);
-    setBuildStatus('Saved build loaded. Open builds are held until you release them.');
+    const review = getSavedBuildReviewStatus();
+    setBuildStatus(review.level !== 'ok' ? `REVIEW ONLY — ${review.message}`
+      : 'Saved build loaded. Open builds are held until you release them.', review.level === 'ok' ? 'info' : review.level);
   } catch (err) { setBuildStatus(err.message, 'error'); }
   finally { setBuildBusy(false); }
 }
@@ -488,14 +534,19 @@ async function actOnBuild(operation, extra = {}) {
     refreshBuildRecovery(true);
     await showBuildContents();
     const partsLabel = (parts) => parts.map((part) => `${part.sku || part.title} × ${part.quantity}`).join(', ');
-    setBuildStatus(operation === 'overstock'
+    const review = getSavedBuildReviewStatus();
+    setBuildStatus(review.level !== 'ok' ? `REVIEW ONLY — ${review.message} The saved file remains available for inspection.` : operation === 'overstock'
       ? `Saved. Added ${partsLabel(data.acceptedParts || []) || data.addedCount} to the build and print list.${data.notFitParts?.length ? ` Did not fit and were left out: ${data.notFitParts.map((part) => part.fillRemaining ? `${part.sku} (no space remaining)` : partsLabel([part])).join(', ')}.` : ''}${data.cageFillLimitReached ? ' Added the limit of 1,000 caged parts in one attempt; use Fill again if you want to add more.' : ''}`
       : operation === 'fill_queue' ? `Saved. ${data.addedCount} parts added here.${data.createdBuildCount ? ` ${data.createdBuildCount} further builds saved for the remaining work.` : ''}${data.unavailableParts?.length ? ` Missing files were skipped: ${partsLabel(data.unavailableParts)}.` : ''}`
         : operation === 'repack' ? `All saved builds repacked, including released builds. Download the updated .form file for review. Queue stages are unchanged.${savedProject.hasIssues ? ' Missing model files remain listed below.' : ''}`
           : operation === 'rebuild' ? `Builds regenerated with the recovered models. Download the updated .form file. Released builds were kept.${savedProject.hasIssues ? ' Remaining missing models are listed above.' : ''}`
           : operation === 'release' ? 'Build released. The download contains all released scenes in one .form project; open builds remain held.'
-          : 'Saved build updated.', data.notFitCount ? 'info' : 'success');
+          : 'Saved build updated.', review.level !== 'ok' ? review.level : data.notFitCount ? 'info' : 'success');
   } catch (err) {
+    if (err.data?.project?.id === savedProject.id) savedProject = err.data.project;
+    else savedProject = { ...savedProject, reviewStatus: { level: 'error', reviewOnly: true,
+      message: `The last build update failed: ${err.message}` } };
+    renderBuildProject();
     setBuildStatus(err.message, 'error');
     if (err.data?.code === 'PRINT_ORIENTATION_REQUIRED') $('buildStatusActions').innerHTML = '<a class="print-queue-status-action" href="/print_config.html?walkthrough=urgent" target="_blank" rel="noopener">Orient flagged files, then retry</a>';
   } finally { setBuildBusy(false); }

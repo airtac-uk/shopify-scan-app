@@ -11,7 +11,8 @@ const { createPreformProjectRouter, savePreparedPreformProject } = require('../p
 const shop = 'shop-a.myshopify.com';
 const clone = value => JSON.parse(JSON.stringify(value));
 function fixture(t, { remote = true, failUpdate = false, failCommit = false, artifactError = false, released = false,
-  sheetRows = [], catalogItems = [], configureManifest = () => {} } = {}) {
+  sheetRows = [], catalogItems = [], configureManifest = () => {},
+  recovery = { entries: [], readyCount: 0, orientationRequiredCount: 0 }, pendingParts = [] } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'preform-route-'));
   const db = new Database(':memory:');
   t.after(() => { db.close(); fs.rmSync(directory, { recursive: true, force: true }); });
@@ -27,15 +28,17 @@ function fixture(t, { remote = true, failUpdate = false, failCommit = false, art
   const root = remote ? `preform-worker://${crypto.createHash('sha256').update(shop).digest('hex')}/sls-build-route` : directory;
   const files = { review: `${root}/all-scenes.form`, ready: `${root}/ready-scenes.form`, queued: `${root}/queued.stl`, overstock: `${root}/overstock.stl` };
   if (!remote) for (const file of Object.values(files)) fs.writeFileSync(file, 'saved model bytes');
-  const card = { id: 1, sku: 'A', quantity: 1, childItems: [], stageKey: 'needs_printed' };
+  const card = { id: 1, sku: 'A', sourceType: 'catalog', quantity: 1, childItems: [], stageKey: 'needs_printed' };
   const manifest = { buildId: 'sls-build-route', buildDir: root, preformFormFilePath: files.review,
     ...(released ? { exportFilePath: files.ready } : {}), ...(remote ? { execution: { mode: 'remote', protocol: 1 } } : {}),
     sourceQueueItems: [card], missingFiles: [], skippedCustomItems: [],
     preformBuilds: [{ buildId: 'scene-1', importedCount: 1, heightRatio: 0.95, massPackingDensity: 0.3,
+      packingValidation: { valid: true },
       parts: [{ sku: 'A', quantity: 1, queueItemIds: [1] }], previews: { queued: files.queued, overstock: files.overstock } }],
   };
   configureManifest(manifest);
-  const store = createPreformProjectStore(db), sent = [], updates = [], flags = [], acknowledgments = [], sheetReads = [];
+  const store = createPreformProjectStore(db), sent = [], updates = [], flags = [], acknowledgments = [], sheetReads = [],
+    orientationLookups = [], recoveryCalls = [], orientationRequests = new Map();
   let project = store.savePreformProjectRecord({ shop, id: manifest.buildId, manifest });
   const service = {
     isRemotePreformManifest: value => value.execution?.mode === 'remote',
@@ -45,7 +48,9 @@ function fixture(t, { remote = true, failUpdate = false, failCommit = false, art
       args.res.setHeader('Content-Type', args.filename.endsWith('.stl') ? 'model/stl' : 'application/octet-stream');
       args.res.end('remote bytes');
     },
-    getPrintQueueOrientationKeys: () => ['A'],
+    getPrintQueueOrientationKeys: require('../preformBuildService').getPrintQueueOrientationKeys,
+    getPendingPreformProjectParts: () => clone(pendingParts),
+    getPreformProjectRecoveryStatus: async args => { recoveryCalls.push(args); return clone(recovery); },
     updateSavedPreformProject: async args => {
       updates.push(args);
       if (failUpdate) throw Object.assign(new Error('Worker stopped'), { status: 503, workerJobId: 'pending-job', mayStillBeRunning: true });
@@ -65,8 +70,17 @@ function fixture(t, { remote = true, failUpdate = false, failCommit = false, art
     store: { ...store,
       ...(failCommit ? { savePreformProjectRecord: () => { throw new Error('Database commit failed'); } } : {}),
       getPrintQueueSettings: () => ({ driveFolderIds: ['model-folder'] }),
-      getPrintPartOrientationsForSkus: () => ({ A: { orientation: { x: 0, y: 0, z: 0 } } }),
-      flagPrintOrientationRequests: args => { flags.push(args); return args.requirements; },
+      getPrintPartOrientationsForSkus: ({ skus }) => {
+        orientationLookups.push([...skus]);
+        return { A: { orientation: { x: 0, y: 0, z: 0 } }, B: { orientation: { x: 0.2, y: 0, z: 0 } } };
+      },
+      flagPrintOrientationRequests: args => {
+        flags.push(args);
+        for (const entry of args.requirements) orientationRequests.set(`${args.shop}:${entry.sku}`, clone(entry));
+        return [...orientationRequests.values()];
+      },
+      getPrintOrientationRequest: ({ shop, sku }) => orientationRequests.get(`${shop}:${sku}`),
+      listPrintOrientationRequests: () => [...orientationRequests.values()],
     },
     resolveAuth: (req, res, options) => {
       if (!req.auth) { res.status(401).json({ success: false }); return null; }
@@ -93,7 +107,8 @@ function fixture(t, { remote = true, failUpdate = false, failCommit = false, art
     project = store.getPreformProject({ shop, id: project.id });
     return response;
   }
-  return { db, store, files, sent, updates, flags, acknowledgments, sheetReads, service, call, project: () => project };
+  return { db, store, files, sent, updates, flags, acknowledgments, sheetReads, service, call,
+    orientationLookups, recoveryCalls, project: () => project };
 }
 
 test('remote review and released exports dispatch authenticated tenant artifact handles without touching local files', async t => {
@@ -155,7 +170,9 @@ test('remote action errors leave database revisions, queue stages and reservatio
   assert.equal(result.data.mayStillBeRunning, true);
   assert.deepEqual(f.acknowledgments, []);
   assert.equal(f.updates[0].shop, shop);
-  assert.deepEqual(f.project(), before);
+  assert.deepEqual({ ...f.project(), reviewError: before.reviewError }, before);
+  assert.equal(f.project().reviewError.operation, 'release');
+  assert.equal(result.data.project.reviewStatus.level, 'error');
   assert.deepEqual(f.store.getPrintBuildReservations({ shop }), reservations);
   assert.equal(f.db.prepare('SELECT stageKey FROM print_queue_items').get().stageKey, 'needs_printed');
 });
@@ -304,7 +321,8 @@ for (const operation of ['repack', 'rebuild']) {
     assert.deepEqual(f.updates[0].settings.cageFlags, { A: true, B: false });
     assert.equal(f.updates[0].project.manifest.sourceQueueItems[0].requiresCage, true);
     assert.equal(f.updates[0].project.manifest.preformBuilds[0].jobs[2].requiresCage, true);
-    assert.deepEqual(f.project(), before, 'failed planning must not persist refreshed flags or geometry');
+    assert.deepEqual({ ...f.project(), reviewError: before.reviewError }, before,
+      'failed planning must not persist refreshed flags or geometry');
     assert.equal(f.sheetReads.length, 1);
   });
 }
@@ -339,4 +357,119 @@ test('review serialization includes cage metadata and a separate cage count', as
   assert.equal(response.data.project.builds[0].count, 1);
   assert.equal(response.data.project.builds[0].cageCount, 1);
   assert.deepEqual(response.data.project.builds[0].cages, [cage]);
+});
+
+const recoveredFile = { id: 'file-B', name: 'B.stl', modifiedTime: 'new-version' };
+const missingB = { sourceType: 'catalog', sku: 'B', quantity: 1, queueItemIds: [1] };
+const recoveryEntry = status => ({ sku: 'B', orientationKey: 'B', quantity: 1, status,
+  orientationStatus: status === 'orientation_required' ? 'missing' : 'current', driveFile: recoveredFile });
+
+test('recovery notices flag newly available unoriented files without repeatedly replacing their request', async t => {
+  const f = fixture(t, { pendingParts: [missingB],
+    recovery: { entries: [recoveryEntry('orientation_required')], orientationRequiredCount: 1, readyCount: 0 },
+    configureManifest(manifest) { manifest.missingFiles = [missingB]; },
+  });
+  const before = clone(f.project());
+  const first = await f.call('GET', '/api/preform-projects/:id/recovery');
+  await f.call('GET', '/api/preform-projects/:id/recovery');
+  assert.equal(f.flags.length, 1);
+  assert.deepEqual(f.flags[0].requirements, [{ sku: 'B', status: 'missing', driveFile: recoveredFile }]);
+  assert.equal(first.data.orientationRequired[0].sku, 'B');
+  assert.ok(first.data.reviewStatus.issues.some(issue => issue.code === 'ORIENTATION_REQUIRED'));
+  assert.deepEqual(f.project(), before);
+  assert.equal(f.updates.length, 0);
+});
+
+for (const operation of ['repack', 'rebuild']) {
+  test(`${operation} stops before packing when recovered models need orientation, keeping a warned review download`, async t => {
+    const f = fixture(t, { pendingParts: [missingB],
+      recovery: { entries: [recoveryEntry('orientation_required')], orientationRequiredCount: 1, readyCount: 0 },
+      configureManifest(manifest) { manifest.missingFiles = [missingB]; },
+    });
+    const before = clone(f.project());
+    const reservations = f.store.getPrintBuildReservations({ shop });
+    const result = await f.call('POST', '/api/preform-projects/:id/actions', { body: { operation } });
+    assert.equal(result.status, 409);
+    assert.equal(result.data.code, 'PRINT_ORIENTATION_REQUIRED');
+    assert.equal(f.updates.length, 0, 'no worker geometry operation starts');
+    assert.equal(f.flags[0].requirements[0].sku, 'B');
+    assert.equal(f.project().reviewError.code, 'PRINT_ORIENTATION_REQUIRED');
+    assert.equal(f.project().revision, before.revision);
+    assert.deepEqual(f.project().manifest, before.manifest);
+    assert.deepEqual(f.store.getPrintBuildReservations({ shop }), reservations);
+    assert.ok(result.data.project.reviewStatus.issues.some(issue => issue.code === 'ORIENTATION_REQUIRED'));
+    const review = await f.call('GET', '/api/preform-projects/:id/review');
+    assert.equal(review.status, 200);
+    assert.equal(review.headers['X-PreForm-Review-Status'], 'warning');
+    assert.equal(f.sent.at(-1).file, f.files.review);
+    assert.equal(f.sent.at(-1).filename, 'sls-build-route-WARNING-REVIEW-ONLY.form');
+  });
+}
+
+test('repack requests recovered ready models and loads their saved orientations rather than silently omitting them', async t => {
+  const f = fixture(t, { pendingParts: [missingB],
+    recovery: { entries: [recoveryEntry('ready')], readyCount: 1, orientationRequiredCount: 0 },
+    configureManifest(manifest) { manifest.missingFiles = [missingB]; },
+  });
+  const result = await f.call('POST', '/api/preform-projects/:id/actions', { body: { operation: 'repack' } });
+  assert.equal(result.status, 200);
+  assert.equal(f.updates[0].settings.recoverMissingParts, true);
+  assert.ok(f.orientationLookups.at(-1).includes('B'));
+  assert.deepEqual(f.updates[0].settings.partOrientations.B.orientation, { x: 0.2, y: 0, z: 0 });
+  assert.equal(f.updates[0].operation, 'repack');
+  assert.ok(result.data.reviewStatus.issues.some(issue => issue.code === 'MISSING_PARTS'),
+    'a worker response still omitting parts must retain its warning');
+});
+
+test('files that remain missing do not block repacking available models, but downloads retain warnings', async t => {
+  const f = fixture(t, { pendingParts: [missingB],
+    recovery: { entries: [{ ...missingB, status: 'missing' }], readyCount: 0, orientationRequiredCount: 0 },
+    configureManifest(manifest) { manifest.missingFiles = [missingB]; },
+  });
+  const result = await f.call('POST', '/api/preform-projects/:id/actions', { body: { operation: 'repack' } });
+  assert.equal(result.status, 200);
+  assert.equal(f.updates.length, 1);
+  assert.equal(f.updates[0].settings.recoverMissingParts, undefined);
+  assert.equal(result.data.reviewStatus.level, 'warning');
+  assert.ok(result.data.reviewStatus.issues.some(issue => issue.code === 'MISSING_PARTS'));
+});
+
+test('failed operations remain visible after refresh and on downloads until a successful saved update', async t => {
+  const f = fixture(t, { failUpdate: true });
+  const before = clone(f.project());
+  await f.call('POST', '/api/preform-projects/:id/actions', { body: { operation: 'repack' } });
+  const refreshed = await f.call('GET', '/api/preform-projects/:id');
+  assert.equal(refreshed.data.project.reviewStatus.level, 'error');
+  const review = await f.call('GET', '/api/preform-projects/:id/review');
+  assert.equal(review.headers['X-PreForm-Review-Status'], 'error');
+  assert.match(f.sent.at(-1).filename, /WARNING-REVIEW-ONLY\.form$/);
+  assert.deepEqual(f.project().manifest, before.manifest);
+  f.service.updateSavedPreformProject = async args => ({ manifest: clone(args.project.manifest),
+    repackedBuildCount: 1, workerRequest: { jobId: 'finished-job' } });
+  const success = await f.call('POST', '/api/preform-projects/:id/actions', { body: { operation: 'repack' } });
+  assert.equal(success.status, 200);
+  assert.equal(f.project().reviewError, null);
+  assert.equal(success.data.project.reviewStatus.level, 'ok');
+});
+
+test('proven invalid packing cannot be released while review and existing exports remain available with warning filenames', async t => {
+  const f = fixture(t, { released: true, configureManifest(manifest) {
+    manifest.preformBuilds[0].packingValidation = { valid: false };
+  } });
+  const result = await f.call('POST', '/api/preform-projects/:id/actions', { body: { operation: 'release', sceneKey: 'scene-1' } });
+  assert.equal(result.status, 409);
+  assert.equal(f.updates.length, 0);
+  const review = await f.call('GET', '/api/preform-projects/:id/review');
+  const exported = await f.call('GET', '/api/preform-projects/:id/export');
+  assert.equal(review.status, 200);
+  assert.equal(exported.status, 200);
+  assert.ok(f.sent.every(call => call.filename.endsWith('-WARNING-REVIEW-ONLY.form')));
+  assert.equal(exported.headers['X-PreForm-Review-Status'], 'error');
+});
+
+test('stale requests and invalid operations cannot mark a healthy saved project as failed', async t => {
+  const f = fixture(t);
+  assert.equal((await f.call('POST', '/api/preform-projects/:id/actions', { body: { operation: 'repack', revision: 0 } })).status, 409);
+  assert.equal((await f.call('POST', '/api/preform-projects/:id/actions', { body: { operation: 'unknown' } })).status, 400);
+  assert.equal(f.project().reviewError, null);
 });

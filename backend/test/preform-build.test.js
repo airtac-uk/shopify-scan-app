@@ -39,7 +39,7 @@ test('Default never falls back to Legacy when the current profile is unavailable
   assert.equal(f.calls.some((call) => call.path === '/v1/scene/create/'), false);
 });
 
-function fixture(t, { files = [file('A'), file('B')], capacity = 2, mutatePack, failPath, failDownload, failDriveLookup = false, rejectOrientation = null, rejectExport = null, materialSettings = null, modelBuffer = triangleStl, formModels = [{ name: 'A', orientation: { x: -64, y: 180, z: -63 }, scale: 1.25, texture: { pattern: 'rough', strength: .2 } }], env = {} } = {}) {
+function fixture(t, { files = [file('A'), file('B')], capacity = 2, mutatePack, failPath, failDownload, failDriveLookup = false, rejectOrientation = null, rejectExport = null, materialSettings = null, modelBuffer = triangleStl, formModels = [{ name: 'A', orientation: { x: -64, y: 180, z: -63 }, scale: 1.25, texture: { pattern: 'rough', strength: .2 } }], onOpenScene = () => {}, env = {} } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'preform-build-test-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const calls = [];
@@ -80,10 +80,13 @@ function fixture(t, { files = [file('A'), file('B')], capacity = 2, mutatePack, 
           const scene_id = `scene-${++sceneSequence}`;
           const models = entries.map((model) => ({
             visible: true, in_bounds: true, position: { x: 0, y: 0, z: 0 },
+            orientation: { x: 0, y: 0, z: 0 }, scale: 1,
             bounding_box: { min_corner: { x: 0, y: 0, z: 0 }, max_corner: { x: 20, y: 30, z: 10 } },
             ...clean(model), id: `model-${++modelSequence}`,
           }));
-          scenes.set(scene_id, { models });
+          const scene = { models };
+          onOpenScene(scene);
+          scenes.set(scene_id, scene);
           return { scene_id, new_model_ids: models.map((model) => model.id) };
         }) });
       }
@@ -120,7 +123,8 @@ function fixture(t, { files = [file('A'), file('B')], capacity = 2, mutatePack, 
         assert.equal('orientation' in body, false, 'orientation is not a v1 import field');
         assert.ok(fs.existsSync(body.file));
         const id = `model-${++modelSequence}`;
-        scene.models.push({ id, name: body.name, file: body.file, in_bounds: false });
+        scene.models.push({ id, name: body.name, file: body.file, in_bounds: false,
+          position: { x: 0, y: 0, z: 0 }, orientation: { x: 0, y: 0, z: 0 }, scale: 1 });
         return response({ new_models: [{ model_id: id }] });
       }
       case '/v1/scene/model/orient/':
@@ -143,12 +147,15 @@ function fixture(t, { files = [file('A'), file('B')], capacity = 2, mutatePack, 
         const selected = new Set(body.model_ids);
         const requested = scene.models.filter((model) => selected.has(model.id));
         const fixed = scene.models.filter((model) => !selected.has(model.id)).length;
-        requested.forEach((model, index) => { model.in_bounds = index < Math.max(0, capacity - fixed); });
+        requested.forEach((model, index) => {
+          model.in_bounds = index < Math.max(0, capacity - fixed);
+          model.position = { x: scene.models.indexOf(model) * 30, y: 0, z: 0 };
+        });
         const result = {
           packed_model_ids: requested.filter((model) => model.in_bounds).map((model) => model.id).reverse(),
           unpacked_model_ids: requested.filter((model) => !model.in_bounds).map((model) => model.id).reverse(),
         };
-        return response(mutatePack ? mutatePack(result) : result);
+        return response(mutatePack ? mutatePack(result, scene) : result);
       }
       case '/v1/scene/model/delete/':
         assert.equal(call.method, 'DELETE');
@@ -231,6 +238,104 @@ test('mixed quantities overflow into three complete builds, exactly once, with 4
   assert.equal(f.scenes.size, 0);
 });
 
+test('claimed packing success cannot save coincident identical models', async t => {
+  const f = fixture(t, { mutatePack: (result, scene) => {
+    scene.models.forEach(model => { model.position = { x: 10, y: 10, z: 10 }; });
+    return result;
+  } });
+  await assert.rejects(f.prepare([item('A', 2)]), error => {
+    assert.equal(error.code, 'PREFORM_PACKING_INVALID');
+    assert.match(error.message, /overlapping copies/);
+    assert.deepEqual(clean(error.packingValidation.skus), ['A']);
+    return true;
+  });
+  assert.equal(f.forms.length, 0, 'No failed layout becomes a FORM download');
+  assert.equal(f.scenes.size, 0, 'Temporary scenes are removed after failure');
+});
+
+test('packing validation allows shared bounds when actual model poses differ', async t => {
+  const native = file('A', { name: 'A.form' });
+  const f = fixture(t, { files: [native] });
+  const result = await f.prepare([item('A', 2)], { partOrientations: {} });
+  const models = f.forms[0];
+  assert.deepEqual(models[0].bounding_box, models[1].bounding_box);
+  assert.notDeepEqual(models[0].position, models[1].position);
+  assert.equal(result.manifest.preformBuilds[0].packingValidation.valid, true);
+  assert.equal(result.manifest.preformBuilds[0].packingValidation.modelCount, 2);
+});
+
+test('missing or invalid packed transforms cannot be presented as verified', async t => {
+  for (const position of [undefined, { x: null, y: 0, z: 0 }]) {
+    const f = fixture(t, { mutatePack: (result, scene) => {
+      scene.models[0].position = position; return result;
+    } });
+    await assert.rejects(f.prepare([item('A')]), { code: 'PREFORM_PACKING_INVALID' });
+    assert.equal(f.forms.length, 0);
+  }
+});
+
+test('a shared FORM output directory preserves successful checkpoints through repacks and failures', async t => {
+  const output = fs.mkdtempSync(path.join(os.tmpdir(), 'preform-output-'));
+  t.after(() => fs.rmSync(output, { recursive: true, force: true }));
+  let collide = false;
+  const f = fixture(t, { env: { PREFORM_OUTPUT_DIR: output }, mutatePack: (result, scene) => {
+    if (collide) scene.models.forEach(model => { model.position = { x: 0, y: 0, z: 0 }; });
+    return result;
+  } });
+  const initial = await f.prepare([item('A', 2)]);
+  const firstPath = initial.manifest.preformFormFilePath;
+  const firstBytes = fs.readFileSync(firstPath);
+  const repacked = await f.service.updateSavedPreformProject({
+    project: { id: initial.manifest.buildId, revision: 1, manifest: initial.manifest }, operation: 'repack', settings: f.settings,
+  });
+  const nextPath = repacked.manifest.preformFormFilePath;
+  assert.notEqual(nextPath, firstPath);
+  assert.ok(path.resolve(nextPath).startsWith(`${path.resolve(output)}${path.sep}`));
+  assert.deepEqual(fs.readFileSync(firstPath), firstBytes);
+  const nextBytes = fs.readFileSync(nextPath);
+  collide = true;
+  await assert.rejects(f.service.updateSavedPreformProject({
+    project: { id: initial.manifest.buildId, revision: 2, manifest: repacked.manifest }, operation: 'repack', settings: f.settings,
+  }), { code: 'PREFORM_PACKING_INVALID' });
+  assert.deepEqual(fs.readFileSync(firstPath), firstBytes);
+  assert.deepEqual(fs.readFileSync(nextPath), nextBytes);
+  assert.equal(f.forms.length, 2);
+});
+
+test('explicit recovery during Repack All includes newly available oriented parts', async t => {
+  const files = [file('A')];
+  const f = fixture(t, { files });
+  const items = [item('A'), item('B', 1, { id: 2 })];
+  const initial = await f.prepare(items);
+  initial.manifest.sourceQueueItems = items;
+  files.push(file('B'));
+  const recovered = await f.service.updateSavedPreformProject({
+    project: { id: initial.manifest.buildId, revision: 1, manifest: initial.manifest }, operation: 'repack',
+    settings: { recoverMissingParts: true, partOrientations: { ...f.settings.partOrientations, B: saved(files[1]) } },
+  });
+  assert.equal(recovered.manifest.missingFiles.length, 0);
+  assert.deepEqual(clean(recovered.manifest.parts.map(part => [part.sku, part.quantity])), [['A', 1], ['B', 1]]);
+  assert.equal(recovered.manifest.preformBuilds[0].packingValidation.valid, true);
+});
+
+test('the ordinary-only top-up path also rejects an existing cage before importing or replacing its saved FORM', async t => {
+  const f = fixture(t, { onOpenScene: scene => {
+    scene.groups = [{ id: 'existing-cage', type: 'CAGE', name: 'Existing cage', model_ids: [scene.models[0].id] }];
+    scene.models[0].group_id = 'existing-cage';
+  } });
+  const initial = await f.prepare([item('A')]);
+  const before = fs.readFileSync(initial.manifest.preformFormFilePath);
+  const start = f.calls.length;
+  await assert.rejects(f.service.updateSavedPreformProject({
+    project: { id: initial.manifest.buildId, revision: 1, manifest: initial.manifest },
+    operation: 'overstock', sceneKey: initial.manifest.preformBuilds[0].buildId,
+    parts: [{ sku: 'B', quantity: 1 }], settings: f.settings,
+  }), { code: 'PREFORM_CAGE_PACKING_UNSUPPORTED', status: 409 });
+  assert.equal(f.calls.slice(start).some(call => call.path === '/v1/scene/model/import/'), false);
+  assert.deepEqual(fs.readFileSync(initial.manifest.preformFormFilePath), before);
+  assert.equal(f.forms.length, 1);
+});
+
 test('a single build is exported as one project with one scene', async (t) => {
   const f = fixture(t);
   const result = await f.prepare([item('A')]);
@@ -240,6 +345,22 @@ test('a single build is exported as one project with one scene', async (t) => {
   assert.equal(exports.length, 1);
   assert.equal(exports[0].body.scene_ids.length, 1);
   assert.deepEqual(JSON.parse(fs.readFileSync(result.preform.formFilePath, 'utf8')).map((models) => models.length), [1]);
+  assert.equal(f.scenes.size, 0);
+});
+
+test('legacy whole-build caging configuration cannot cage ordinary parts during prepare or repack', async t => {
+  const f = fixture(t, { env: { PREFORM_PACK_AND_CAGE: '1' } });
+  const initial = await f.prepare([item('A', 2), item('B', 1, { id: 2 })]);
+  const repacked = await f.service.updateSavedPreformProject({
+    project: { id: initial.manifest.buildId, revision: 1, manifest: initial.manifest },
+    operation: 'repack', settings: f.settings,
+  });
+  assert.equal(f.calls.some(call => call.path === '/v1/scene/model/cage/'), false,
+    'Only selected CAGE-flagged parts can ever be sent to the cage endpoint');
+  assert.equal(initial.manifest.preformBuilds.reduce((sum, build) => sum + build.importedCount, 0), 3);
+  assert.equal(repacked.manifest.preformBuilds.reduce((sum, build) => sum + build.importedCount, 0), 3);
+  assert(initial.manifest.preformBuilds.every(build => build.cageCount === 0));
+  assert(repacked.manifest.preformBuilds.every(build => build.cageCount === 0));
   assert.equal(f.scenes.size, 0);
 });
 

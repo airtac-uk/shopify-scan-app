@@ -9,6 +9,15 @@ function cleanCageJob(job) {
   return source;
 }
 
+function assertPreformNormalPackingSupported(scene, jobs) {
+  if (jobs.some(job => !job.requiresCage) && (scene.groups || []).some(group => group.type === 'CAGE')) {
+    const error = new Error('PreForm cannot reliably add ordinary parts to a build that already contains cages. Put these parts into a new build. The saved build is unchanged.');
+    error.code = 'PREFORM_CAGE_PACKING_UNSUPPORTED';
+    error.status = 409;
+    throw error;
+  }
+}
+
 function createPreformCaging({ request, getScene, importModel, deleteModel,
   partitionPackResult, partKey, partLabel, lockMode }) {
   const label = (job) => job.sku || job.title || partLabel(job);
@@ -39,20 +48,43 @@ function createPreformCaging({ request, getScene, importModel, deleteModel,
   async function pack({ sceneId, jobs, packingConfig, maxPartsPerCage }) {
     if (!jobs.length) return { buildJobs: [], overflowJobs: [] };
     const before = await getScene(sceneId);
+    assertPreformNormalPackingSupported(before, jobs);
     const fixed = new Map((before.models || []).map(model => [model.id, fixedPose(model)]));
     const names = new Set([...(before.models || []), ...(before.groups || [])].map(model => model.name));
     const imported = [], templates = new Map();
-    for (const job of jobs) imported.push(await importModel(sceneId, cleanCageJob(job), templates));
+    const ordinary = [];
+    for (const job of jobs.filter(job => !job.requiresCage)) {
+      ordinary.push(await importModel(sceneId, cleanCageJob(job), templates));
+    }
+    const ordinaryOverflow = [];
+    let ordinaryFitted = [];
+    if (ordinary.length) {
+      // PreForm 3.66 can report normal models as packed while leaving them
+      // coincident when cages are present. Pack ordinary models first, before
+      // creating any new cages; the cage pass must then leave them fixed.
+      const result = await request('/v1/scene/model/auto-pack/?async=false', {
+        scene_id: sceneId, model_ids: ordinary.map(job => job.modelId),
+        model_spacing_mm: packingConfig.modelSpacingMm, distance_from_wall_mm: packingConfig.wallSpacingMm,
+        packing_mode: 'PACK_HEIGHT', seed: 42, on_pack_failure: 'PARK_OUTSIDE_BUILD_VOLUME',
+      });
+      const partition = partitionPackResult(result, ordinary);
+      ordinaryFitted = partition.buildJobs;
+      for (const job of partition.overflowJobs) {
+        await deleteModel(sceneId, job.modelId);
+        ordinaryOverflow.push(cleanCageJob(job));
+      }
+      const fittedIds = new Set(ordinaryFitted.map(job => job.modelId));
+      const packed = await getScene(sceneId);
+      for (const model of packed.models || []) if (fittedIds.has(model.id)) fixed.set(model.id, fixedPose(model));
+    }
+    for (const job of jobs.filter(job => job.requiresCage)) imported.push(await importModel(sceneId, cleanCageJob(job), templates));
     const scene = await getScene(sceneId);
     const dimensions = scene.build_volume?.dimensions_mm;
     const cohorts = new Map(), units = [];
     for (const job of imported) {
-      if (!job.requiresCage) units.push({ modelId: job.modelId, members: [job] });
-      else {
-        const key = partKey(job);
-        if (!cohorts.has(key)) cohorts.set(key, []);
-        cohorts.get(key).push(job);
-      }
+      const key = partKey(job);
+      if (!cohorts.has(key)) cohorts.set(key, []);
+      cohorts.get(key).push(job);
     }
     let sequence = 0;
     async function makeCages(cohort) {
@@ -122,7 +154,7 @@ function createPreformCaging({ request, getScene, importModel, deleteModel,
       packing_mode: 'PACK_HEIGHT', seed: 42, on_pack_failure: 'PARK_OUTSIDE_BUILD_VOLUME',
     });
     const partition = partitionPackResult(result, units);
-    const overflowJobs = [];
+    const overflowJobs = [...ordinaryOverflow];
     for (const unit of partition.overflowJobs) {
       if (unit.members[0].cageModelId) {
         // Removing a cage only ungroups its children. Remove those as well so
@@ -134,7 +166,7 @@ function createPreformCaging({ request, getScene, importModel, deleteModel,
         overflowJobs.push(cleanCageJob(job));
       }
     }
-    const fitted = partition.buildJobs.flatMap(unit => unit.members);
+    const fitted = [...ordinaryFitted, ...partition.buildJobs.flatMap(unit => unit.members)];
     const after = await getScene(sceneId);
     for (const model of after.models || []) {
       if (fixed.has(model.id) && fixed.get(model.id) !== fixedPose(model)) {
@@ -176,4 +208,4 @@ function createPreformCaging({ request, getScene, importModel, deleteModel,
   return { pack, fillRemaining, describeCages, selectionIds };
 }
 
-module.exports = { createPreformCaging, cleanCageJob };
+module.exports = { createPreformCaging, cleanCageJob, assertPreformNormalPackingSupported };

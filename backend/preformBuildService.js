@@ -5,7 +5,7 @@ const fetch = require('node-fetch');
 const { normalizeSku } = require('./pickListService');
 const { isPreformQueueItemEligible, isManualCadQueueItem } = require('./printQueueService');
 const { getBuildReadiness, projectError } = require('./preformProjects');
-const { createPreformCaging, cleanCageJob } = require('./preformCaging');
+const { createPreformCaging, cleanCageJob, assertPreformNormalPackingSupported } = require('./preformCaging');
 const { CAGE_POLICY } = require('./preformCagePolicy');
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
@@ -1585,7 +1585,12 @@ async function getPreformScene(sceneId) {
 
 async function savePreformProject({ buildId, buildDir, sceneIds }) {
   if (!sceneIds.length) throw new Error('Cannot export a PreForm project without any packed scenes.');
-  const formDir = path.resolve(process.env.PREFORM_OUTPUT_DIR || buildDir);
+  const outputRoot = String(process.env.PREFORM_OUTPUT_DIR || '').trim();
+  // A shared output directory must still keep every saved revision immutable.
+  // A failed later commit must never replace the earlier review download.
+  const formDir = outputRoot
+    ? path.join(path.resolve(outputRoot), sanitizeFilePart(buildId), path.basename(path.resolve(buildDir)))
+    : path.resolve(buildDir);
   fs.mkdirSync(formDir, { recursive: true });
   const formFilePath = path.join(formDir, `${buildId}.form`);
   preformLog('Saving all packed scenes in one PreForm project.', { buildId, sceneIds, formFilePath });
@@ -1595,35 +1600,6 @@ async function savePreformProject({ buildId, buildDir, sceneIds }) {
     file: formFilePath,
   });
   return formFilePath;
-}
-
-async function maybePackAndCagePreformScene({ buildId, sceneId, packingConfig }) {
-  if (String(process.env.PREFORM_PACK_AND_CAGE || '').trim() !== '1') {
-    return null;
-  }
-
-  preformLog('Running pack-and-cage.', {
-    buildId,
-    sceneId,
-    modelSpacingMm: packingConfig.modelSpacingMm,
-    distanceToCageMm: Number(process.env.PREFORM_CAGE_DISTANCE_MM || packingConfig.wallSpacingMm),
-  });
-  try {
-    return await preformRequest('/v1/scene/model/cage/', {
-      scene_id: sceneId,
-      cage_label: String(process.env.PREFORM_CAGE_LABEL || buildId).trim(),
-      generate_mesh_label: String(process.env.PREFORM_GENERATE_MESH_LABEL || '1').trim() !== '0',
-      bar_spacing_mm: Number(process.env.PREFORM_CAGE_BAR_SPACING_MM || 0),
-      bar_thickness_mm: Number(process.env.PREFORM_CAGE_BAR_THICKNESS_MM || 1),
-      bar_width_mm: Number(process.env.PREFORM_CAGE_BAR_WIDTH_MM || 1),
-      distance_to_cage_mm: Number(process.env.PREFORM_CAGE_DISTANCE_MM || packingConfig.wallSpacingMm),
-      enable_round_edges: String(process.env.PREFORM_CAGE_ROUND_EDGES || '').trim() === '1',
-      enable_square_bars: String(process.env.PREFORM_CAGE_SQUARE_BARS || '1').trim() !== '0',
-    });
-  } catch (err) {
-    err.code = err.code || 'PREFORM_PACK_AND_CAGE_FAILED';
-    throw err;
-  }
 }
 
 function partitionPreformPackResult(result, jobs) {
@@ -1653,6 +1629,7 @@ const preformCaging = createPreformCaging({
 
 async function packPreformJobs({ sceneId, jobs, packingConfig }) {
   if (jobs.some(job => job.requiresCage)) return preformCaging.pack({ sceneId, jobs, packingConfig });
+  if (jobs.length) assertPreformNormalPackingSupported(await getPreformScene(sceneId), jobs);
   const imported = [];
   const formTemplates = new Map();
   for (const job of jobs) imported.push(await importPreformModel(sceneId, cleanCageJob(job), formTemplates));
@@ -1790,8 +1767,64 @@ async function fillPreformRemainingSpace({ sceneId, job, packingConfig }) {
   }
 }
 
+function validatePreformPackingIntegrity(scene, jobs) {
+  const invalid = (message, details = {}) => {
+    const error = projectError(`${message} The layout was not saved as a valid packed build.`, 502);
+    error.code = 'PREFORM_PACKING_INVALID';
+    error.packingValidation = { valid: false, version: 1, ...details };
+    throw error;
+  };
+  const expected = new Map(jobs.map(job => [job.modelId, job]));
+  const models = scene?.models;
+  if (!Array.isArray(models) || expected.size !== jobs.length || models.length !== expected.size
+    || new Set(models.map(model => model.id)).size !== expected.size
+    || models.some(model => !expected.has(model.id) || model.in_bounds !== true)) {
+    invalid('PreForm did not return exactly the fitted models inside the build volume.', { modelCount: jobs.length });
+  }
+  const numericTree = value => {
+    if (typeof value === 'number') return Number.isFinite(value) ? Math.round(value * 1e6) / 1e6 : null;
+    if (Array.isArray(value)) {
+      const result = value.map(numericTree);
+      return result.length && result.every(item => item !== null) ? result : null;
+    }
+    if (value && typeof value === 'object') {
+      const keys = Object.keys(value).sort();
+      const result = Object.fromEntries(keys.map(key => [key, numericTree(value[key])]));
+      return keys.length && Object.values(result).every(item => item !== null) ? result : null;
+    }
+    return null;
+  };
+  const occupied = new Map();
+  for (const model of models) {
+    const job = expected.get(model.id);
+    const position = numericTree(model.position);
+    const orientation = numericTree(model.orientation);
+    const scale = numericTree(model.scale ?? 1);
+    if (!position || !['x', 'y', 'z'].every(axis => Number.isFinite(position[axis])) || !orientation || scale === null) {
+      invalid(`The packed position and orientation for ${getPreformJobLabel(job)} could not be checked.`,
+        { modelCount: models.length, skus: [job.sku || job.title] });
+    }
+    // Coincident bounding boxes alone are not a collision test for concave
+    // parts. Identical geometry at the same complete transform, however,
+    // represents copies sitting directly on one another even if in_bounds is
+    // true and the packer returned every ID in its successful result list.
+    const geometry = model.raw_mesh_hash || job.driveFileId || job.localPath || `${job.sourceType}:${job.sku || job.customFileUrl}`;
+    const key = JSON.stringify([geometry, position, orientation, scale]);
+    if (occupied.has(key)) {
+      const other = occupied.get(key);
+      const skus = [...new Set([other.sku || other.title, job.sku || job.title].filter(Boolean))];
+      invalid(`PreForm returned overlapping copies of ${skus.join(', ') || 'the same model'}.`,
+        { modelCount: models.length, skus, coincidentModelCount: 2 });
+    }
+    occupied.set(key, job);
+  }
+  return { valid: true, version: 1, modelCount: models.length, checkedAt: new Date().toISOString(),
+    checks: ['complete-model-list', 'inside-build-volume', 'no-coincident-identical-models'] };
+}
+
 async function capturePreformBuildScene({ buildId, buildDir, sceneId, buildJobs, overflowJobs = [], packingConfig = getPreformPackingConfig() }) {
   const scene = await getPreformScene(sceneId);
+  const packingValidation = validatePreformPackingIntegrity(scene, buildJobs);
   const cages = preformCaging.describeCages(scene, buildJobs);
   const dimensions = scene?.build_volume?.dimensions_mm || { x: 165, y: 165, z: 300 };
   const heights = (scene?.models || []).map((model) => Number(model?.bounding_box?.max_corner?.z)).filter(Number.isFinite);
@@ -1800,12 +1833,6 @@ async function capturePreformBuildScene({ buildId, buildDir, sceneId, buildJobs,
   // Cage bars are virtual group geometry and do not appear in model bounds.
   const buildHeightMm = cages.length ? Math.max(partHeightMm, layerHeightMm) : (heights.length ? partHeightMm : layerHeightMm);
   const metrics = { buildHeightMm, buildDimensions: dimensions, heightRatio: dimensions.z > 0 ? buildHeightMm / dimensions.z : 0 };
-  const expectedIds = new Set(buildJobs.map((job) => job.modelId));
-  if (!Array.isArray(scene?.models) || scene.models.length !== expectedIds.size
-    || new Set(scene.models.map((model) => model.id)).size !== expectedIds.size
-    || scene.models.some((model) => !expectedIds.has(model.id) || model.in_bounds !== true)) {
-    throw new Error('PreForm scene does not contain exactly the fitted parts inside the build volume. Build preparation stopped before saving.');
-  }
   const { previews, previewWarnings } = await exportPreformPreview(sceneId, buildId, buildDir, buildJobs);
   const materialVolumeMl = getSceneMaterialVolumeMl(scene);
   const modelInstanceCount = cages.length ? buildJobs.length : (getSceneModelCount(scene) || buildJobs.length);
@@ -1843,12 +1870,13 @@ async function capturePreformBuildScene({ buildId, buildDir, sceneId, buildJobs,
     ...metrics,
     previews,
     previewWarnings,
+    packingValidation,
     parts: summarizeBuildJobs(buildJobs),
   };
 }
 
 function isPreformPackFailure(err) {
-  return ['PREFORM_AUTO_PACK_FAILED', 'PREFORM_PACK_AND_CAGE_FAILED'].includes(String(err?.code || ''));
+  return String(err?.code || '') === 'PREFORM_AUTO_PACK_FAILED';
 }
 
 async function createPreformBuildFromJobGroup({
@@ -1878,7 +1906,6 @@ async function createPreformBuildFromJobGroup({
     error.code = 'PREFORM_UNPLACEABLE_MODELS';
     throw error;
   }
-  await maybePackAndCagePreformScene({ buildId, sceneId: activeScene.sceneId, packingConfig });
   return capturePreformBuildScene({
     buildId, buildDir, sceneId: activeScene.sceneId, buildJobs, overflowJobs, packingConfig,
   });
@@ -2274,7 +2301,7 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
   let fillAddition = null;
   let unavailableParts = [];
   let recoveredParts = [];
-  if (rebuilding) {
+  if (rebuilding || (repacking && settings.recoverMissingParts === true)) {
     const requested = getPendingPreformProjectParts(manifest);
     const resolved = await resolvePreformBuildParts(requested, settings, directory);
     manifest.missingFiles = resolved.missingFiles;
@@ -2382,6 +2409,7 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
       manifest.preformSceneSettings = scenePayload;
       manifest.preformPacking = { ...getPreformPackingConfig(), ...PREFORM_PACKING_POLICY, finalBuildCount: builds.length };
     } else if (operation === 'release') {
+      builds[targetIndex].packingValidation = validatePreformPackingIntegrity(scene, originalJobs);
       if (!getBuildReadiness(builds[targetIndex]).eligible) {
         throw projectError('A build needs at least 90% height and 20% packing density before release; 30% density is ideal.');
       }

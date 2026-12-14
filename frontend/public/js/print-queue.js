@@ -77,6 +77,59 @@ let activePreformRepackId = '';
 let activePreformOperation = '';
 let savedPreformProjects = [];
 let savedPreformRecoverySequence = 0;
+let currentPrintStatusActions = [];
+
+function getProjectReviewStatus(project) {
+  const supplied = project?.reviewStatus;
+  const recovery = project?.recovery;
+  if (supplied?.level === 'error') return supplied;
+  if (project?.reviewStatusVerificationError) return { level: 'warning', reviewOnly: true,
+    message: project.reviewStatusVerificationError };
+  if (Number(recovery?.orientationRequiredCount) > 0) return {
+    level: 'warning', reviewOnly: true,
+    message: `${recovery.orientationRequiredCount} recovered ${recovery.orientationRequiredCount === 1 ? 'model needs' : 'models need'} orientation before regeneration. The saved download does not include these parts.`,
+  };
+  if (Number(recovery?.readyCount) > 0) return {
+    level: 'warning', reviewOnly: true,
+    message: `${recovery.readyCount} recovered ${recovery.readyCount === 1 ? 'model is' : 'models are'} still missing from the saved download. Regenerate builds to include them.`,
+  };
+  if (project?.recoveryError) return { level: 'warning', reviewOnly: true, message: project.recoveryError };
+  if (supplied?.level && supplied.level !== 'ok') return supplied;
+  if (project?.hasIssues) return {
+    level: 'warning', reviewOnly: true,
+    message: 'The saved build is incomplete. Missing models were left out; download for inspection only.',
+  };
+  if (supplied) return supplied;
+  return { level: 'warning', reviewOnly: true,
+    message: 'The saved download has not been checked. Inspect it in PreForm before printing.' };
+}
+
+function normalizePreformStatusAction(action) {
+  const href = String(action?.href || '').trim();
+  const match = href.match(/^\/api\/preform-projects\/([^/?#]+)\/(review|export)(?:[?#]|$)/);
+  if (!match) {
+    if (/^\/api\/print-queue\/preform-builds\/[^/?#]+\/(?:form|zip)\/download(?:[?#]|$)/.test(href)) return {
+      ...action, warning: true, label: '⚠ Download saved build for inspection only',
+      title: 'This saved artifact has not been checked. Inspect its contents and layout in PreForm before printing.',
+    };
+    return action;
+  }
+  let projectId;
+  try { projectId = decodeURIComponent(match[1]); } catch (err) { return action; }
+  const project = savedPreformProjects.find(item => item.id === projectId);
+  const review = getProjectReviewStatus(project);
+  const warning = review.level !== 'ok';
+  return { ...action,
+    label: warning ? (review.level === 'error' ? '⚠ Download failed build for review (.form)' : '⚠ Download incomplete / review only (.form)')
+      : match[2] === 'export' ? 'Download released builds (.form)' : 'Download for review (.form)',
+    warning, title: warning ? review.message : '',
+  };
+}
+
+function renderQueueStatusActions() {
+  const actionsEl = document.getElementById('printQueueStatusActions');
+  if (actionsEl) actionsEl.innerHTML = mergeStatusActions(currentPrintStatusActions).map(renderStatusAction).filter(Boolean).join('');
+}
 
 function withQueueParam(pathname) {
   const url = new URL(pathname, window.location.origin);
@@ -140,8 +193,9 @@ function renderStatusAction(action) {
 
   return `
     <a
-      class="print-queue-status-action"
+      class="print-queue-status-action${action.warning ? ' print-queue-status-action--warning' : ''}"
       href="${escapeHtmlAttribute(href)}"
+      ${action.title ? `title="${escapeHtmlAttribute(action.title)}"` : ''}
       target="_blank"
       rel="noopener"
     >
@@ -158,10 +212,10 @@ function mergeStatusActions(actions = []) {
     const label = String(action?.label || '').trim();
     if (!href || !label) return;
 
-    const key = `${href}|${label}`;
+    const key = href;
     if (seen.has(key)) return;
     seen.add(key);
-    merged.push({ href, label });
+    merged.push(normalizePreformStatusAction({ ...action, href, label }));
   });
   return merged;
 }
@@ -173,11 +227,8 @@ function setStatus(message, type = 'info', actions = []) {
     el.dataset.type = type;
   }
 
-  const actionsEl = document.getElementById('printQueueStatusActions');
-  if (actionsEl) {
-    const normalizedActions = mergeStatusActions(Array.isArray(actions) ? actions : []);
-    actionsEl.innerHTML = normalizedActions.map(renderStatusAction).filter(Boolean).join('');
-  }
+  currentPrintStatusActions = Array.isArray(actions) ? actions : [];
+  renderQueueStatusActions();
 }
 
 function patchWebGlPrecisionFormat(context) {
@@ -1919,7 +1970,9 @@ function formatPreformBuildSummary(data) {
   const modelInstanceCount = Number(manifest.modelInstanceCount || 0);
   const issueInstructions = formatPreformIssueInstructions(missingFiles, skippedCustomItems);
   if (data.project) {
+    const review = getProjectReviewStatus(data.project);
     return [data.resumedPreparation ? 'Recovered the previous preparation. New queue changes remain available for the next build.' : '',
+      review.level !== 'ok' ? `REVIEW ONLY — ${review.message}` : '',
       `Saved ${data.project.builds.length} SLS ${data.project.builds.length === 1 ? 'build' : 'builds'} for review.`,
       'All parts are packed together, with saved X/Y tilt preserved and Z rotation free.',
       'Open builds are kept for later or topped up with queued work and selected overstock.',
@@ -2007,7 +2060,8 @@ async function preparePreformBuild() {
     }
     setStatus(
       formatPreformBuildSummary(data),
-      issueCount > 0 ? 'error' : 'success',
+      data.project ? (getProjectReviewStatus(data.project).level === 'ok' ? 'success' : getProjectReviewStatus(data.project).level)
+        : issueCount > 0 ? 'error' : 'success',
       downloadActions
     );
   } catch (err) {
@@ -2046,6 +2100,7 @@ async function repackSavedPreformProject(projectId, revision, operation = 'repac
       body: JSON.stringify({ operation, revision: Number(revision) }),
     });
     const data = await readJsonResponse(response, 'Could not repack the saved builds');
+    savedPreformProjects = [data.project, ...savedPreformProjects.filter(project => project.id !== data.project.id)];
     const actions = getPreformBuildDownloadActions({ downloads: {
       reviewForm: data.project.reviewDownloadUrl, review: data.project.reviewUrl,
       manifest: `/api/preform-projects/${encodeURIComponent(projectId)}/manifest`,
@@ -2054,13 +2109,22 @@ async function repackSavedPreformProject(projectId, revision, operation = 'repac
     activePreformRepackId = '';
     setLoading(false);
     await fetchPrintQueue({ silent: true, includeCatalog: false });
-    setStatus(operation === 'rebuild'
-      ? `Builds regenerated with the recovered models. Download the updated .form file. Released builds were kept.${data.project.hasIssues ? ' Other missing files still need attention.' : ''}`
-      : `Repacked all ${data.repackedBuildCount} saved ${data.repackedBuildCount === 1 ? 'build' : 'builds'}. Download the updated .form file for review. Queue stages are unchanged.${data.project.hasIssues ? ' Missing model files remain listed for reference.' : ''}`, 'success', actions);
+    const review = getProjectReviewStatus(data.project);
+    setStatus(review.level !== 'ok' ? `REVIEW ONLY — ${review.message} The saved file remains available for inspection.`
+      : operation === 'rebuild'
+        ? 'Builds regenerated with the recovered models. Download the updated .form file. Released builds were kept.'
+        : `Repacked all ${data.repackedBuildCount} saved ${data.repackedBuildCount === 1 ? 'build' : 'builds'}. Download the updated .form file for review. Queue stages are unchanged.`,
+    review.level === 'ok' ? 'success' : review.level, actions);
   } catch (err) {
+    const previous = savedPreformProjects.find(project => project.id === projectId);
+    const failedProject = err.data?.project || (previous && { ...previous,
+      reviewStatus: { level: 'error', reviewOnly: true, message: `${operation === 'rebuild' ? 'Regeneration' : 'Repacking'} failed: ${err.message}` },
+    });
+    if (failedProject) savedPreformProjects = [failedProject, ...savedPreformProjects.filter(project => project.id !== projectId)];
+    renderSavedPreformProjects();
     if (err.data?.code === 'PRINT_ORIENTATION_REQUIRED') {
       await fetchUrgentOrientations();
-      setStatus('Save the recovered models’ orientations, then regenerate builds.', 'error', [{ href: '/print_config.html?walkthrough=urgent', label: 'Orient flagged files' }]);
+      setStatus('Build update blocked: save the recovered models’ orientations, then regenerate builds. The saved download is incomplete and remains available for inspection only.', 'error', getOrientationRequiredActions(err.data.orientationRequired));
     } else setStatus(`${operation === 'rebuild' ? 'Regeneration' : 'Repacking'} failed: ${err.message}`, 'error');
   } finally {
     activePreformRepackId = '';
@@ -2399,6 +2463,11 @@ async function fetchSavedPreformProjects() {
     renderSavedPreformProjects();
     refreshSavedPreformRecovery();
   } catch (err) {
+    savedPreformProjects = savedPreformProjects.map(project => ({ ...project,
+      reviewStatusVerificationError: 'Could not check the saved build status. Download for inspection only and refresh before printing.',
+    }));
+    if (savedPreformProjects.length) renderSavedPreformProjects();
+    else renderQueueStatusActions();
     const list = document.getElementById('printQueueSavedBuildList');
     if (list && !list.innerHTML) {
       const panel = document.getElementById('printQueueSavedBuilds');
@@ -2417,21 +2486,27 @@ function renderSavedPreformProjects() {
     const builds = project.builds || [];
     const open = builds.filter((build) => build.state !== 'released').length;
     const recovery = project.recovery;
+    const review = getProjectReviewStatus(project);
+    const warning = review.level !== 'ok';
+    const orientationEntries = (recovery?.entries || []).filter(entry => entry.status === 'orientation_required' && entry.orientationKey);
     const notice = recovery?.readyCount ? `${recovery.readyCount} previously missing ${recovery.readyCount === 1 ? 'model is' : 'models are'} ready — regenerate builds to include them.${recovery.orientationRequiredCount ? ` ${recovery.orientationRequiredCount} other models need orientation first.` : ''}`
       : recovery?.orientationRequiredCount ? 'Missing files are now available. Save their orientations, then regenerate builds.'
         : project.recoveryError || '';
-    return `<article class="print-saved-build-row" data-recovery-ready="${Boolean(recovery?.readyCount)}">
+    return `<article class="print-saved-build-row" data-recovery-ready="${Boolean(recovery?.readyCount)}" data-review-level="${escapeHtmlAttribute(review.level)}">
       <div><strong>${escapeHtml(formatTimestamp(project.createdAt))}</strong>
         <p>${builds.length} builds · ${open} held · ${builds.length - open} released${project.hasIssues ? ' · missing files need attention' : ''}</p>
+        ${warning ? `<p class="print-project-review-warning" role="alert"><strong>⚠ REVIEW ONLY</strong> — ${escapeHtml(review.message)} Do not print this download until the issues are resolved and its layout checked.</p>` : ''}
         ${notice ? `<p class="print-build-recovery-notice" role="status">${escapeHtml(notice)}</p>` : ''}</div>
       <div class="print-build-release-actions">
-        <a class="print-queue-status-action" href="/api/preform-projects/${encodeURIComponent(project.id)}/review">Download for review (.form)</a>
+        <a class="print-queue-status-action${warning ? ' print-queue-status-action--warning' : ''}" href="/api/preform-projects/${encodeURIComponent(project.id)}/review">${warning ? review.level === 'error' ? '⚠ Download failed build for review (.form)' : '⚠ Download incomplete / review only (.form)' : 'Download for review (.form)'}</a>
         <a class="print-queue-status-action" href="/print_build.html?project=${encodeURIComponent(project.id)}">${recovery?.orientationRequiredCount ? 'Review recovered models / orient' : open ? 'Review / top up' : 'View released builds'}</a>
+        ${orientationEntries.map(entry => `<a class="print-queue-status-action" href="/print_config.html?orient=${encodeURIComponent(entry.orientationKey)}">Orient ${escapeHtml(entry.sku || entry.title || entry.orientationKey)}</a>`).join('')}
         ${recovery?.canRegenerate ? `<button type="button" class="print-queue-status-action" data-preform-rebuild-id="${escapeHtmlAttribute(project.id)}" data-preform-rebuild-revision="${project.revision}" ${printQueueLoading ? 'disabled' : ''}>${activePreformRepackId === project.id && activePreformOperation === 'rebuild' ? 'Regenerating…' : 'Regenerate builds'}</button>` : ''}
         ${builds.length ? `<button type="button" class="print-queue-status-action" data-preform-repack-id="${escapeHtmlAttribute(project.id)}" data-preform-repack-revision="${project.revision}" ${printQueueLoading ? 'disabled' : ''}>${activePreformRepackId === project.id && activePreformOperation === 'repack' ? 'Repacking…' : 'Repack all builds'}</button>` : ''}
       </div>
     </article>`;
   }).join('');
+  renderQueueStatusActions();
 }
 
 async function refreshSavedPreformRecovery() {
@@ -2441,6 +2516,7 @@ async function refreshSavedPreformRecovery() {
       const data = await readJsonResponse(await fetch(`/api/preform-projects/${encodeURIComponent(project.id)}/recovery`, { headers: { Accept: 'application/json' } }), 'Could not check recovered models');
       if (sequence !== savedPreformRecoverySequence) return;
       project.recovery = data.revision === project.revision ? data.recovery : null;
+      if (data.revision === project.revision && data.reviewStatus) project.reviewStatus = data.reviewStatus;
       project.recoveryError = data.revision === project.revision ? '' : 'Build changed — refresh the queue to check the latest version.';
     } catch (err) {
       if (sequence !== savedPreformRecoverySequence) return;

@@ -3488,6 +3488,12 @@ button.pick-verify-item-image:focus-visible:not(:disabled) {
   color: #ff7b72;
 }
 
+.print-queue-status[data-type="warning"] { color: #efbc68; }
+.print-project-review-warning { color: #ffbc83; font-weight: 700; line-height: 1.5; }
+.print-project-review-banner { grid-column: 1 / -1; border: 2px solid #ed9554; border-radius: 8px; padding: 13px 16px; background: rgba(151, 65, 18, .16); }
+.print-project-review-warning[data-review-level="error"], .print-saved-build-row[data-review-level="error"] .print-project-review-warning { color: #ffaaa3; }
+.print-queue-status-action--warning { border-color: #ed9554; color: #ffcc9f; background: rgba(151, 65, 18, .2); }
+
 .print-queue-stat {
   padding: 14px 16px;
 }
@@ -13014,6 +13020,9 @@ html.theme-light #printUrgentOrientationMessage[data-type="error"] { color: #a42
 .print-saved-build-row p { margin: 5px 0 0; font-size: 13px; }
 .print-saved-build-row .print-build-recovery-notice { color: #efbc68; font-weight: 600; }
 html.theme-light .print-saved-build-row .print-build-recovery-notice { color: #835400; }
+html.theme-light .print-queue-status[data-type="warning"], html.theme-light .print-project-review-warning { color: #8b4700; }
+html.theme-light .print-queue-status-action--warning { color: #7d3500; background: #fff0df; border-color: #bf6d26; }
+html.theme-light .print-project-review-warning[data-review-level="error"], html.theme-light .print-saved-build-row[data-review-level="error"] .print-project-review-warning { color: #9b2921; }
 #buildIssues[data-recovered="true"] { border-color: #d8a354; }
 .print-file-drop-hint { display: grid; gap: 8px; border: 1px dashed #53677d; border-radius: 8px; padding: 14px; margin-bottom: 12px; text-align: center; font-size: 13px; color: #aabed1; }
 .print-file-drop-hint button { margin: 0; width: 100%; font-size: 13px; }

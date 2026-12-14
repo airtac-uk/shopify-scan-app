@@ -76,9 +76,19 @@ Flagged parts still require their saved orientation; native FORM inputs use thei
 
 Hole size is estimated from the oriented bounding box: 35% of its middle dimension, rounded down to 0.1 mm and capped at 3 mm. This supports thin shims without making nearly closed walls from their thickness alone; it is a heuristic, not a containment proof for every irregular shape. An estimated opening below 0.5 mm requires review rather than automatically widening the holes. Batches normally stay below 80 mm per side and 128 parts per cage; large batches split, and native fit failures split further. A single part and its label must fit the build volume or preparation fails with its name.
 
-Only whole cage roots and uncaged parts enter final packing, with the usual 4 mm spacing and 5 mm wall margin. Cages retain X/Y rotation locks while Z rotation remains free. Quantities count the contained parts, not cage frames. Native FORM output retains every cage across scenes, reopening, repacking and top-ups. Browser STL previews omit cage bars; the review page lists cage labels and settings and explains that the complete frames are in the FORM file.
+Only CAGE-flagged parts are enclosed; the build itself is never caged. The obsolete `PREFORM_PACK_AND_CAGE` environment switch has no effect. Uncaged parts are packed together before cages are created; whole cage roots are then packed as individual units around those fixed parts, with the usual 4 mm spacing and 5 mm wall margin. This ordering avoids an observed PreFormServer 3.66 failure where a mixed selection reports ordinary copies as packed while leaving them coincident. Cages retain X/Y rotation locks while Z rotation remains free. Quantities count the contained parts, not cage frames. Native FORM output retains every cage across scenes, reopening and repacking. Browser STL previews omit cage bars; the review page lists cage labels and settings and explains that the complete frames are in the FORM file.
 
 Quantity-free overstock fill also creates cages and reduces batch sizes to fit the remaining space. It stops at 1,000 added parts per attempt and tells the operator if that limit is reached. Removing caged overstock removes its frame as well.
+
+Adding ordinary, uncaged parts to a scene that already contains cages is rejected: the same PreFormServer behavior can silently leave the new models unplaced. Put those parts into a new build. Caged top-ups remain supported. Existing saved parts are not silently rearranged during a top-up.
+
+## Review warnings and failed operations
+
+Newly available missing models must have current orientations before regeneration or repacking. Repack includes recovered, oriented models. Files that remain unavailable can still be left out, with an incomplete-build warning.
+
+Before saving a layout, the worker checks model counts, finite transforms, build bounds and coincident identical instances. These checks catch unplaced duplicate copies; they are not a full triangle-intersection proof for every pair of different shapes. Review the FORM file in PreForm before release. Failed operations retain the saved checkpoint and its review download. Missing, failed or unverified layouts have persistent warnings and `WARNING-REVIEW-ONLY` download filenames; a proven invalid layout cannot be released. Previously saved revisions remain immutable, including when a shared output directory is configured.
+
+Packing changes must be deployed to the worker as well as the main app. The worker's independent deployment lifecycle remains unchanged; finish active jobs before updating it.
 
 ## Verification
 

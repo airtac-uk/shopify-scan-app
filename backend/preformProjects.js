@@ -2,6 +2,7 @@ const FULL_HEIGHT_RATIO = 0.9;
 const MIN_PACKING_DENSITY = 0.2;
 const IDEAL_PACKING_DENSITY = 0.3;
 const { syncPreformOverstockQueue } = require('./preformOverstockQueue');
+const { getPreformReviewStatus, makePreformReviewError } = require('./preformReviewStatus');
 
 function getBuildReadiness(build) {
   const heightRatio = Number(build.heightRatio) || 0;
@@ -50,7 +51,8 @@ function summarizeProject(manifest) {
     readiness: getBuildReadiness(build),
     count: build.importedCount,
   }));
-  return { builds, hasIssues: Boolean(manifest.missingFiles?.length || manifest.skippedCustomItems?.length) };
+  return { builds, hasIssues: Boolean(manifest.missingFiles?.length || manifest.skippedCustomItems?.length),
+    reviewStatus: getPreformReviewStatus(manifest) };
 }
 
 function projectError(message, status = 409) {
@@ -77,9 +79,13 @@ function createPreformProjectStore(db) {
     );
     CREATE INDEX IF NOT EXISTS idx_preform_projects_shop_status ON preform_projects (shop, status, updatedAt);
   `);
+  if (!db.prepare('PRAGMA table_info(preform_projects)').all().some(column => column.name === 'reviewErrorJson')) {
+    db.prepare('ALTER TABLE preform_projects ADD COLUMN reviewErrorJson TEXT').run();
+  }
   const read = (shop, id) => {
     const row = db.prepare('SELECT * FROM preform_projects WHERE shop = ? AND id = ?').get(shop, id);
-    return row ? { id: row.id, revision: row.revision, createdAt: row.createdAt, updatedAt: row.updatedAt, manifest: JSON.parse(row.manifestJson) } : null;
+    return row ? { id: row.id, revision: row.revision, createdAt: row.createdAt, updatedAt: row.updatedAt,
+      manifest: JSON.parse(row.manifestJson), reviewError: row.reviewErrorJson ? JSON.parse(row.reviewErrorJson) : null } : null;
   };
   const getReservation = ({ shop, id }) => db.prepare('SELECT projectId FROM preform_project_items WHERE shop = ? AND queueItemId = ?').get(shop, Number(id)) || null;
   const guard = (args) => {
@@ -100,12 +106,29 @@ function createPreformProjectStore(db) {
         .map((row) => [row.queueItemId, { projectId: row.projectId }]));
     },
     listPreformProjects({ shop }) {
-      return db.prepare(`SELECT id, revision, createdAt, updatedAt, summaryJson FROM preform_projects
+      return db.prepare(`SELECT id, revision, createdAt, updatedAt, summaryJson, manifestJson, reviewErrorJson FROM preform_projects
         WHERE shop = ? AND (status != 'released' OR id IN (
           SELECT id FROM preform_projects WHERE shop = ? AND status = 'released' ORDER BY updatedAt DESC LIMIT 25
         )) ORDER BY status = 'released', updatedAt DESC`).all(shop, shop).map((row) => ({
           id: row.id, revision: row.revision, createdAt: row.createdAt, updatedAt: row.updatedAt, ...JSON.parse(row.summaryJson),
+          reviewStatus: getPreformReviewStatus({ manifest: JSON.parse(row.manifestJson),
+            reviewError: row.reviewErrorJson ? JSON.parse(row.reviewErrorJson) : null }),
         }));
+    },
+    recordPreformProjectFailure({ shop, id, expectedRevision, operation, error }) {
+      return db.transaction(() => {
+        const current = read(shop, id);
+        if (!current || current.revision !== Number(expectedRevision)) return null;
+        const reviewError = makePreformReviewError({ operation, error, revision: expectedRevision });
+        // A later failed attempt must not make an already invalid checkpoint
+        // look safe. Only a newly committed layout can clear that finding.
+        reviewError.layoutInvalid ||= current.reviewError?.layoutInvalid === true
+          || current.reviewError?.code === 'PREFORM_PACKING_INVALID';
+        db.prepare(`UPDATE preform_projects SET reviewErrorJson = ?
+          WHERE shop = ? AND id = ? AND revision = ?`)
+          .run(JSON.stringify(reviewError), shop, id, Number(expectedRevision));
+        return read(shop, id);
+      })();
     },
     savePreformProjectRecord({ shop, id, manifest, expectedRevision = null, createdBy = null }) {
       return db.transaction(() => {
@@ -149,13 +172,20 @@ function createPreformProjectStore(db) {
         // already released stay in their current production stage. Keep this
         // history across subsequent reviews, top-ups and repacks.
         manifest.releasedQueueItemIds = [...new Set([...previouslyReleased, ...releasedNow])];
-        const summary = summarizeProject(manifest);
+        const previousLayoutInvalid = existing?.reviewError?.layoutInvalid
+          || existing?.reviewError?.code === 'PREFORM_PACKING_INVALID';
+        const retainedReviewError = previousLayoutInvalid
+          && !(manifest.preformBuilds?.length && manifest.preformBuilds.every(build => build.packingValidation?.valid === true))
+          ? existing.reviewError : null;
+        const summary = { ...summarizeProject(manifest),
+          reviewStatus: getPreformReviewStatus({ manifest, reviewError: retainedReviewError }) };
         const status = !summary.hasIssues && summary.builds.length && summary.builds.every((build) => build.state === 'released') ? 'released' : 'open';
-        db.prepare(`INSERT INTO preform_projects (shop, id, revision, manifestJson, summaryJson, status, createdBy, createdAt, updatedAt)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        db.prepare(`INSERT INTO preform_projects (shop, id, revision, manifestJson, summaryJson, status, createdBy, createdAt, updatedAt, reviewErrorJson)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(shop, id) DO UPDATE SET revision = excluded.revision, manifestJson = excluded.manifestJson,
-            summaryJson = excluded.summaryJson, status = excluded.status, updatedAt = excluded.updatedAt`)
-          .run(shop, id, revision, JSON.stringify(manifest), JSON.stringify(summary), status, createdBy, existing?.createdAt || now, now);
+            summaryJson = excluded.summaryJson, status = excluded.status, updatedAt = excluded.updatedAt, reviewErrorJson = excluded.reviewErrorJson`)
+          .run(shop, id, revision, JSON.stringify(manifest), JSON.stringify(summary), status, createdBy, existing?.createdAt || now, now,
+            retainedReviewError ? JSON.stringify(retainedReviewError) : null);
         db.prepare('INSERT OR IGNORE INTO preform_project_artifacts (shop, buildId, projectId) VALUES (?, ?, ?)').run(shop, manifest.buildId, id);
         for (const queueItemId of releasedNow) {
           if (previouslyReleased.has(queueItemId)) continue;

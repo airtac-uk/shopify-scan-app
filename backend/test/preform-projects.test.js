@@ -40,13 +40,15 @@ function fixture(t, { capacity = 3, builds = [['A']], queueItems = [card(1)], fa
   fs.writeFileSync(modelFile, 'solid fixture\nendsolid fixture');
   const sceneModels = builds.map((skus, index) => skus.map((sku, n) => ({
     id: `original-${index}-${n}`, name: `${sku} ${n + 1}`, in_bounds: true,
-    position: { x: 5 + n, y: 7, z: 5 }, bounding_box: { max_corner: { z: skus.length >= 3 ? 280 : 120 } },
+    position: { x: 5 + n, y: 7, z: 5 }, orientation: { x: 0, y: 0, z: 0 }, scale: 1,
+    bounding_box: { max_corner: { z: skus.length >= 3 ? 280 : 120 } },
   })));
   const savedBuilds = sceneModels.map((models, index) => {
     const jobs = models.map((model, n) => ({ sourceType: 'catalog', sku: builds[index][n], title: builds[index][n],
       quantity: 1, instanceName: model.name, localPath: modelFile, orientation: pose,
       driveFileId: `file-${builds[index][n]}`, queueItemIds: [queueItems[Math.min(index, queueItems.length - 1)].id] }));
     return { buildId: `sls-build-test-${index + 1}`, importedCount: jobs.length, jobs,
+      packingValidation: { valid: true, version: 1, modelCount: jobs.length },
       parts: [...new Set(jobs.map((job) => job.sku))].map((sku) => ({ sku, purpose: 'queued', quantity: jobs.filter((job) => job.sku === sku).length, queueItemIds: jobs[0].queueItemIds })),
       buildHeightMm: models.length >= 3 ? 280 : 120, heightRatio: models.length >= 3 ? 280 / 300 : .4,
       massPackingDensity: models.length * .08, buildDensity: .4, buildDimensions: dimensions };
@@ -98,7 +100,8 @@ function fixture(t, { capacity = 3, builds = [['A']], queueItems = [card(1)], fa
           }
           case '/v1/scene/model/import/': {
             const model_id = `model-${++sequence}`;
-            scene.models.push({ id: model_id, name: body.name, in_bounds: false, position: { x: 30, y: 30, z: 10 }, bounding_box: { max_corner: { z: 280 } } });
+            scene.models.push({ id: model_id, name: body.name, in_bounds: false, scale: 1,
+              orientation: { x: 0, y: 0, z: 0 }, position: { x: 30, y: 30, z: 10 }, bounding_box: { max_corner: { z: 280 } } });
             return response({ new_models: [{ model_id }] });
           }
           case '/v1/scene/model/orient/':
@@ -133,7 +136,10 @@ function fixture(t, { capacity = 3, builds = [['A']], queueItems = [card(1)], fa
             const selected = body.model_ids || scene.models.map((model) => model.id);
             const fixed = scene.models.filter((model) => !selected.includes(model.id)).length;
             const requested = scene.models.filter((model) => selected.includes(model.id));
-            requested.forEach((model, index) => { model.in_bounds = index < Math.max(0, capacity - fixed); });
+            requested.forEach((model, index) => {
+              model.in_bounds = index < Math.max(0, capacity - fixed);
+              model.position = { x: 30 + scene.models.indexOf(model), y: 30, z: 10 };
+            });
             return response({ packed_model_ids: requested.filter((model) => model.in_bounds).map((model) => model.id), unpacked_model_ids: requested.filter((model) => !model.in_bounds).map((model) => model.id) });
           }
           case '/v1/scene/get/': return response(clone({ ...scene, build_volume: { dimensions_mm: dimensions },

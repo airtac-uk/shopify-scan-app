@@ -214,6 +214,50 @@ test('only flagged parts cage, with queued and overstock quantities kept in sepa
   assert.equal(f.service.selectionIds(result.buildJobs).length, 3);
 });
 
+test('mixed builds pack ordinary models before cage creation and select only cage roots in the final pass', async () => {
+  const f = fixture();
+  const result = await f.pack([job('NORMAL'), job('NORMAL'), job('TINY', { requiresCage: true }), job('TINY', { requiresCage: true })]);
+  const packs = f.calls.filter(call => call.path === '/v1/scene/model/auto-pack/');
+  assert.equal(packs.length, 2);
+  const ordinaryIds = result.buildJobs.filter(value => !value.requiresCage).map(value => value.modelId);
+  assert.deepEqual(packs[0].body.model_ids, ordinaryIds);
+  assert.deepEqual(packs[1].body.model_ids, f.scene.groups.map(group => group.id));
+  const firstPack = f.calls.indexOf(packs[0]);
+  const firstCageImport = f.calls.findIndex(call => call.path === 'importModel' && call.job.requiresCage);
+  assert(firstPack < firstCageImport, 'Normal packing must finish while no cages exist in the scene');
+  assert.equal(new Set(result.buildJobs.map(value => value.modelId)).size, 4);
+  assert.equal(f.scene.models.length, 4);
+});
+
+test('ordinary overflow is removed before cages are imported and remains pending exactly once', async () => {
+  const f = fixture({ fitsRoot: ({ group, models }) => Boolean(group) || models[0].name === 'ordinary-fit' });
+  const result = await f.pack([job('NORMAL', { instanceName: 'ordinary-fit' }), job('NORMAL', { instanceName: 'ordinary-overflow' }),
+    job('TINY', { requiresCage: true }), job('TINY', { requiresCage: true })]);
+  assert.equal(result.buildJobs.length, 3);
+  assert.equal(result.overflowJobs.length, 1);
+  assert.equal(result.overflowJobs[0].instanceName, 'ordinary-overflow');
+  assert.equal(result.overflowJobs[0].modelId, undefined);
+  assert.equal(f.scene.models.length, 3);
+  assert(!f.scene.models.some(model => model.name === 'ordinary-overflow'));
+  const deletion = f.calls.findIndex(call => call.path === '/v1/scene/model/delete/');
+  const firstCageImport = f.calls.findIndex(call => call.path === 'importModel' && call.job.requiresCage);
+  assert(deletion >= 0 && deletion < firstCageImport);
+});
+
+test('ordinary top-ups into existing cages fail before imports while caged top-ups keep the old contents fixed', async () => {
+  const f = fixture();
+  await f.pack([job('TINY', { requiresCage: true }), job('TINY', { requiresCage: true })]);
+  const before = clone(f.scene), calls = f.calls.length;
+  await assert.rejects(f.pack([job('NORMAL'), job('TINY', { requiresCage: true })]), {
+    code: 'PREFORM_CAGE_PACKING_UNSUPPORTED', status: 409,
+  });
+  assert.equal(f.calls.length, calls, 'Unsupported packing never imports any trial parts');
+  assert.deepEqual(f.scene, before);
+  const result = await f.pack([job('TINY', { requiresCage: true })]);
+  assert.equal(result.buildJobs.length, 1);
+  for (const model of before.models) assert.deepEqual(f.scene.models.find(value => value.id === model.id), model);
+});
+
 test('overflow removes cage roots and their ungrouped children without moving existing parts', async () => {
   const f = fixture({ fitsRoot: ({ group }) => !group });
   const fixed = f.addFixed(job('EXISTING', { fixtureMin: { x: -70, y: -50, z: 5 } }));

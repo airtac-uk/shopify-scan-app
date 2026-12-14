@@ -8,6 +8,7 @@ const crypto = require('crypto');
 const { ZipArchive } = require('archiver');
 const sessionsStore = require('./sessionsStore'); // your SQLite session store
 const { formatAwaitingPartsChat } = require('./awaitingPartsNotifications');
+const { getPreformReviewStatus, getPreformReviewFilename } = require('./preformReviewStatus');
 const { createOrderSummaryLoader, mergeOrderPageSummary } = require('./orderPageSummaryService');
 const orderSummaryLoader = createOrderSummaryLoader();
 const { shopifyClient } = require('./shopifyClient');
@@ -6272,10 +6273,15 @@ router.get('/api/print-queue/preform-builds/:buildId/:artifact/download', async 
     const saved = sessionsStore.getPreformProjectForArtifact({ shop: auth.shop, buildId });
     if (saved) {
       if (artifact === 'manifest') return res.json(saved.manifest);
-      return res.status(409).json({ success: false,
-        error: 'This project is held for review. Download released builds from its review page.',
-        reviewUrl: `/print_build.html?project=${encodeURIComponent(saved.id)}` });
+      if (artifact === 'form' || artifact === 'zip') {
+        return res.redirect(`/api/preform-projects/${encodeURIComponent(saved.id)}/review`);
+      }
+      return res.status(400).json({ success: false, error: 'Invalid PreForm build download' });
     }
+
+    const reviewStatus = getPreformReviewStatus(readPreformBuildManifest(buildId) || {});
+    res.setHeader('X-PreForm-Review-Status', reviewStatus.level);
+    res.setHeader('X-PreForm-Review-Only', String(reviewStatus.reviewOnly));
 
     if (artifact === 'zip') {
       const artifacts = getExistingPreformBuildArtifacts(buildId);
@@ -6286,7 +6292,7 @@ router.get('/api/print-queue/preform-builds/:buildId/:artifact/download', async 
         });
       }
 
-      const filename = `${artifacts[0].buildId}.zip`;
+      const filename = getPreformReviewFilename(`${artifacts[0].buildId}.zip`, reviewStatus);
       res.setHeader('Content-Type', 'application/zip');
       res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
 
@@ -6302,7 +6308,7 @@ router.get('/api/print-queue/preform-builds/:buildId/:artifact/download', async 
 
       archive.pipe(res);
       artifacts.forEach((artifactInfo) => {
-        archive.file(artifactInfo.filePath, { name: artifactInfo.filename });
+        archive.file(artifactInfo.filePath, { name: getPreformReviewFilename(artifactInfo.filename, reviewStatus) });
       });
       await archive.finalize();
       return;
@@ -6325,7 +6331,7 @@ router.get('/api/print-queue/preform-builds/:buildId/:artifact/download', async 
 
     const stats = fs.statSync(artifactInfo.filePath);
     res.setHeader('Content-Type', artifactInfo.contentType);
-    res.setHeader('Content-Disposition', `attachment; filename="${artifactInfo.filename}"`);
+    res.setHeader('Content-Disposition', `attachment; filename="${getPreformReviewFilename(artifactInfo.filename, reviewStatus)}"`);
     res.setHeader('Content-Length', String(stats.size));
 
     const stream = fs.createReadStream(artifactInfo.filePath);
