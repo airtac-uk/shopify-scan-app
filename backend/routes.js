@@ -7,6 +7,7 @@ const cookieParser = require('cookie-parser');
 const crypto = require('crypto');
 const { ZipArchive } = require('archiver');
 const sessionsStore = require('./sessionsStore'); // your SQLite session store
+const { formatAwaitingPartsChat } = require('./awaitingPartsNotifications');
 const { createOrderSummaryLoader, mergeOrderPageSummary } = require('./orderPageSummaryService');
 const orderSummaryLoader = createOrderSummaryLoader();
 const { shopifyClient } = require('./shopifyClient');
@@ -5118,16 +5119,12 @@ router.post('/api/awaiting-parts', async (req, res) => {
       try {
         await sendGoogleChatMessage(
           process.env.GCHAT_WEBHOOK_URL,
-          [
-            `⏳ Awaiting parts for order ${order.name}`,
-            `Reported by: ${staff}`,
-            '',
-            ...normalizedAwaitingPartsItems.map((item) =>
-              item.quantity > 1
-                ? `, ${item.sku} x${item.quantity}`
-                : `, ${item.sku}`
-            ),
-          ].join('\n')
+          formatAwaitingPartsChat({
+            orderNumber: order.name,
+            staff,
+            items: normalizedAwaitingPartsItems,
+            printQueueUpdate,
+          })
         );
       } catch (chatErr) {
         console.error('Google Chat notification failed:', chatErr);
