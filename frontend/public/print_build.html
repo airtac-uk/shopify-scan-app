@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SLS Builds</title>
-  <link rel="stylesheet" href="css/style.css?v=build-progress-20261214" />
+  <link rel="stylesheet" href="css/style.css?v=project-approval-20261214" />
   <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.164.1/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.164.1/examples/jsm/"}}</script>
   <script src="/js/theme-secret.js" defer></script>
 </head>
@@ -17,7 +17,7 @@
       <a class="pick-list-link" href="/putting_away.html">Part Explorer</a>
     </nav>
     <h1>SLS builds</h1>
-    <p>Prepare queued parts, review saved builds, top up, and release builds for printing.</p>
+    <p>Prepare queued parts, review and edit the downloaded FORM in PreForm, then approve your builds.</p>
   </header>
   <section class="print-queue-controls">
     <div class="print-build-selectors">
@@ -32,7 +32,11 @@
       <button id="buildRefresh" type="button">Refresh</button>
     </div>
     <p id="buildReviewWarning" class="print-project-review-warning print-project-review-banner" role="alert" hidden></p>
-    <p class="print-queue-muted">Review the saved project in PreForm. The download includes all scenes, including held builds.</p>
+    <p class="print-queue-muted">The FORM download includes every build. Review and make any changes in PreForm, then approve the project below.</p>
+    <div id="buildApprovalActions" class="print-build-approval" hidden>
+      <button id="buildApprove" class="print-build-approve" type="button" disabled>BUILDS APPROVED</button>
+      <p id="buildApprovalSummary" class="print-queue-muted" role="status" aria-live="polite">Once you are happy with the downloaded builds, mark them approved. Move jobs through the print queue yourself.</p>
+    </div>
     <p id="buildStatus" class="print-queue-status" role="status">Loading saved builds…</p>
     <div id="buildTaskProgress" class="preform-task-progress" hidden>
       <strong id="buildTaskProgressLabel" role="status" aria-live="polite"></strong>
@@ -59,7 +63,7 @@
   </section>
   <section id="buildIssues" class="print-queue-panel print-orientation-urgent" hidden>
     <h2 id="buildIssuesTitle">Missing files need attention</h2>
-    <p id="buildIssuesDescription">These files were left out. You can continue packing and release available builds; missing parts remain pending.</p>
+    <p id="buildIssuesDescription">These files were left out. Review the available builds in PreForm; missing parts remain pending.</p>
     <p id="buildRecoveryStatus" class="print-queue-muted" role="status"></p>
     <ul id="buildIssueList"></ul>
     <button id="buildRetry" type="button">Retry missing models and repack</button>
@@ -67,8 +71,8 @@
   <div id="buildWorkspace" hidden>
     <p id="buildPlanningSummary" class="print-queue-muted" role="status" aria-live="polite" hidden></p>
     <section class="print-build-metrics" aria-label="Build fullness">
-      <div class="print-queue-stat"><span>Build height</span><strong id="buildHeight">—</strong><small>Minimum 90%</small></div>
-      <div class="print-queue-stat"><span>Packing density</span><strong id="buildDensity">—</strong><small>Minimum 20% · ideal 30%</small></div>
+      <div class="print-queue-stat"><span>Build height</span><strong id="buildHeight">—</strong><small>Suggested target 90%</small></div>
+      <div class="print-queue-stat"><span>Packing density</span><strong id="buildDensity">—</strong><small>Suggested 20%+ · ideal 30%</small></div>
       <div class="print-queue-stat"><span>Parts</span><strong id="buildPartCount">—</strong><small id="buildPartSplit"></small></div>
       <div class="print-queue-stat"><span>Status</span><strong id="buildState">—</strong><small id="buildReadiness"></small></div>
     </section>
@@ -77,12 +81,7 @@
         <div class="print-queue-panel__head"><div><h2>Build contents</h2><p id="buildViewerHint">Download the .form file above to review in PreForm, or load the optional 3D view here.</p></div><button id="buildLoadView" type="button">Load 3D view</button><button id="buildResetView" type="button" hidden>Reset view</button></div>
         <p id="buildPreviewNotice" class="print-queue-status" data-type="info" role="status" hidden></p>
         <div id="buildViewerContainer" class="print-build-viewer" hidden><canvas id="buildCanvas" aria-label="Interactive 3D view of the packed build"></canvas><p id="buildViewerStatus" role="status"></p></div>
-        <div id="buildReleaseActions" class="print-build-release-actions">
-          <a class="print-queue-status-action" href="/print_queue.html">Leave saved for later</a>
-          <button id="buildRelease" type="button" disabled>Release this build</button>
-          <a id="buildExport" class="print-queue-status-action" hidden>Download released builds (.form)</a>
-        </div>
-        <p class="print-queue-muted">Only released builds enter the print project. Held builds remain saved. All released scenes are exported in one .form file.</p>
+        <p class="print-queue-muted">All builds are included in the FORM download. After approval, drag jobs through the print queue as work progresses.</p>
         <h3 id="buildPartsTitle">Parts in this build</h3>
         <div class="print-build-contents-scope" role="group" aria-label="Parts list scope">
           <button id="buildPartsThis" type="button" data-build-contents-scope="build" aria-pressed="true">This build</button>
@@ -112,6 +111,6 @@
 <script src="/js/auth-guard.js"></script>
 <script src="/js/employee-shell.js"></script>
 <script src="/js/preform-task-progress.js?v=cage-review-20261214-2"></script>
-<script src="/js/print-build.js?v=planning-batches-20261214"></script>
+<script src="/js/print-build.js?v=project-approval-20261214"></script>
 </body>
 </html>

@@ -35,7 +35,7 @@ function fixture(script, { cached = [], initialProject = project() } = {}) {
       history: { replaceState() {} }, localStorage: { getItem: () => JSON.stringify(cached), setItem() {} }, setTimeout() {} },
     fetch: async (url, options = {}) => {
       const pathname = new URL(url, 'http://review.fixture').pathname;
-      state.calls.push({ pathname, method: options.method || 'GET' });
+      state.calls.push({ pathname, method: options.method || 'GET', ...(options.body ? { body: JSON.parse(options.body) } : {}) });
       if (pathname.endsWith('/actions')) return state.actionError
         ? response({ success: false, ...state.actionError, project: state.project }, false)
         : response({ success: true, project: state.project, repackedBuildCount: 1 });
@@ -127,14 +127,20 @@ test('a partial review-page update is a warning rather than green success, while
   assert.equal(f.element('buildReviewDownload').textContent, 'Download for review (.form)');
 });
 
-test('a proven invalid layout cannot be released, while eligible partial-build warnings retain their normal release option', () => {
+test('manual project approval keeps saved-file warnings visible without imposing fullness or packing gates', () => {
   const f = fixture('print-build.js');
   f.setProject(project({ ...failure, issues: [{ code: 'PACKING_INVALID', message: 'Multiple parts occupy the same position.' }] }));
-  assert.equal(f.element('buildRelease').disabled, true);
+  assert.equal(f.element('buildApprove').disabled, false);
   assert.equal(f.element('buildReviewDownload').hidden, false);
   f.setProject({ ...project(warning), hasIssues: true, missingFiles: [{ sku: 'B' }] });
-  assert.equal(f.element('buildRelease').disabled, false);
+  assert.equal(f.element('buildApprove').disabled, false);
   assert.equal(f.element('buildReviewWarning').hidden, false);
+  const partial = project(); partial.builds[0].readiness = { eligible: false, heightRatio: .4, density: .1 };
+  f.setProject(partial);
+  assert.equal(f.element('buildApprove').disabled, false);
+  const html = fs.readFileSync(path.join(frontend, '../print_build.html'), 'utf8');
+  assert.match(html, /id="buildApprove"[^>]*>BUILDS APPROVED<\/button>/);
+  assert.doesNotMatch(html, /buildRelease|buildExport|Release this build|Download released builds/);
 });
 
 test('planned builds show compact printer batches while keeping absolute build numbers and saved states', () => {
@@ -148,13 +154,13 @@ test('planned builds show compact printer batches while keeping absolute build n
   }));
   f.setProject(initial);
   assert.equal(f.element('buildPlanningSummary').textContent, 'Printer batch 1 · build 1 of 4');
-  assert.match(f.element('buildSceneSelect').innerHTML, /Batch 1 · Build 2 · released/);
+  assert.match(f.element('buildSceneSelect').innerHTML, /Batch 1 · Build 2 · for review/);
   f.run("activeBuildKey = 'scene-5'; renderBuildProject();");
   assert.equal(f.element('buildPlanningSummary').hidden, false);
   assert.equal(f.element('buildPlanningSummary').textContent, 'Printer batch 2 · build 1 of 4 · 2 parts for waiting orders');
-  assert.match(f.element('buildSceneSelect').innerHTML, /Batch 2 · Build 5 · open · 70% height \/ 17% density/);
-  assert.equal(f.element('buildState').textContent, 'Open — saved');
-  assert.equal(f.element('buildRelease').disabled, true);
+  assert.match(f.element('buildSceneSelect').innerHTML, /Batch 2 · Build 5 · for review · 70% height \/ 17% density/);
+  assert.equal(f.element('buildState').textContent, 'Awaiting approval');
+  assert.equal(f.element('buildApprove').disabled, false);
 });
 
 test('legacy and invalid batch metadata keep existing labels and cannot inject batch markup', () => {
@@ -171,15 +177,65 @@ test('legacy and invalid batch metadata keep existing labels and cannot inject b
   assert.equal(f.element('buildPlanningSummary').textContent, '');
 });
 
-test('batch details do not hide failed-review warnings or enable invalid layouts for release', () => {
+test('batch details do not hide failed-review warnings when manual approval is available', () => {
   const f = fixture('print-build.js');
   const invalid = project({ ...failure, issues: [{ code: 'PACKING_INVALID', message: 'Invalid layout' }] });
   invalid.builds[0].planning = { batchIndex: 0, batchSize: 4, awaitingCount: 1 };
   f.setProject(invalid);
   assert.equal(f.element('buildPlanningSummary').textContent, 'Printer batch 1 · build 1 of 4 · 1 part for waiting orders');
   assert.equal(f.element('buildReviewWarning').hidden, false);
-  assert.equal(f.element('buildRelease').disabled, true);
+  assert.equal(f.element('buildApprove').disabled, false);
   assert.equal(f.element('buildReviewDownload').hidden, false);
   const html = fs.readFileSync(path.join(frontend, '../print_build.html'), 'utf8');
   assert.match(html, /id="buildPlanningSummary"[^>]*role="status"[^>]*aria-live="polite"/);
+});
+
+test('one approval records the whole project without exporting, packing or moving any queue stage', async () => {
+  const f = fixture('print-build.js');
+  const approved = project(); approved.approvedAt = '2026-12-14T18:45:00Z';
+  approved.builds.push({ ...clone(approved.builds[0]), key: 'scene-2', index: 2,
+    readiness: { eligible: false, heightRatio: .1, density: .05 } });
+  f.setProject({ ...approved, approvedAt: null });
+  f.state.project = approved;
+  f.run('buildTaskMonitor = { watch() { throw new Error("Approval must not create packing work"); } };');
+  await f.run('actOnBuild("approve")');
+  assert.equal(f.state.calls.length, 1);
+  assert.deepEqual(f.state.calls[0], { pathname: '/api/preform-projects/project-1/actions', method: 'POST',
+    body: { operation: 'approve', revision: 2 } });
+  assert.equal(f.element('buildApprove').disabled, true);
+  assert.equal(f.element('buildApprove').textContent, 'BUILDS APPROVED');
+  assert.equal(f.element('buildApprove').dataset.approved, 'true');
+  assert.equal(f.element('buildState').textContent, 'Approved');
+  assert.match(f.element('buildSceneSelect').innerHTML, /Build 1 · approved.*Build 2 · approved/);
+  assert.match(f.element('buildStatus').textContent, /Builds approved.*queue yourself.*stages are unchanged/);
+  assert.match(f.element('buildApprovalSummary').textContent, /Approved.*Move jobs/);
+  assert.ok(f.run('savedProject.builds.every(build => !build.releasedAt)'));
+  assert.equal(f.element('buildReviewDownload').href, href);
+});
+
+test('approval preserves saved-file warnings and an approval save failure does not invent a packing failure', async () => {
+  const initial = { ...project(warning), hasIssues: true, missingFiles: [{ sku: 'B' }] };
+  const f = fixture('print-build.js', { initialProject: initial }); f.setProject();
+  f.state.project = { ...initial, approvedAt: '2026-12-14T18:45:00Z' };
+  await f.run('actOnBuild("approve")');
+  assert.equal(f.element('buildApprove').disabled, true);
+  assert.equal(f.element('buildReviewWarning').hidden, false);
+  assert.match(f.element('buildStatus').textContent, /Builds approved.*Saved-file warning.*Missing models/);
+  assert.equal(f.element('buildStatus').dataset.type, 'warning');
+  assert.match(f.element('buildReviewDownload').textContent, /incomplete \/ review only/);
+  f.setProject(); f.state.actionError = { error: 'Another operator changed this project. Refresh and retry.' };
+  await f.run('actOnBuild("approve")');
+  assert.equal(f.element('buildStatus').dataset.type, 'error');
+  assert.doesNotMatch(f.element('buildReviewWarning').textContent, /last build update failed|Packing failed/);
+});
+
+test('approval respects active tasks and becomes available again when edited geometry clears its marker', async () => {
+  const f = fixture('print-build.js'); f.setProject({ ...project(), approvedAt: '2026-12-14T18:45:00Z' });
+  assert.equal(f.element('buildApprove').disabled, true);
+  f.setProject(project());
+  assert.equal(f.element('buildApprove').disabled, false);
+  f.run('buildTaskBusy = true; setBuildBusy(false);');
+  assert.equal(f.element('buildApprove').disabled, true);
+  await f.run('actOnBuild("approve")');
+  assert.equal(f.state.calls.length, 0);
 });

@@ -62,11 +62,10 @@ test('review return archives the layout, clears stale downloads and blocks furth
   assert.equal(f.state.calls.length, 1);
   assert.equal(JSON.parse(f.state.calls[0].options.body).operation, 'return_to_queue');
   assert.equal(f.element('buildRepack').disabled, true);
-  assert.equal(f.element('buildRelease').disabled, true);
+  assert.equal(f.element('buildApprove').disabled, true);
   assert.equal(f.element('buildReturnToQueue').hidden, true);
   assert.equal(f.element('buildTopUp').hidden, true);
-  assert.equal(f.element('buildReleaseActions').hidden, true);
-  assert.equal(f.element('buildExport').hidden, true);
+  assert.equal(f.element('buildApprovalActions').hidden, true);
   assert.equal(f.element('buildState').textContent, 'Redundant');
   assert.match(f.element('buildReviewWarning').textContent, /REDUNDANT BUILD — parts returned to queue.*Do not print/);
   assert.match(f.element('buildReviewDownload').textContent, /redundant build \(reference only\)/);

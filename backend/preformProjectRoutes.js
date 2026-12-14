@@ -32,9 +32,10 @@ function serializePreformProject(project, { recovery } = {}) {
   const manifest = project.manifest;
   return {
     id: project.id, revision: project.revision, createdAt: project.createdAt, updatedAt: project.updatedAt,
+    approvedAt: manifest.approvedAt || null,
     returnedToQueueAt: manifest.returnedToQueueAt || null,
     isRedundant: Boolean(manifest.returnedToQueueAt),
-    statusLabel: manifest.returnedToQueueAt ? 'Redundant — parts returned to queue' : null,
+    statusLabel: manifest.returnedToQueueAt ? 'Redundant — parts returned to queue' : manifest.approvedAt ? 'Builds approved' : null,
     canReturnToQueue: !manifest.returnedToQueueAt,
     reviewUrl: `/print_build.html?project=${encodeURIComponent(project.id)}`,
     reviewDownloadUrl: manifest.preformFormFilePath ? `/api/preform-projects/${encodeURIComponent(project.id)}/review` : null,
@@ -294,7 +295,7 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatal
       if (project.manifest.returnedToQueueAt) throw projectError('These parts were returned to the queue. Prepare a new build from Needs Printed.');
       if (Number(req.body?.revision) !== project.revision) throw projectError('This build changed in another session. Refresh it before trying again.');
       const operation = String(req.body?.operation || '');
-      if (req.body?.async === true && operation !== 'return_to_queue') {
+      if (req.body?.async === true && !['return_to_queue', 'approve'].includes(operation)) {
         if (!['repack', 'rebuild', 'overstock', 'fill_queue', 'remove_overstock', 'release'].includes(operation)) throw projectError('Unknown build operation.', 400);
         const input = projectActionInput(req.body, project.revision);
         if (PLANNING_OPERATIONS.has(operation)) {
@@ -317,6 +318,12 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatal
       lock = `${auth.shop}:${project.id}`;
       if (updating.has(lock)) { lock = null; throw projectError('This build is already being updated. Wait for it to finish.'); }
       updating.add(lock);
+      if (operation === 'approve') {
+        const updated = store.approvePreformProject({ shop: auth.shop, id: project.id,
+          expectedRevision: project.revision, userId: auth.userId });
+        recoveryChecks.delete(JSON.stringify([auth.shop, project.id]));
+        return res.json({ success: true, project: serializePreformProject(updated) });
+      }
       if (operation === 'return_to_queue') {
         const result = store.returnPreformProjectToQueue({ shop: auth.shop, id: project.id,
           expectedRevision: project.revision, userId: auth.userId });

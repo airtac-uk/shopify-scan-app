@@ -3338,40 +3338,51 @@ module.exports = {
   },
 
   updatePrintQueueItemStage({ shop, id, stageKey }) {
-    preformProjectStore.assertPrintQueueItemUnreserved({ shop, id });
-    const normalizedShop = String(shop || '').trim();
-    const normalizedId = Number(id);
-    const normalizedStageKey = String(stageKey || '').trim().toLowerCase();
-    if (!normalizedShop || !Number.isInteger(normalizedId) || normalizedId <= 0 || !normalizedStageKey) {
-      return null;
-    }
+    return db.transaction(() => {
+      preformProjectStore.assertPrintQueueItemStageMovable({ shop, id });
+      const normalizedShop = String(shop || '').trim();
+      const normalizedId = Number(id);
+      const normalizedStageKey = String(stageKey || '').trim().toLowerCase();
+      if (!normalizedShop || !Number.isInteger(normalizedId) || normalizedId <= 0 || !normalizedStageKey) {
+        return null;
+      }
+      const previous = db.prepare('SELECT stageKey FROM print_queue_items WHERE shop = ? AND id = ? AND removedAt IS NULL')
+        .get(normalizedShop, normalizedId);
+      const allocation = preformProjectStore.getPrintBuildReservation({ shop: normalizedShop, id: normalizedId });
 
-    const nowIso = new Date().toISOString();
-    const completedAt = normalizedStageKey === 'complete' ? nowIso : null;
-    const result = db.prepare(`
-      UPDATE print_queue_items
-      SET stageKey = ?,
-          updatedAt = ?,
-          completedAt = ?
-      WHERE shop = ?
-        AND id = ?
-        AND removedAt IS NULL
-    `).run(normalizedStageKey, nowIso, completedAt, normalizedShop, normalizedId);
+      const nowIso = new Date().toISOString();
+      const completedAt = normalizedStageKey === 'complete' ? nowIso : null;
+      const result = db.prepare(`
+        UPDATE print_queue_items
+        SET stageKey = ?,
+            updatedAt = ?,
+            completedAt = ?
+        WHERE shop = ?
+          AND id = ?
+          AND removedAt IS NULL
+      `).run(normalizedStageKey, nowIso, completedAt, normalizedShop, normalizedId);
 
-    if (Number(result?.changes || 0) === 0) {
-      return null;
-    }
+      if (Number(result?.changes || 0) === 0) {
+        return null;
+      }
+      // An explicit move back from production is a request to print this card
+      // again. Retire only its old approved allocation so a new build can use it.
+      if (allocation?.approved && normalizedStageKey === 'needs_printed' && previous?.stageKey !== 'needs_printed') {
+        db.prepare('DELETE FROM preform_project_items WHERE shop = ? AND queueItemId = ? AND projectId = ?')
+          .run(normalizedShop, normalizedId, allocation.projectId);
+      }
 
-    const row = db.prepare(`
-      SELECT *
-      FROM print_queue_items
-      WHERE shop = ?
-        AND id = ?
-        AND removedAt IS NULL
-      LIMIT 1
-    `).get(normalizedShop, normalizedId);
+      const row = db.prepare(`
+        SELECT *
+        FROM print_queue_items
+        WHERE shop = ?
+          AND id = ?
+          AND removedAt IS NULL
+        LIMIT 1
+      `).get(normalizedShop, normalizedId);
 
-    return buildPrintQueueItemRecord(row);
+      return buildPrintQueueItemRecord(row);
+    })();
   },
 
   updatePrintQueueItemQuantity({ shop, id, quantity }) {

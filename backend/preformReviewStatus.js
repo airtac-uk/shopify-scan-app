@@ -53,7 +53,7 @@ function getPreformReviewStatus(project, { recovery } = {}) {
   const leading = issues.find(issue => issue.level === level) || issues[0];
   return {
     level, reviewOnly: level !== 'ok', issues,
-    message: leading?.message || 'Saved layout checks passed. Review the build before release.',
+    message: leading?.message || 'Saved layout checks passed. Review the downloaded FORM in PreForm.',
   };
 }
 

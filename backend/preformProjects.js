@@ -48,13 +48,14 @@ function summarizeProject(manifest) {
   const builds = (manifest.preformBuilds || []).map((build, index) => ({
     key: build.buildId,
     index: index + 1,
-    state: manifest.returnedToQueueAt ? 'returned' : build.releasedAt ? 'released' : (getBuildReadiness(build).eligible ? 'ready' : 'open'),
+    state: manifest.returnedToQueueAt ? 'returned' : manifest.approvedAt ? 'approved'
+      : build.releasedAt ? 'released' : (getBuildReadiness(build).eligible ? 'ready' : 'open'),
     readiness: getBuildReadiness(build),
     count: build.importedCount,
   }));
-  return { builds, returnedToQueueAt: manifest.returnedToQueueAt || null,
+  return { builds, approvedAt: manifest.approvedAt || null, returnedToQueueAt: manifest.returnedToQueueAt || null,
     isRedundant: Boolean(manifest.returnedToQueueAt),
-    statusLabel: manifest.returnedToQueueAt ? 'Redundant — parts returned to queue' : null,
+    statusLabel: manifest.returnedToQueueAt ? 'Redundant — parts returned to queue' : manifest.approvedAt ? 'Builds approved' : null,
     hasIssues: Boolean(manifest.missingFiles?.length || manifest.skippedCustomItems?.length),
     reviewStatus: getPreformReviewStatus(manifest) };
 }
@@ -103,7 +104,15 @@ function createPreformProjectStore(db) {
     return row ? { id: row.id, revision: row.revision, createdAt: row.createdAt, updatedAt: row.updatedAt,
       manifest: JSON.parse(row.manifestJson), reviewError: row.reviewErrorJson ? JSON.parse(row.reviewErrorJson) : null } : null;
   };
-  const getReservation = ({ shop, id }) => db.prepare('SELECT projectId FROM preform_project_items WHERE shop = ? AND queueItemId = ?').get(shop, Number(id)) || null;
+  const getReservation = ({ shop, id }) => {
+    const row = db.prepare(`SELECT i.projectId, p.manifestJson FROM preform_project_items i
+      JOIN preform_projects p ON p.shop = i.shop AND p.id = i.projectId
+      WHERE i.shop = ? AND i.queueItemId = ?`).get(shop, Number(id));
+    if (!row) return null;
+    const manifest = JSON.parse(row.manifestJson);
+    return { projectId: row.projectId,
+      ...(manifest.approvedAt || manifest.approvedQueueItemIds?.includes(Number(id)) ? { approved: true } : {}) };
+  };
   const guard = (args) => {
     const reservation = getReservation(args);
     if (reservation) throw projectError(`This queue card is saved in build ${reservation.projectId}. Review that build before changing the card.`);
@@ -117,19 +126,73 @@ function createPreformProjectStore(db) {
     },
     getPrintBuildReservation: getReservation,
     assertPrintQueueItemUnreserved: guard,
+    assertPrintQueueItemStageMovable(args) {
+      if (!getReservation(args)?.approved) guard(args);
+    },
     getPrintBuildReservations({ shop }) {
-      return Object.fromEntries(db.prepare('SELECT queueItemId, projectId FROM preform_project_items WHERE shop = ?').all(shop)
-        .map((row) => [row.queueItemId, { projectId: row.projectId }]));
+      const rows = db.prepare('SELECT queueItemId, projectId FROM preform_project_items WHERE shop = ?').all(shop);
+      const approvals = new Map([...new Set(rows.map(row => row.projectId))].map(id => {
+        const project = read(shop, id);
+        return [id, { approved: Boolean(project?.manifest.approvedAt),
+          ids: new Set(project?.manifest.approvedQueueItemIds || []) }];
+      }));
+      return Object.fromEntries(rows.map(row => [row.queueItemId, { projectId: row.projectId,
+        ...(approvals.get(row.projectId)?.approved || approvals.get(row.projectId)?.ids.has(row.queueItemId)
+          ? { approved: true } : {}) }]));
     },
     listPreformProjects({ shop }) {
       return db.prepare(`SELECT id, revision, createdAt, updatedAt, summaryJson, manifestJson, reviewErrorJson FROM preform_projects
-        WHERE shop = ? AND status != 'returned' AND (status != 'released' OR id IN (
-          SELECT id FROM preform_projects WHERE shop = ? AND status = 'released' ORDER BY updatedAt DESC LIMIT 25
-        )) ORDER BY status = 'released', updatedAt DESC`).all(shop, shop).map((row) => ({
+        WHERE shop = ? AND status != 'returned' AND (status NOT IN ('released', 'approved') OR id IN (
+          SELECT id FROM preform_projects WHERE shop = ? AND status IN ('released', 'approved') ORDER BY updatedAt DESC LIMIT 25
+        )) ORDER BY status IN ('released', 'approved'), updatedAt DESC`).all(shop, shop).map((row) => ({
           id: row.id, revision: row.revision, createdAt: row.createdAt, updatedAt: row.updatedAt, ...JSON.parse(row.summaryJson),
           reviewStatus: getPreformReviewStatus({ manifest: JSON.parse(row.manifestJson),
             reviewError: row.reviewErrorJson ? JSON.parse(row.reviewErrorJson) : null }),
         }));
+    },
+    approvePreformProject({ shop, id, expectedRevision, userId }) {
+      return db.transaction(() => {
+        const project = read(shop, id);
+        if (!project) throw projectError('Saved build project not found.', 404);
+        if (project.revision !== Number(expectedRevision)) {
+          throw projectError('This saved build changed in another session. Refresh it before trying again.');
+        }
+        if (project.manifest.returnedToQueueAt) throw projectError('These builds are redundant because their parts were returned to the queue.');
+        if (!project.manifest.preformBuilds?.length || !project.manifest.preformFormFilePath) {
+          throw projectError('Prepare and download a saved build project before approving it.');
+        }
+        if (project.manifest.approvedAt) return project;
+        const now = new Date().toISOString();
+        const manifest = { ...project.manifest, approvedAt: now,
+          approvedBy: userId == null ? null : String(userId) };
+        const previouslyManaged = new Set((project.manifest.approvedQueueItemIds || []).map(Number));
+        const ids = getProjectQueueItemIds(manifest);
+        manifest.approvedQueueItemIds = [...new Set([...previouslyManaged, ...ids])];
+        // Approval unlocks manual stage movement without returning allocated
+        // work to the candidate pool. Never reclaim a card explicitly queued
+        // for a later print after an earlier approval.
+        for (const queueItemId of ids) {
+          if (previouslyManaged.has(queueItemId)) continue;
+          const row = db.prepare('SELECT stageKey, removedAt FROM print_queue_items WHERE shop = ? AND id = ?').get(shop, queueItemId);
+          const reservation = getReservation({ shop, id: queueItemId });
+          if (row && !row.removedAt && row.stageKey === 'needs_printed' && !reservation) {
+            db.prepare('INSERT OR IGNORE INTO preform_project_items (shop, queueItemId, projectId) VALUES (?, ?, ?)').run(shop, queueItemId, id);
+          }
+        }
+        // Old per-scene release markers are superseded by this project-wide
+        // acknowledgement. The existing FORM and its warnings stay unchanged.
+        manifest.releasedQueueItemIds = [...new Set([
+          ...(manifest.releasedQueueItemIds || []), ...getReleasedQueueItemIds(project.manifest),
+        ])];
+        manifest.preformBuilds = manifest.preformBuilds.map(({ releasedAt, ...build }) => build);
+        manifest.exportFilePath = null;
+        const summary = { ...summarizeProject(manifest),
+          reviewStatus: getPreformReviewStatus({ manifest, reviewError: project.reviewError }) };
+        db.prepare(`UPDATE preform_projects SET revision = revision + 1, manifestJson = ?, summaryJson = ?,
+          status = 'approved', updatedAt = ? WHERE shop = ? AND id = ?`)
+          .run(JSON.stringify(manifest), JSON.stringify(summary), now, shop, id);
+        return read(shop, id);
+      })();
     },
     returnPreformProjectToQueue({ shop, id, expectedRevision, userId }) {
       return db.transaction(() => {
@@ -177,7 +240,7 @@ function createPreformProjectStore(db) {
         }
         const manifest = { ...project.manifest, returnedToQueueAt: now,
           returnedToQueueBy: userId == null ? null : String(userId),
-          returnedQueueItemIds: cards.map(card => card.id), exportFilePath: null };
+          returnedQueueItemIds: cards.map(card => card.id), exportFilePath: null, approvedAt: null, approvedBy: null };
         const summary = { ...summarizeProject(manifest), reviewStatus: getPreformReviewStatus({ manifest, reviewError: project.reviewError }) };
         db.prepare(`UPDATE preform_projects SET revision = revision + 1, manifestJson = ?, summaryJson = ?,
           status = 'returned', updatedAt = ? WHERE shop = ? AND id = ?`)
@@ -213,6 +276,17 @@ function createPreformProjectStore(db) {
         }
         const now = new Date().toISOString();
         const revision = (existing?.revision || 0) + 1;
+        if (existing) {
+          const sameLayout = manifest.preformFormFilePath === existing.manifest.preformFormFilePath;
+          manifest.approvedAt = sameLayout ? existing.manifest.approvedAt || null : null;
+          manifest.approvedBy = sameLayout ? existing.manifest.approvedBy || null : null;
+          // Only stored approval history can establish manually managed cards.
+          manifest.approvedQueueItemIds = existing.manifest.approvedQueueItemIds || [];
+        } else {
+          delete manifest.approvedAt;
+          delete manifest.approvedBy;
+          delete manifest.approvedQueueItemIds;
+        }
         const previousReleasedScenes = new Map((existing?.manifest.preformBuilds || [])
           .filter(build => build.releasedAt).map(build => [build.buildId, build.releasedAt]));
         for (const build of manifest.preformBuilds || []) {
@@ -231,10 +305,11 @@ function createPreformProjectStore(db) {
         const previouslyReleased = new Set(existing ? [
           ...(existing.manifest.releasedQueueItemIds || []), ...getReleasedQueueItemIds(existing.manifest),
         ] : []);
+        const previouslyManaged = new Set([...previouslyReleased, ...(existing?.manifest.approvedQueueItemIds || []).map(Number)]);
         for (const item of sourceItems) {
           const row = db.prepare('SELECT stageKey, removedAt, sku, quantity, childItemsJson FROM print_queue_items WHERE shop = ? AND id = ?').get(shop, Number(item.id));
           const reservation = getReservation({ shop, id: item.id });
-          const wasReleased = previouslyReleased.has(Number(item.id));
+          const wasReleased = previouslyManaged.has(Number(item.id));
           if (!wasReleased && reservation && reservation.projectId !== id) throw projectError('Some queue items are already saved in another build. Refresh the queue.');
           if (!wasReleased && (!row || row.removedAt || row.stageKey !== 'needs_printed')) {
             throw projectError('A source queue card changed while the build was being prepared. Refresh the queue.');
@@ -250,7 +325,7 @@ function createPreformProjectStore(db) {
           if (!wasReleased) db.prepare('INSERT OR IGNORE INTO preform_project_items (shop, queueItemId, projectId) VALUES (?, ?, ?)').run(shop, Number(item.id), id);
         }
         syncPreformOverstockQueue({ db, shop, projectId: id, manifest, previousManifest: existing?.manifest,
-          previouslyReleased, now, createdBy: createdBy || existing?.createdBy || null });
+          previouslyReleased: previouslyManaged, now, createdBy: createdBy || existing?.createdBy || null });
         const releasedNow = getReleasedQueueItemIds(manifest);
         // Repacking resets scene approvals, while source queue cards that were
         // already released stay in their current production stage. Keep this
@@ -266,7 +341,8 @@ function createPreformProjectStore(db) {
           ? existing.reviewError : null;
         const summary = { ...summarizeProject(manifest),
           reviewStatus: getPreformReviewStatus({ manifest, reviewError: retainedReviewError }) };
-        const status = !summary.hasIssues && summary.builds.length && summary.builds.every((build) => build.state === 'released') ? 'released' : 'open';
+        const status = manifest.approvedAt ? 'approved'
+          : !summary.hasIssues && summary.builds.length && summary.builds.every((build) => build.state === 'released') ? 'released' : 'open';
         db.prepare(`INSERT INTO preform_projects (shop, id, revision, manifestJson, summaryJson, status, createdBy, createdAt, updatedAt, reviewErrorJson)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(shop, id) DO UPDATE SET revision = excluded.revision, manifestJson = excluded.manifestJson,

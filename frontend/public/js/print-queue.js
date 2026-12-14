@@ -1403,7 +1403,7 @@ function renderQueueCard(item) {
   return `
     <article
       class="print-queue-card${hasAwaitingPartsOrders ? ' print-queue-card--awaiting-parts' : ''}${item.isRework ? ' print-queue-card--rework' : ''}${highlightedUploadItemIds.has(String(item.id)) ? ' is-new-upload' : ''}"
-      draggable="${item.savedBuild ? 'false' : 'true'}"
+      draggable="${item.savedBuild && !item.savedBuild.approved ? 'false' : 'true'}"
       data-print-item-id="${escapeHtmlAttribute(item.id)}"
       data-print-item-stage="${escapeHtmlAttribute(item.stageKey)}"
       ${awaitingPartsTitle ? `title="${escapeHtmlAttribute(`Orders waiting on these parts: ${awaitingPartsTitle}`)}"` : ''}
@@ -1429,7 +1429,7 @@ function renderQueueCard(item) {
         ${parentMeta}
       </div>
       ${childRows}
-      ${item.savedBuild ? `<p class="print-build-reservation"><a href="/print_build.html?project=${encodeURIComponent(item.savedBuild.projectId)}">Saved in a build — review or top up</a></p>` : ''}
+      ${item.savedBuild ? `<p class="print-build-reservation"><a href="/print_build.html?project=${encodeURIComponent(item.savedBuild.projectId)}">${item.savedBuild.approved ? 'Builds approved — move through the queue' : 'Saved in a build — review or top up'}</a></p>` : ''}
       ${item.notes ? `<p class="print-queue-card__notes">${escapeHtml(item.notes)}</p>` : ''}
       ${deleteConfirm}
       <div class="print-queue-card__foot">

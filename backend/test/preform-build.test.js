@@ -1158,7 +1158,7 @@ test('previous separate-build manifests still download through their existing ZI
   assert.equal(helpers.getExistingPreformBuildArtifacts(buildId).length, 3);
 });
 
-test('saved builds expose one project review file through the SLS workspace, including all held scenes', () => {
+test('saved builds expose one project review file through the SLS workspace, including every build', () => {
   const downloads = clean(downloadHelpers({ service: {} }).getPreformBuildDownloads({ savedProject: { id: 'saved-project' } }));
   assert.deepEqual(downloads, {
     reviewForm: '/api/preform-projects/saved-project/review',
@@ -1167,7 +1167,7 @@ test('saved builds expose one project review file through the SLS workspace, inc
   });
   const html = fs.readFileSync(path.join(__dirname, '../../frontend/public/print_build.html'), 'utf8');
   assert.equal((html.match(/id="buildReviewDownload"/g) || []).length, 1);
-  assert.match(html, /download includes all scenes, including held builds/i);
+  assert.match(html, /FORM download includes every build/i);
 });
 
 const rotationBoundsError = { code: 'TRANSFORM_NOT_ALLOWED', message: 'Model cannot be rotated out of the build volume, because the scene keeps models inside it' };
