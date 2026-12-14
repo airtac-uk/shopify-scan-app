@@ -7,6 +7,7 @@ const { isPreformQueueItemEligible, isManualCadQueueItem } = require('./printQue
 const { getBuildReadiness, projectError } = require('./preformProjects');
 const { createPreformCaging, cleanCageJob, assertPreformNormalPackingSupported } = require('./preformCaging');
 const { CAGE_POLICY } = require('./preformCagePolicy');
+const { reportPreformProgress, withPreformProgress } = require('./preformProgress');
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 const DRIVE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
@@ -1320,6 +1321,7 @@ async function buildPreformScenePayload() {
 }
 
 async function preformRequest(pathname, body, method = 'POST') {
+  if (pathname.startsWith('/v1/scene/model/fill-build-chamber/')) reportPreformProgress({ stage: 'packing' });
   const baseUrl = getPreformServerBaseUrl();
   if (!baseUrl) {
     return null;
@@ -1568,6 +1570,7 @@ function buildPreformAutoPackPayload(packingConfig) {
 }
 
 async function autoPackPreformScene(sceneId, packingConfig, modelIds = null) {
+  reportPreformProgress({ stage: 'packing' });
   const payload = { scene_id: sceneId, ...buildPreformAutoPackPayload(packingConfig) };
   if (modelIds) payload.model_ids = modelIds;
   preformLog('Auto-packing scene with overflow reporting.', payload);
@@ -1592,6 +1595,7 @@ async function savePreformProject({ buildId, buildDir, sceneIds }) {
     ? path.join(path.resolve(outputRoot), sanitizeFilePart(buildId), path.basename(path.resolve(buildDir)))
     : path.resolve(buildDir);
   fs.mkdirSync(formDir, { recursive: true });
+  reportPreformProgress({ stage: 'saving', completed: 0, total: sceneIds.length, unit: 'builds' });
   const formFilePath = path.join(formDir, `${buildId}.form`);
   preformLog('Saving all packed scenes in one PreForm project.', { buildId, sceneIds, formFilePath });
   await preformRequest('/v1/scene/save/?async=false', {
@@ -1599,6 +1603,7 @@ async function savePreformProject({ buildId, buildDir, sceneIds }) {
     project_name: buildId,
     file: formFilePath,
   });
+  reportPreformProgress({ stage: 'saving', completed: sceneIds.length, total: sceneIds.length, unit: 'builds' });
   return formFilePath;
 }
 
@@ -1632,7 +1637,11 @@ async function packPreformJobs({ sceneId, jobs, packingConfig }) {
   if (jobs.length) assertPreformNormalPackingSupported(await getPreformScene(sceneId), jobs);
   const imported = [];
   const formTemplates = new Map();
-  for (const job of jobs) imported.push(await importPreformModel(sceneId, cleanCageJob(job), formTemplates));
+  reportPreformProgress({ stage: 'importing', completed: 0, total: jobs.length, unit: 'models' });
+  for (const job of jobs) {
+    imported.push(await importPreformModel(sceneId, cleanCageJob(job), formTemplates));
+    reportPreformProgress({ stage: 'importing', completed: imported.length, total: jobs.length, unit: 'models' });
+  }
   if (!imported.length) return { buildJobs: [], overflowJobs: [] };
   // Give the packer every requested model together. There are no SKU/family
   // batches or whole-batch deferrals; existing saved parts remain fixed only
@@ -1823,6 +1832,7 @@ function validatePreformPackingIntegrity(scene, jobs) {
 }
 
 async function capturePreformBuildScene({ buildId, buildDir, sceneId, buildJobs, overflowJobs = [], packingConfig = getPreformPackingConfig() }) {
+  reportPreformProgress({ stage: 'saving' });
   const scene = await getPreformScene(sceneId);
   const packingValidation = validatePreformPackingIntegrity(scene, buildJobs);
   const cages = preformCaging.describeCages(scene, buildJobs);
@@ -2069,6 +2079,8 @@ async function resolvePreformBuildParts(buildParts, settings, buildDir) {
   const orientationRequired = [];
   const missingFiles = [];
   const skippedCustomItems = [];
+  let checkedCount = 0;
+  reportPreformProgress({ stage: 'checking_files', completed: 0, total: buildParts.length, unit: 'files' });
 
   for (const part of buildParts) {
     try {
@@ -2122,6 +2134,8 @@ async function resolvePreformBuildParts(buildParts, settings, buildDir) {
         ...part,
         reason: err.message || 'Failed to resolve model file.',
       });
+    } finally {
+      reportPreformProgress({ stage: 'checking_files', completed: ++checkedCount, total: buildParts.length, unit: 'files' });
     }
   }
 
@@ -2133,6 +2147,9 @@ async function resolvePreformBuildParts(buildParts, settings, buildDir) {
   }
 
   // Validate all orientations before downloading or sending any models to PreForm.
+  const downloadCount = resolvedParts.length;
+  let downloadedCount = 0;
+  reportPreformProgress({ stage: 'downloading', completed: 0, total: downloadCount, unit: 'files' });
   for (const part of [...resolvedParts]) {
     const file = part.file;
     delete part.file;
@@ -2141,6 +2158,8 @@ async function resolvePreformBuildParts(buildParts, settings, buildDir) {
     } catch (err) {
       resolvedParts.splice(resolvedParts.indexOf(part), 1);
       missingFiles.push({ ...part, reason: err.message });
+    } finally {
+      reportPreformProgress({ stage: 'downloading', completed: ++downloadedCount, total: downloadCount, unit: 'files' });
     }
   }
 
@@ -2207,6 +2226,7 @@ async function getPreformProjectRecoveryStatus({ manifest, settings = {} }) {
 }
 
 async function preparePreformBuildFromQueueItems(items, settings = {}) {
+  reportPreformProgress({ stage: 'starting' });
   const needsPrintedItems = (Array.isArray(items) ? items : [])
     .filter((item) => isPreformQueueItemEligible(item) && String(item?.stageKey || '').trim() === 'needs_printed');
   const buildId = `sls-build-${new Date().toISOString().replace(/[:.]/g, '-')}-${crypto.randomBytes(3).toString('hex')}`;
@@ -2266,6 +2286,7 @@ async function preparePreformBuildFromQueueItems(items, settings = {}) {
 }
 
 async function updateSavedPreformProject({ project, sceneKey, operation, parts = [], queueItems = [], settings = {} }) {
+  reportPreformProgress({ stage: 'starting' });
   queueItems = queueItems.filter(isPreformQueueItemEligible);
   const manifest = JSON.parse(JSON.stringify(project.manifest));
   const builds = manifest.preformBuilds || [];
@@ -2507,13 +2528,14 @@ module.exports = {
   uploadPrintModelToDrive,
   getPendingPreformProjectParts,
   getPreformProjectRecoveryStatus,
-  updateSavedPreformProject,
+  updateSavedPreformProject: (args) => withPreformProgress(args?.onProgress, () => updateSavedPreformProject(args)),
   getDriveModelFileForSku,
   getPrintQueueOrientationKeys,
   getPrintPartOrientationStatus,
   openDriveModelFileStreamForSku,
   openDriveQcPdfStreamForSku,
-  preparePreformBuildFromQueueItems,
+  preparePreformBuildFromQueueItems: (items, settings, { onProgress } = {}) =>
+    withPreformProgress(onProgress, () => preparePreformBuildFromQueueItems(items, settings)),
   readPreformBuildManifest,
   resolvePreformBuildArtifact,
   transformStlBufferOrientation,

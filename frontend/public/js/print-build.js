@@ -3,6 +3,9 @@ let savedProjectList = [];
 let activeBuildKey = '';
 let buildContentsScope = 'build';
 let buildBusy = false;
+let buildRequestBusy = false;
+let buildTaskBusy = false;
+let buildTaskMonitor = null;
 let buildViewReady = false;
 let buildViewRequested = false;
 let buildViewLoading = false;
@@ -385,8 +388,9 @@ async function refreshBuildRecovery(force = false) {
   renderBuildReviewWarning();
 }
 function setBuildBusy(value) {
-  buildBusy = value;
-  for (const id of ['buildProjectSelect', 'buildSceneSelect', 'buildRefresh', 'buildRetry']) $(id).disabled = value;
+  buildRequestBusy = Boolean(value);
+  buildBusy = buildRequestBusy || buildTaskBusy;
+  for (const id of ['buildProjectSelect', 'buildSceneSelect', 'buildRefresh', 'buildRetry']) $(id).disabled = buildBusy;
   renderBuildControls();
 }
 function renderBuildControls() {
@@ -482,7 +486,7 @@ function renderIncomingJobs() {
   renderBuildControls();
 }
 async function loadSavedBuild(projectId = null) {
-  if (buildBusy) return;
+  if (buildRequestBusy) return;
   setBuildBusy(true);
   setBuildStatus('Loading saved build…');
   try {
@@ -547,13 +551,55 @@ function renderStockCart() {
   renderBuildControls();
 }
 let activeBuildOperation = '';
+function buildTaskFailure(task) {
+  const data = task.error || {};
+  const error = new Error(data.message || data.error || 'The build task was interrupted. Check saved builds, then retry.');
+  error.data = data;
+  return error;
+}
+function initializeBuildTasks() {
+  if (!window.createPreformTaskMonitor) return;
+  buildTaskMonitor = window.createPreformTaskMonitor({ prefix: 'buildTask',
+    onUnsupported() { buildTaskMonitor = null; buildTaskBusy = false; setBuildBusy(buildRequestBusy); },
+    onState(task, state) {
+      buildTaskBusy = state.active || state.discovering;
+      setBuildBusy(buildRequestBusy);
+    },
+    async onFinished(task) {
+      const resultProject = task.result?.project || task.error?.project;
+      if (resultProject?.returnedToQueueAt || resultProject?.isRedundant) {
+        clearReturnedBuildDownloads(resultProject.id);
+        if (savedProject?.id === resultProject.id) { savedProject = resultProject; renderBuildProject(); }
+        setBuildStatus('The old build is redundant — its parts were returned to Needs Printed. Prepare a new build from the queue.', 'warning');
+        $('buildStatusActions').innerHTML = '<a class="print-queue-status-action" href="/print_queue.html">Go to Print Queue</a>';
+        return;
+      }
+      if (!savedProject || task.operation === 'prepare' || task.projectId !== savedProject.id) {
+        const requestedProject = new URLSearchParams(window.location.search).get('project');
+        if (task.status === 'succeeded' && resultProject?.id) {
+          if (!savedProject && !requestedProject) await loadSavedBuild(resultProject.id);
+          else {
+            // A shop-wide task can belong to another project. Preserve this
+            // page's selected build and any overstock the operator is choosing.
+            setBuildStatus('A build task completed. Your selected project is unchanged.', 'info');
+            $('buildStatusActions').innerHTML = `<a class="print-queue-status-action" href="/print_build.html?project=${encodeURIComponent(resultProject.id)}">Review the completed build</a>`;
+          }
+        }
+        else if (task.status !== 'succeeded') setBuildStatus(buildTaskFailure(task).message, 'error');
+        return;
+      }
+      await actOnBuild(task.operation, {}, task);
+    },
+  });
+  buildTaskMonitor.discover();
+}
 async function returnBuildPartsToQueue() {
   if (buildBusy || !savedProject || isReturnedBuildProject() || savedProject.canReturnToQueue === false) return;
   if (!window.confirm('Return every part in this saved project to Needs Printed? This marks the old project and all its builds as redundant, including any released but unprinted builds. Quantities, sub-parts and instructions are kept.\n\nConfirm that none of these parts have been printed yet. You can then return other projects and prepare them all together.')) return;
   return actOnBuild('return_to_queue');
 }
-async function actOnBuild(operation, extra = {}) {
-  if (buildBusy || !savedProject || isReturnedBuildProject()) return;
+async function actOnBuild(operation, extra = {}, task = null) {
+  if ((!task && buildBusy) || !savedProject || isReturnedBuildProject()) return;
   const selectedKey = activeBuildKey;
   activeBuildOperation = operation;
   setBuildBusy(true);
@@ -564,10 +610,13 @@ async function actOnBuild(operation, extra = {}) {
       : extra.parts?.some((part) => part.fillRemaining) ? 'Filling the remaining space with overstock. PreForm will determine how many copies fit. This can take several minutes…'
         : 'Updating the saved build. Packing can take several minutes…');
   try {
-    const data = await readBuildResponse(await fetch(`/api/preform-projects/${encodeURIComponent(savedProject.id)}/actions`, {
+    if (task && task.status !== 'succeeded') throw buildTaskFailure(task);
+    const data = task ? task.result : await readBuildResponse(await fetch(`/api/preform-projects/${encodeURIComponent(savedProject.id)}/actions`, {
       method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ operation, sceneKey: activeBuildKey, revision: savedProject.revision, ...extra }),
+      body: JSON.stringify({ operation, sceneKey: activeBuildKey, revision: savedProject.revision, ...extra,
+        ...(buildTaskMonitor && operation !== 'return_to_queue' ? { async: true } : {}) }),
     }));
+    if (data.task && buildTaskMonitor) { await buildTaskMonitor.watch(data.task); return; }
     savedProject = data.project;
     if (operation === 'return_to_queue') {
       clearReturnedBuildDownloads(savedProject.id);
@@ -601,12 +650,18 @@ async function actOnBuild(operation, extra = {}) {
           : operation === 'release' ? 'Build released. The download contains all released scenes in one .form project; open builds remain held.'
           : 'Saved build updated.', review.level !== 'ok' ? review.level : data.notFitCount ? 'info' : 'success');
   } catch (err) {
+    if (err.data?.task && buildTaskMonitor) {
+      await buildTaskMonitor.watch(err.data.task);
+      setBuildStatus('A build task is already running. Its progress is shown above; refreshing will reconnect to it.', 'info');
+      return;
+    }
     if (err.data?.project?.id === savedProject.id) savedProject = err.data.project;
-    else if (operation !== 'return_to_queue') savedProject = { ...savedProject, reviewStatus: { level: 'error', reviewOnly: true,
+    else if (operation !== 'return_to_queue' && (task || !buildTaskMonitor)) savedProject = { ...savedProject, reviewStatus: { level: 'error', reviewOnly: true,
       message: `The last build update failed: ${err.message}` } };
     renderBuildProject();
     setBuildStatus(err.message, 'error');
     if (err.data?.code === 'PRINT_ORIENTATION_REQUIRED') $('buildStatusActions').innerHTML = '<a class="print-queue-status-action" href="/print_config.html?walkthrough=urgent" target="_blank" rel="noopener">Orient flagged files, then retry</a>';
+    if (!task && buildTaskMonitor && !err.data) buildTaskMonitor.discover();
   } finally { activeBuildOperation = ''; setBuildBusy(false); }
 }
 
@@ -793,8 +848,11 @@ document.addEventListener('DOMContentLoaded', () => {
     const button = event.target.closest('[data-overstock-remove]');
     if (button) actOnBuild('remove_overstock', { sku: button.dataset.overstockRemove });
   });
-  loadSavedBuild(); loadStockCatalog();
-  window.addEventListener('focus', () => { if (!buildBusy) refreshBuildRecovery(true); });
+  loadSavedBuild().finally(initializeBuildTasks); loadStockCatalog();
+  window.addEventListener('focus', () => {
+    if (!buildBusy) refreshBuildRecovery(true);
+    if (buildTaskMonitor && !buildTaskMonitor.active) buildTaskMonitor.discover();
+  });
   window.addEventListener('storage', (event) => { if (event.key === 'printModelOrientationUpdatedAt' && !buildBusy) refreshBuildRecovery(true); });
   window.setInterval(() => { if (!buildBusy && !document.hidden) refreshBuildRecovery(); }, 30000);
 });

@@ -1,4 +1,5 @@
 const { CAGE_POLICY, getOrientedBounds, planCageBatches } = require('./preformCagePolicy');
+const { reportPreformProgress } = require('./preformProgress');
 
 // The native spacing parameter is a minimum: its packer can leave wider gaps.
 // Place oriented copies on a 1.5 mm grid before caging, then pack only whole
@@ -52,13 +53,21 @@ function createPreformCaging({ request, getScene, importModel, deleteModel,
     const fixed = new Map((before.models || []).map(model => [model.id, fixedPose(model)]));
     const names = new Set([...(before.models || []), ...(before.groups || [])].map(model => model.name));
     const imported = [], templates = new Map();
+    let importCount = 0;
+    reportPreformProgress({ stage: 'importing', completed: 0, total: jobs.length, unit: 'models' });
+    const importJob = async job => {
+      const result = await importModel(sceneId, cleanCageJob(job), templates);
+      reportPreformProgress({ stage: 'importing', completed: ++importCount, total: jobs.length, unit: 'models' });
+      return result;
+    };
     const ordinary = [];
     for (const job of jobs.filter(job => !job.requiresCage)) {
-      ordinary.push(await importModel(sceneId, cleanCageJob(job), templates));
+      ordinary.push(await importJob(job));
     }
     const ordinaryOverflow = [];
     let ordinaryFitted = [];
     if (ordinary.length) {
+      reportPreformProgress({ stage: 'packing' });
       // PreForm 3.66 can report normal models as packed while leaving them
       // coincident when cages are present. Pack ordinary models first, before
       // creating any new cages; the cage pass must then leave them fixed.
@@ -77,7 +86,7 @@ function createPreformCaging({ request, getScene, importModel, deleteModel,
       const packed = await getScene(sceneId);
       for (const model of packed.models || []) if (fittedIds.has(model.id)) fixed.set(model.id, fixedPose(model));
     }
-    for (const job of jobs.filter(job => job.requiresCage)) imported.push(await importModel(sceneId, cleanCageJob(job), templates));
+    for (const job of jobs.filter(job => job.requiresCage)) imported.push(await importJob(job));
     const scene = await getScene(sceneId);
     const dimensions = scene.build_volume?.dimensions_mm;
     const cohorts = new Map(), units = [];
@@ -86,7 +95,7 @@ function createPreformCaging({ request, getScene, importModel, deleteModel,
       if (!cohorts.has(key)) cohorts.set(key, []);
       cohorts.get(key).push(job);
     }
-    let sequence = 0;
+    let sequence = 0, cagedCount = 0;
     async function makeCages(cohort) {
       const current = await getScene(sceneId);
       const models = new Map(current.models.map(model => [model.id, model]));
@@ -109,6 +118,7 @@ function createPreformCaging({ request, getScene, importModel, deleteModel,
         while (names.has(name)) name = `${contentLabel} #${++sequence}`;
         names.add(name);
         let generated;
+        reportPreformProgress({ stage: 'caging', completed: cagedCount, total: imported.length, unit: 'models' });
         try {
           generated = await request('/v1/scene/model/cage/', {
             scene_id: sceneId, model_ids: members.map(job => job.modelId), cage_label: name,
@@ -143,11 +153,14 @@ function createPreformCaging({ request, getScene, importModel, deleteModel,
           distanceToCageMm: plan.distanceToCageMm, label: name, embossedLabel: true };
         units.push({ modelId: rootId, members: members.map(job => ({ ...job,
           cageModelId: rootId, cageName: name, cageSettings })) });
+        cagedCount += members.length;
+        reportPreformProgress({ stage: 'caging', completed: cagedCount, total: imported.length, unit: 'models' });
       }
     }
     for (const cohort of cohorts.values()) await makeCages(cohort);
     // A cage is a group, but this endpoint selects it through model_ids. An
     // implicit all-model selection also includes its children, breaking counts.
+    reportPreformProgress({ stage: 'packing' });
     const result = await request('/v1/scene/model/auto-pack/?async=false', {
       scene_id: sceneId, model_ids: units.map(unit => unit.modelId),
       model_spacing_mm: packingConfig.modelSpacingMm, distance_from_wall_mm: packingConfig.wallSpacingMm,

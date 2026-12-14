@@ -33,11 +33,12 @@ function createPreformExecutionService({ localService = require('./preformBuildS
     try { requests().acknowledge(result.workerRequest); }
     catch (_) { console.warn('PreForm request cleanup failed; the saved build remains available.'); }
   }
-  async function runRemoteJob({ shop, operation, payload }) {
+  async function runRemoteJob({ shop, operation, payload, onProgress }) {
     const worker = remote();
     const workerRequest = requests().getOrCreate({ shop: requireShop(shop), operation, payload });
     try {
       const result = await worker.runJob({ shop, operation, payload, jobId: workerRequest.jobId,
+        ...(typeof onProgress === 'function' ? { onProgress } : {}),
         ...(workerRequest.resumed ? { resumeExisting: true } : {}) });
       return { ...result, workerRequest };
     } catch (error) {
@@ -57,9 +58,10 @@ function createPreformExecutionService({ localService = require('./preformBuildS
     ...localService,
     isRemotePreformManifest,
     completePreformWorkerRequest,
-    async preparePreformBuildFromQueueItems(items, settings = {}, { shop } = {}) {
-      if (mode() === 'local') return localService.preparePreformBuildFromQueueItems(items, settings);
-      const result = await runRemoteJob({ shop, operation: 'prepare', payload: { items, settings } });
+    async preparePreformBuildFromQueueItems(items, settings = {}, { shop, onProgress } = {}) {
+      if (mode() === 'local') return localService.preparePreformBuildFromQueueItems(items, settings,
+        ...(typeof onProgress === 'function' ? [{ onProgress }] : []));
+      const result = await runRemoteJob({ shop, operation: 'prepare', payload: { items, settings }, onProgress });
       if (!isRemotePreformManifest(result?.manifest)) throw new Error('The PreForm worker returned invalid build metadata.');
       // Keep only a small metadata copy for the existing manifest download route.
       // Models, native FORM files and preview meshes remain on the worker.
@@ -76,8 +78,8 @@ function createPreformExecutionService({ localService = require('./preformBuildS
       if (!isRemotePreformManifest(args.project?.manifest)) {
         return localService.updateSavedPreformProject(args);
       }
-      const { shop, ...payload } = args;
-      return runRemoteJob({ shop, operation: 'update', payload });
+      const { shop, onProgress, ...payload } = args;
+      return runRemoteJob({ shop, operation: 'update', payload, onProgress });
     },
     async openDriveModelFileStreamForSku(sku, settings = {}, options = {}) {
       if (mode() !== 'remote' || !options.preview) return localService.openDriveModelFileStreamForSku(sku, settings, options);

@@ -65,9 +65,9 @@ function savePreparedPreformProject({ store, shop, userId, items, buildResult })
   });
 }
 
-async function prepareAndSavePreformProject({ store, shop, userId, items, settings, service }) {
+async function prepareAndSavePreformProject({ store, shop, userId, items, settings, service, onProgress }) {
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const buildResult = await service.preparePreformBuildFromQueueItems(items, settings, { shop });
+    const buildResult = await service.preparePreformBuildFromQueueItems(items, settings, { shop, onProgress });
     let project;
     try {
       project = savePreparedPreformProject({ store, shop, userId, items, buildResult });
@@ -84,7 +84,7 @@ async function prepareAndSavePreformProject({ store, shop, userId, items, settin
   }
 }
 
-function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatalog, service }) {
+function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatalog, service, taskRunner }) {
   const router = express.Router();
   const updating = new Set();
   const recoveryChecks = new Map();
@@ -255,22 +255,36 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatal
       return res.sendFile(safeFile(project.manifest, build.previews?.[req.params.purpose]));
     } catch (err) { return fail(res, err); }
   });
-  router.post('/api/preform-projects/:id/actions', async (req, res) => {
+  router.post('/api/preform-projects/:id/actions', async function actOnPreformProject(req, res) {
     let auth;
     let lock;
     let attemptedProject;
     let attemptedOperation;
     let recovery;
     try {
-      auth = resolveAuth(req, res, { requireUser: true });
+      auth = req.preformTaskAuth || resolveAuth(req, res, { requireUser: true });
       if (!auth) return;
       let project = load(auth.shop, req.params.id);
       if (project.manifest.returnedToQueueAt) throw projectError('These parts were returned to the queue. Prepare a new build from Needs Printed.');
       if (Number(req.body?.revision) !== project.revision) throw projectError('This build changed in another session. Refresh it before trying again.');
+      const operation = String(req.body?.operation || '');
+      if (req.body?.async === true && operation !== 'return_to_queue') {
+        if (!['repack', 'rebuild', 'overstock', 'fill_queue', 'remove_overstock', 'release'].includes(operation)) throw projectError('Unknown build operation.', 400);
+        const input = { operation, revision: project.revision, sceneKey: req.body.sceneKey,
+          sku: req.body.sku, queueItemIds: req.body.queueItemIds,
+          parts: Array.isArray(req.body.parts) ? req.body.parts.map(part => ({ sku: part.sku,
+            quantity: part.quantity, fillRemaining: part.fillRemaining === true })) : undefined };
+        return await taskRunner.respond({ res, auth, operation, projectId: project.id, input, handler: actOnPreformProject });
+      }
+      const currentTask = store.getCurrentPreformTask?.({ shop: auth.shop });
+      if (currentTask && ['queued', 'running', 'recovering'].includes(currentTask.status)
+        && currentTask.id !== req.preformTaskId) {
+        return res.status(409).json({ success: false, task: currentTask,
+          error: 'A build operation is already running. Follow its progress before changing saved builds.' });
+      }
       lock = `${auth.shop}:${project.id}`;
       if (updating.has(lock)) { lock = null; throw projectError('This build is already being updated. Wait for it to finish.'); }
       updating.add(lock);
-      const operation = String(req.body?.operation || '');
       if (operation === 'return_to_queue') {
         const result = store.returnPreformProjectToQueue({ shop: auth.shop, id: project.id,
           expectedRevision: project.revision, userId: auth.userId });
@@ -358,7 +372,8 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatal
       settings.partOrientations = store.getPrintPartOrientationsForSkus({ shop: auth.shop, skus: [...skus] });
       attemptedProject = project;
       attemptedOperation = operation;
-      const result = await service.updateSavedPreformProject({ shop: auth.shop, project, sceneKey: String(req.body.sceneKey || ''), operation, parts, queueItems, settings });
+      const result = await service.updateSavedPreformProject({ shop: auth.shop, project, sceneKey: String(req.body.sceneKey || ''), operation, parts, queueItems, settings,
+        onProgress: req.preformTaskProgress });
       const updated = store.savePreformProjectRecord({ shop: auth.shop, id: project.id, manifest: result.manifest,
         expectedRevision: project.revision, createdBy: String(auth.userId || '') });
       service.completePreformWorkerRequest?.(result);

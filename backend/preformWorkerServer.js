@@ -3,6 +3,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { createPreformWorkerStorage, workerError, normalizeShop, normalizeJobId, payloadDigest } = require('./preformWorkerStorage');
+const { normalizePreformProgress } = require('./preformProgress');
 
 const UPDATE_OPERATIONS = new Set(['release', 'rebuild', 'repack', 'overstock', 'fill_queue', 'remove_overstock']);
 // IDs become FORM filenames in the local service, so validate them before any
@@ -42,8 +43,9 @@ function validatePayload(operation, payload) {
   if (payload.settings != null && (typeof payload.settings !== 'object' || Array.isArray(payload.settings))) throw workerError('Invalid job settings.');
 }
 function publicJob(job) {
-  const { id, shop, operation, status, createdAt, startedAt, completedAt, result, error } = job;
-  return { id, shop, operation, status, createdAt, startedAt, completedAt, result, error };
+  const { id, shop, operation, status, createdAt, startedAt, completedAt, result, error, progress } = job;
+  return { id, shop, operation, status, createdAt, startedAt, completedAt, result, error,
+    ...(progress ? { progress: normalizePreformProgress(progress) } : {}) };
 }
 function structuredError(error) {
   const status = Number(error.status);
@@ -105,15 +107,24 @@ function createPreformWorker({ dataDir = process.env.PREFORM_WORKER_DATA_DIR || 
       validatePayload(job.operation, job.payload);
       const local = getService();
       const payload = job.operation === 'update' ? storage.decodePayload(job.shop, job.payload) : job.payload;
+      const onProgress = value => {
+        const progress = normalizePreformProgress(value);
+        if (!progress) return;
+        const previous = job.progress;
+        if (previous && previous.stage === progress.stage && previous.completed === progress.completed
+          && previous.total === progress.total && previous.unit === progress.unit) return;
+        job.progress = progress;
+        storage.saveJob(job);
+      };
       let result;
       if (job.operation === 'prepare') {
         const originalItems = JSON.parse(JSON.stringify(payload.items));
-        result = await local.preparePreformBuildFromQueueItems(payload.items, payload.settings || {});
+        result = await local.preparePreformBuildFromQueueItems(payload.items, payload.settings || {}, { onProgress });
         // A later retry may have newer queue cards. The saved result must keep
         // the source cards that were actually used for this build.
         if (result?.manifest) result.manifest.sourceQueueItems = originalItems;
       }
-      else if (job.operation === 'update') result = await local.updateSavedPreformProject(payload);
+      else if (job.operation === 'update') result = await local.updateSavedPreformProject({ ...payload, onProgress });
       else {
         const preview = await local.openDriveModelFileStreamForSku(payload.sku, payload.settings || {}, { preview: true });
         if (!preview?.previewFile || !/\.form$/i.test(preview.file?.name || '')) {
@@ -137,6 +148,7 @@ function createPreformWorker({ dataDir = process.env.PREFORM_WORKER_DATA_DIR || 
       while (queued.length && !stopped) {
         const job = queued.shift();
         job.status = 'running'; job.startedAt = new Date().toISOString();
+        job.progress = normalizePreformProgress({ stage: 'starting' });
         storage.saveJob(job);
         try { job.result = await execute(job); job.status = 'succeeded'; }
         catch (error) { job.error = redactWorkerData(structuredError(error), token); job.status = 'failed'; }
@@ -182,7 +194,8 @@ function createPreformWorker({ dataDir = process.env.PREFORM_WORKER_DATA_DIR || 
         return res.json({ success: true, job: publicJob(existing) });
       }
       if (operation === 'update') storage.decodePayload(shop, payload);
-      const job = { id, shop, operation, payload, digest, status: 'queued', createdAt: new Date().toISOString() };
+      const job = { id, shop, operation, payload, digest, status: 'queued', createdAt: new Date().toISOString(),
+        progress: normalizePreformProgress({ stage: 'queued' }) };
       storage.saveJob(job); queued.push(job); notifyWork();
       return res.status(202).json({ success: true, job: publicJob(job) });
     } catch (error) { return next(error); }

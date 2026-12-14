@@ -137,6 +137,40 @@ test('prepared manifests retain the original source queue cards for later app re
   assert.equal(f.service.calls.length, 1);
 });
 
+test('running progress survives independent status reads and persists only safe stage counters', async t => {
+  const normal = fakeService();
+  let release, markStarted, starts = 0;
+  const gate = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { markStarted = resolve; });
+  const f = await fixture(t, { service: { ...normal,
+    preparePreformBuildFromQueueItems: async (items, settings, { onProgress }) => {
+      starts += 1;
+      onProgress({ stage: 'importing', completed: 3, total: 20, unit: 'models', label: token,
+        message: '/private/worker/model.stl', privatePath: '/private/worker/model.stl' });
+      markStarted();
+      await gate;
+      return normal.preparePreformBuildFromQueueItems(items, settings);
+    },
+  } });
+  const accepted = await f.submit();
+  await started;
+  try {
+    const route = `/v1/jobs/${accepted.data.job.id}?shop=${shop}`;
+    const first = (await f.request(route)).data.job;
+    const refreshed = (await f.request(route)).data.job;
+    assert.equal(first.status, 'running');
+    assert.deepEqual(first.progress, refreshed.progress);
+    assert.equal(first.progress.stage, 'importing');
+    assert.equal(first.progress.completed, 3);
+    assert.equal(first.progress.total, 20);
+    assert.equal(starts, 1);
+    const reopenedStorage = createPreformWorkerStorage(f.directory);
+    assert.deepEqual(reopenedStorage.readJob(first.id).progress, first.progress);
+    assert.doesNotMatch(JSON.stringify(first.progress), /private|\.stl|fixture-worker-token/);
+  } finally { release(); }
+  assert.equal((await f.finish(accepted.data.job.id)).status, 'succeeded');
+});
+
 test('updates decode only this tenant’s saved paths and serialize against all other PreForm operations', async (t) => {
   const f = await fixture(t);
   const prepared = await f.submit();

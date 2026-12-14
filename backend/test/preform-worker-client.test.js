@@ -64,6 +64,20 @@ test('queued jobs are polled with Bearer authentication and return only the oper
   }
 });
 
+test('status polling forwards safe measured progress and remains compatible with older workers', async () => {
+  const progress = [];
+  const f = fixture([job('queued'), job('running', { progress: { stage: 'importing', completed: 2, total: 5,
+    unit: 'models', label: token, privatePath: '/private/model.stl' } }), job('running'),
+    job('succeeded', { result: { ready: true } })]);
+  assert.deepEqual(await f.client.runJob({ ...input, onProgress: value => progress.push(value) }), { ready: true });
+  assert.deepEqual(progress.map(value => value.stage), ['queued', 'importing', 'packing']);
+  assert.equal(progress[1].completed, 2);
+  assert.equal(progress[1].total, 5);
+  assert.equal(progress[2].total, undefined);
+  assert.doesNotMatch(JSON.stringify(progress), /privatePath|\/private\/|fixture-worker-token/);
+  assert.equal(JSON.parse(f.requests[0].body).onProgress, undefined);
+});
+
 test('invalid operations and unserializable payloads fail before contacting the worker', async () => {
   const f = fixture([]);
   const circular = {}; circular.self = circular;

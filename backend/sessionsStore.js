@@ -7,6 +7,7 @@ const { createOrderSummaryStore } = require('./orderPageSummaryService');
 const { createPrintOrientationRequestStore } = require('./printOrientationRequests');
 const { getPrintOrientationDemand } = require('./printOrientationDemand');
 const { createPreformProjectStore } = require('./preformProjects');
+const { createPreformTaskStore } = require('./preformTasks');
 const { createPrintQueueUploadStore } = require('./printQueueUploads');
 const { createSecondaryLocationStore } = require('./secondaryLocations');
 
@@ -35,6 +36,7 @@ const printOrientationRequestStore = createPrintOrientationRequestStore(db, {
   },
 });
 const preformProjectStore = createPreformProjectStore(db);
+const preformTaskStore = createPreformTaskStore(db);
 const printQueueUploadStore = createPrintQueueUploadStore(db);
 const secondaryLocationStore = createSecondaryLocationStore(db);
 console.log('Better-SQLite3 DB connected at', dbPath);
@@ -1277,6 +1279,7 @@ module.exports = {
   ...secondaryLocationStore,
   ...printOrientationRequestStore,
   ...preformProjectStore,
+  ...preformTaskStore,
   ...printQueueUploadStore,
   /**
    * Save session for a shop

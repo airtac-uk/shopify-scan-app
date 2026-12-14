@@ -6,6 +6,8 @@ const path = require('node:path');
 const test = require('node:test');
 const Database = require('better-sqlite3');
 const { createPreformProjectStore } = require('../preformProjects');
+const { createPreformTaskStore } = require('../preformTasks');
+const { createPreformTaskRunner } = require('../preformTaskRunner');
 const { createPreformProjectRouter, savePreparedPreformProject, prepareAndSavePreformProject } = require('../preformProjectRoutes');
 
 const shop = 'shop-a.myshopify.com';
@@ -37,7 +39,8 @@ function fixture(t, { remote = true, failUpdate = false, failCommit = false, art
       parts: [{ sku: 'A', quantity: 1, queueItemIds: [1] }], previews: { queued: files.queued, overstock: files.overstock } }],
   };
   configureManifest(manifest);
-  const store = createPreformProjectStore(db), sent = [], updates = [], flags = [], acknowledgments = [], sheetReads = [],
+  const store = { ...createPreformProjectStore(db), ...createPreformTaskStore(db) },
+    taskRunner = createPreformTaskRunner({ store }), sent = [], updates = [], flags = [], acknowledgments = [], sheetReads = [],
     orientationLookups = [], recoveryCalls = [], orientationRequests = new Map();
   let project = store.savePreformProjectRecord({ shop, id: manifest.buildId, manifest });
   const service = {
@@ -87,7 +90,7 @@ function fixture(t, { remote = true, failUpdate = false, failCommit = false, art
       if (req.method === 'POST') assert.equal(options.requireUser, true);
       return req.auth;
     },
-    fetchSheet: async () => { sheetReads.push(true); return { skuMap: new Map(sheetRows) }; }, buildCatalog: () => catalogItems, service,
+    fetchSheet: async () => { sheetReads.push(true); return { skuMap: new Map(sheetRows) }; }, buildCatalog: () => catalogItems, service, taskRunner,
   });
   async function call(method, endpoint, { auth = { shop, userId: 'operator' }, params = {}, query = {}, body = {} } = {}) {
     const layer = router.stack.find(entry => entry.route?.path === endpoint && entry.route.methods[method.toLowerCase()]);
@@ -107,7 +110,7 @@ function fixture(t, { remote = true, failUpdate = false, failCommit = false, art
     project = store.getPreformProject({ shop, id: project.id });
     return response;
   }
-  return { db, store, files, sent, updates, flags, acknowledgments, sheetReads, service, call,
+  return { db, store, taskRunner, files, sent, updates, flags, acknowledgments, sheetReads, service, call,
     orientationLookups, recoveryCalls, project: () => project };
 }
 
@@ -572,4 +575,57 @@ test('a receipt that cannot be cleared cannot repeatedly resurrect a returned pr
   }), error => error.code === 'PREFORM_PROJECT_RETURNED' && error.status === 409);
   assert.equal(attempts, 2);
   assert.equal(f.store.listPreformProjects({ shop }).length, 0);
+});
+
+test('saved build packing runs in a background task and its completed project is available after reconnecting', async t => {
+  const f = fixture(t);
+  let begin, finish;
+  const started = new Promise(resolve => { begin = resolve; });
+  const gate = new Promise(resolve => { finish = resolve; });
+  f.service.updateSavedPreformProject = async args => {
+    args.onProgress({ stage: 'packing', label: 'Packing cages and parts' });
+    begin();
+    await gate;
+    return { manifest: clone(args.project.manifest), repackedBuildCount: 1 };
+  };
+  const response = await f.call('POST', '/api/preform-projects/:id/actions', { body: { operation: 'repack', async: true } });
+  assert.equal(response.status, 202);
+  assert.equal(response.data.task.status, 'queued');
+  await started;
+  const running = f.store.getCurrentPreformTask({ shop });
+  assert.equal(running.id, response.data.task.id);
+  assert.equal(running.progress.stage, 'packing');
+  assert.equal(running.progress.completed, undefined);
+  const duplicate = await f.call('POST', '/api/preform-projects/:id/actions', { body: { operation: 'repack', async: true } });
+  assert.equal(duplicate.status, 202);
+  assert.equal(duplicate.data.task.id, running.id);
+  const different = await f.call('POST', '/api/preform-projects/:id/actions', { body: { operation: 'release', async: true } });
+  assert.equal(different.status, 409);
+  assert.equal(different.data.task.id, running.id);
+  const legacy = await f.call('POST', '/api/preform-projects/:id/actions', { body: { operation: 'repack' } });
+  assert.equal(legacy.status, 409);
+  assert.equal(legacy.data.task.id, running.id);
+  finish();
+  await f.taskRunner.waitForIdle();
+  const completed = f.store.getPreformTask({ shop, id: running.id });
+  assert.equal(completed.status, 'succeeded');
+  assert.equal(completed.result.project.revision, 2);
+  assert.equal(completed.result.repackedBuildCount, 1);
+});
+
+test('async orientation preflight failures keep their actionable flags and last saved review download', async t => {
+  const f = fixture(t, { configureManifest(manifest) { manifest.missingFiles = [{ sku: 'B', quantity: 1 }]; },
+    recovery: { orientationRequiredCount: 1, readyCount: 0, entries: [{ sku: 'B', orientationKey: 'B',
+      status: 'orientation_required', driveFile: { id: 'file-B', name: 'B.stl', modifiedTime: 'v1' } }] },
+    pendingParts: [{ sku: 'B', quantity: 1 }],
+  });
+  const response = await f.call('POST', '/api/preform-projects/:id/actions', { body: { operation: 'repack', async: true } });
+  assert.equal(response.status, 202);
+  await f.taskRunner.waitForIdle();
+  const task = f.store.getPreformTask({ shop, id: response.data.task.id });
+  assert.equal(task.status, 'failed');
+  assert.equal(task.error.code, 'PRINT_ORIENTATION_REQUIRED');
+  assert.equal(task.error.orientationRequired[0].sku, 'B');
+  assert.match(task.error.project.reviewDownloadUrl, /\/review$/);
+  assert.equal(f.updates.length, 0);
 });

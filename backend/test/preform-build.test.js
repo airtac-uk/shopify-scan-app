@@ -4,6 +4,9 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
+const Database = require('better-sqlite3');
+const { createPreformTaskStore } = require('../preformTasks');
+const { createPreformTaskRunner } = require('../preformTaskRunner');
 
 const serviceSource = fs.readFileSync(path.join(__dirname, '../preformBuildService.js'), 'utf8');
 const routesSource = fs.readFileSync(path.join(__dirname, '../routes.js'), 'utf8');
@@ -195,6 +198,7 @@ function fixture(t, { files = [file('A'), file('B')], capacity = 2, mutatePack, 
       if (name === './printQueueService') return require('../printQueueService');
       if (name === './preformProjects') return require('../preformProjects');
       if (name === './preformCaging') return require('../preformCaging');
+      if (name === './preformProgress') return require('../preformProgress');
       if (name === './preformCagePolicy') return require('../preformCagePolicy');
       return require(name);
     },
@@ -236,6 +240,20 @@ test('mixed quantities overflow into three complete builds, exactly once, with 4
   }
   assert.deepEqual(clean(result.preform.builds.map((build) => build.parts.map((part) => [part.sku, part.quantity]))), [[['A', 2]], [['A', 1], ['B', 1]], [['B', 1]]]);
   assert.equal(f.scenes.size, 0);
+});
+
+test('local preparation reports measured file and model counts with indeterminate packing', async t => {
+  const f = fixture(t);
+  const progress = [];
+  const result = await f.service.preparePreformBuildFromQueueItems([item('A', 2)], f.settings,
+    { onProgress: value => progress.push(value) });
+  assert.ok(result.preform.formFilePath);
+  assert.ok(progress.some(value => value.stage === 'checking_files' && value.completed === 1 && value.total === 1));
+  assert.ok(progress.some(value => value.stage === 'downloading' && value.completed === 1 && value.total === 1));
+  assert.ok(progress.some(value => value.stage === 'importing' && value.completed === 2 && value.total === 2));
+  assert.ok(progress.some(value => value.stage === 'packing' && value.total == null));
+  assert.equal(progress.at(-1).stage, 'saving');
+  assert.ok(progress.every(value => value.percent == null && value.file == null));
 });
 
 test('claimed packing success cannot save coincident identical models', async t => {
@@ -821,13 +839,14 @@ test('missing model files keep the result partial so queue cards stay in Needs P
   assert.equal(result.manifest.missingFiles[0].sku, 'MISSING');
 });
 
-function route(f, items, settings = f.settings) {
+function route(f, items, settings = f.settings, taskRunner, taskStore) {
   let handler;
   const moved = [];
   const flagged = new Map();
   const context = vm.createContext({
     console: { error() {} },
     router: { post: (_, callback) => { handler = callback; } },
+    preformTaskRunner: taskRunner,
     DEFAULT_PRINT_QUEUE_KEY: 'sls', DEFAULT_PRINT_QUEUE_STAGE: 'needs_printed',
     resolveAuthenticatedRequest: () => ({ shop: 'fixture', userId: 'operator' }),
     getPrintQueueKeyFromRequest: () => 'sls',
@@ -835,6 +854,7 @@ function route(f, items, settings = f.settings) {
     applySheetReworkFlags: require('../printQueueService').applySheetReworkFlags,
     isPreformQueueItemEligible: require('../printQueueService').isPreformQueueItemEligible,
     sessionsStore: {
+      ...(taskStore ? { getCurrentPreformTask: args => taskStore.getCurrentPreformTask(args) } : {}),
       getActivePrintQueueItems: () => items,
       getPrintQueueSettings: () => ({ ...settings }),
       getPrintPartOrientation: ({ sku }) => settings.partOrientations[sku],
@@ -861,11 +881,11 @@ function route(f, items, settings = f.settings) {
   vm.runInContext(routesSource.slice(routesSource.indexOf('async function findPrintQueueOrientationRequirements('), routesSource.indexOf('function getExistingPreformBuildArtifacts(')), context);
   const start = routesSource.indexOf("router.post('/api/print-queue/preform-build',");
   vm.runInContext(routesSource.slice(start, routesSource.indexOf("router.post('/api/print-queue/:id/quantity'", start)), context);
-  return async () => {
+  return async (body = {}) => {
     let status = 200;
     let data;
-    const res = { status: (value) => { status = value; return res; }, json: (value) => { data = value; } };
-    await handler({ body: {} }, res);
+    const res = { setHeader() {}, status: (value) => { status = value; return res; }, json: (value) => { data = value; } };
+    await handler({ body }, res);
     return { status, data, moved, flagged: [...flagged.values()] };
   };
 }
@@ -904,6 +924,29 @@ test('the build endpoint saves a project for review and holds its queue cards un
   assert.equal(result.data.preform.builds.length, 3);
   assert.deepEqual(result.moved, []);
   assert.equal(result.data.project.builds.length, 3);
+});
+
+test('the build endpoint returns immediately and saves its prepared result for a refreshed page', async t => {
+  const f = fixture(t);
+  const db = new Database(':memory:');
+  t.after(() => db.close());
+  const store = createPreformTaskStore(db);
+  const runner = createPreformTaskRunner({ store });
+  const call = route(f, [item('A', 3)], f.settings, runner, store);
+  const response = await call({ async: true });
+  assert.equal(response.status, 202);
+  assert.equal(response.data.task.status, 'queued');
+  assert.equal(f.preformCalls().length, 0);
+  const legacy = await call();
+  assert.equal(legacy.status, 409);
+  assert.equal(legacy.data.task.id, response.data.task.id);
+  await runner.waitForIdle();
+  const task = store.getCurrentPreformTask({ shop: 'fixture' });
+  assert.equal(task.id, response.data.task.id);
+  assert.equal(task.status, 'succeeded');
+  assert.ok(task.result.project.reviewDownloadUrl);
+  assert.ok(task.result.preform.builds.length);
+  assert.deepEqual(task.result.movedItemIds, []);
 });
 
 test('the build endpoint exempts FORM files from preflight orientation requirements', async (t) => {

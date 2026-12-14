@@ -63,6 +63,25 @@ test('remote preparation sends scoped jobs and caches only manifest metadata on 
   assert.ok(result.preform.formFilePath.startsWith('preform-worker://'));
 });
 
+test('progress callbacks stay outside worker payloads and request identities in local and remote modes', async t => {
+  const onProgress = () => {};
+  const local = fixture(t);
+  await local.service.preparePreformBuildFromQueueItems([{ id: 1 }], {}, { onProgress });
+  assert.equal(local.calls[0][1][2].onProgress, onProgress);
+  const remote = fixture(t, { mode: 'remote' });
+  const items = [{ id: 1 }];
+  const first = await remote.service.preparePreformBuildFromQueueItems(items, {}, { shop, onProgress });
+  const retry = await remote.service.preparePreformBuildFromQueueItems(items, {}, { shop, onProgress: () => {} });
+  assert.equal(remote.calls[0][1].onProgress, onProgress);
+  assert.equal(remote.calls[0][1].payload.onProgress, undefined);
+  assert.equal(first.workerRequest.jobId, retry.workerRequest.jobId);
+  await remote.service.updateSavedPreformProject({ shop, operation: 'repack',
+    project: { id: 'sls-build-fixture', manifest: manifest() }, onProgress });
+  const update = remote.calls.at(-1)[1];
+  assert.equal(update.onProgress, onProgress);
+  assert.equal(update.payload.onProgress, undefined);
+});
+
 test('remote errors preserve urgent orientation details and leave no misleading saved metadata', async t => {
   const f = fixture(t, { mode: 'remote', fail: true });
   await assert.rejects(f.service.preparePreformBuildFromQueueItems([{ id: 1 }], {}, { shop }), error => {

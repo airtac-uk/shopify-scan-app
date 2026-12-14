@@ -1,5 +1,6 @@
 const crypto = require('node:crypto');
 const fetch = require('node-fetch');
+const { normalizePreformProgress, notifyPreformProgress } = require('./preformProgress');
 
 const OPERATIONS = new Set(['prepare', 'update', 'preview']);
 const JOB_STATUSES = new Set(['queued', 'running', 'succeeded', 'failed']);
@@ -125,7 +126,7 @@ function createPreformWorkerClient({ fetchImpl = fetch, env = process.env, sleep
   }
 
   return {
-    async runJob({ shop, operation, payload, jobId, resumeExisting = false } = {}) {
+    async runJob({ shop, operation, payload, jobId, resumeExisting = false, onProgress } = {}) {
       const key = String(shop || '').trim();
       if (!key || !OPERATIONS.has(operation) || !payload || typeof payload !== 'object' || Array.isArray(payload)) {
         throw workerError('Select a valid shop, build operation and job payload.', 400, 'PREFORM_WORKER_JOB_INVALID');
@@ -163,6 +164,10 @@ function createPreformWorkerClient({ fetchImpl = fetch, env = process.env, sleep
               || (resumeExisting ? job.shop !== key || job.operation !== operation
                 : (job.shop && job.shop !== key) || (job.operation && job.operation !== operation))) {
             throw workerError('The PreForm worker returned an invalid job status.', 502, 'PREFORM_WORKER_INVALID_RESPONSE');
+          }
+          if (['queued', 'running'].includes(job.status)) {
+            notifyPreformProgress(onProgress, normalizePreformProgress(job.progress)
+              || { stage: job.status === 'queued' ? 'queued' : 'packing' });
           }
           if (job.status === 'succeeded') {
             if (!job.result || typeof job.result !== 'object' || Array.isArray(job.result)) {

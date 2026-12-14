@@ -3489,6 +3489,11 @@ button.pick-verify-item-image:focus-visible:not(:disabled) {
 }
 
 .print-queue-status[data-type="warning"] { color: #efbc68; }
+.preform-task-progress { grid-column: 1 / -1; display: grid; gap: 9px; width: 100%; border: 1px solid #4b789f; border-radius: 8px; padding: 14px 16px; background: rgba(41, 111, 166, .12); }
+.preform-task-progress progress { display: block; width: 100%; height: 14px; accent-color: #2f83ff; }
+.preform-task-progress p { margin: 0; font-size: 13px; line-height: 1.5; }
+.preform-task-progress[data-state="failed"], .preform-task-progress[data-state="interrupted"] { border-color: #c88358; }
+.preform-task-progress[data-state="reconnecting"] { border-color: #d4a456; }
 .print-project-review-warning { color: #ffbc83; font-weight: 700; line-height: 1.5; }
 .print-project-review-banner { grid-column: 1 / -1; border: 2px solid #ed9554; border-radius: 8px; padding: 13px 16px; background: rgba(151, 65, 18, .16); }
 .print-project-review-warning[data-review-level="error"], .print-saved-build-row[data-review-level="error"] .print-project-review-warning { color: #ffaaa3; }

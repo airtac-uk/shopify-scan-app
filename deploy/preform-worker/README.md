@@ -92,6 +92,14 @@ Packing changes must be deployed to the worker as well as the main app. The work
 
 Saved projects also have a **Return parts to queue** action in Print Queue and build review. Confirm that none of the project's parts have printed. The app marks the old build **Redundant — parts returned to queue** and returns its original cards, including tracked overstock, to Needs Printed without duplicating quantities or changing files, children or instructions. Return every project you want to combine, then use Prepare SLS Builds to pack the combined queue. Work past In Build, put-away work and cards assigned to a newer project cannot be returned through an older project. Redundant layouts remain available only as reference downloads named `REDUNDANT-DO-NOT-PRINT`, and cannot be repacked or released. Previously returned projects receive the same redundant label automatically. This action runs entirely in the app; PreFormServer and Drive are not needed.
 
+## Background build progress
+
+Print Queue and build review submit long operations with `async: true`. The app responds immediately with HTTP 202 and a durable task reference; it continues preparing and committing the project independently of the browser connection. `/api/preform-tasks/current` and `/api/preform-tasks/:id` provide authenticated, shop-scoped progress and the final result or original error details. Refreshing or opening another tab reconnects to the same task. Identical active requests share a task; conflicting build operations for that shop are refused until it finishes, including requests from older open tabs. Instant return-to-queue actions retain their normal response.
+
+The bar shows measured counts while checking files, downloading, importing, making cages and saving. Packing has an indeterminate bar because PreForm does not provide a reliable overall completion percentage. Counts belong to the current step, not the complete preparation. Progress messages contain fixed labels and counts, without model paths or credentials. The main app stores task selections and results in its persistent session database; callbacks and credentials are not included in worker request identities.
+
+Browser refreshes do not interrupt a task. If the main app process restarts before recording completion, the task is explicitly marked interrupted rather than silently rerunning local geometry. Check saved builds before retrying; remote retries use the existing worker request journal to reconnect where possible. Deploy the worker update for detailed remote stages. Older workers still support the background task and show generic running/packing progress.
+
 ## Verification
 
 The process supervisor can be checked independently of Formlabs and Drive:

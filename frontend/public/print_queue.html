@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Print Queue</title>
-  <link rel="stylesheet" href="css/style.css?v=upload-feedback-20261214" />
+  <link rel="stylesheet" href="css/style.css?v=build-progress-20261214" />
   <script type="importmap">
     {
       "imports": {
@@ -41,6 +41,11 @@
       </div>
       <p id="printQueueStatus" class="print-queue-status" data-type="info">Ready.</p>
       <div id="printQueueStatusActions" class="print-queue-status-actions" aria-live="polite"></div>
+      <div id="printQueueBuildProgress" class="preform-task-progress" hidden>
+        <strong id="printQueueBuildProgressLabel" role="status" aria-live="polite"></strong>
+        <progress id="printQueueBuildProgressBar" aria-label="Current build preparation step"></progress>
+        <p id="printQueueBuildProgressDetail" class="print-queue-muted"></p>
+      </div>
     </section>
 
     <section id="printQueueUrgentOrientations" class="print-queue-panel print-orientation-urgent" hidden aria-labelledby="printQueueUrgentTitle">
@@ -104,7 +109,8 @@
   <script src="/js/auth-guard.js"></script>
   <script src="/js/employee-shell.js"></script>
   <script src="js/secondary-locations.js?v=request-clears-overstock-20261214"></script>
-  <script src="js/print-queue.js?v=redundant-builds-20261214"></script>
+  <script src="js/preform-task-progress.js?v=build-progress-20261214"></script>
+  <script src="js/print-queue.js?v=build-progress-20261214"></script>
   <script src="js/print-file-drop.js?v=upload-feedback-20261214"></script>
 </body>
 </html>

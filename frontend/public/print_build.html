@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Saved SLS Builds</title>
-  <link rel="stylesheet" href="css/style.css" />
+  <link rel="stylesheet" href="css/style.css?v=build-progress-20261214" />
   <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.164.1/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.164.1/examples/jsm/"}}</script>
   <script src="/js/theme-secret.js" defer></script>
 </head>
@@ -33,6 +33,11 @@
     <p id="buildReviewWarning" class="print-project-review-warning print-project-review-banner" role="alert" hidden></p>
     <p class="print-queue-muted">Review the saved project in PreForm. The download includes all scenes, including held builds.</p>
     <p id="buildStatus" class="print-queue-status" role="status">Loading saved builds…</p>
+    <div id="buildTaskProgress" class="preform-task-progress" hidden>
+      <strong id="buildTaskProgressLabel" role="status" aria-live="polite"></strong>
+      <progress id="buildTaskProgressBar" aria-label="Current build preparation step"></progress>
+      <p id="buildTaskProgressDetail" class="print-queue-muted"></p>
+    </div>
     <div id="buildStatusActions" class="print-queue-status-actions"></div>
   </section>
   <section id="buildIssues" class="print-queue-panel print-orientation-urgent" hidden>
@@ -87,6 +92,7 @@
 </main>
 <script src="/js/auth-guard.js"></script>
 <script src="/js/employee-shell.js"></script>
-<script src="/js/print-build.js?v=redundant-builds-20261214"></script>
+<script src="/js/preform-task-progress.js?v=build-progress-20261214"></script>
+<script src="/js/print-build.js?v=build-progress-20261214"></script>
 </body>
 </html>

@@ -7,6 +7,8 @@ const cookieParser = require('cookie-parser');
 const crypto = require('crypto');
 const { ZipArchive } = require('archiver');
 const sessionsStore = require('./sessionsStore'); // your SQLite session store
+const { createPreformTaskRunner, createPreformTaskRouter } = require('./preformTaskRunner');
+const preformTaskRunner = createPreformTaskRunner({ store: sessionsStore });
 const { formatAwaitingPartsChat } = require('./awaitingPartsNotifications');
 const { getPreformReviewStatus, getPreformReviewFilename } = require('./preformReviewStatus');
 const { createOrderSummaryLoader, mergeOrderPageSummary } = require('./orderPageSummaryService');
@@ -6353,10 +6355,10 @@ router.get('/api/print-queue/preform-builds/:buildId/:artifact/download', async 
   }
 });
 
-router.post('/api/print-queue/preform-build', async (req, res) => {
+router.post('/api/print-queue/preform-build', async function preparePrintQueueBuild(req, res) {
   let auth = null;
   try {
-    auth = resolveAuthenticatedRequest(req, res, { requireUser: true });
+    auth = req.preformTaskAuth || resolveAuthenticatedRequest(req, res, { requireUser: true });
     if (!auth) return;
 
     const queueKey = getPrintQueueKeyFromRequest(req);
@@ -6365,6 +6367,16 @@ router.post('/api/print-queue/preform-build', async (req, res) => {
         success: false,
         error: 'PreForm build preparation is only available for the SLS / Adapter print queue.',
       });
+    }
+    if (req.body?.async === true) {
+      return await preformTaskRunner.respond({ res, auth, operation: 'prepare', input: { queueKey },
+        handler: preparePrintQueueBuild });
+    }
+    const currentTask = sessionsStore.getCurrentPreformTask?.({ shop: auth.shop });
+    if (currentTask && ['queued', 'running', 'recovering'].includes(currentTask.status)
+      && currentTask.id !== req.preformTaskId) {
+      return res.status(409).json({ success: false, task: currentTask,
+        error: 'A build operation is already running. Follow its progress before starting another.' });
     }
 
     const storedQueueItems = sessionsStore.getActivePrintQueueItems({
@@ -6407,7 +6419,8 @@ router.post('/api/print-queue/preform-build', async (req, res) => {
     });
     const { buildResult, project } = await prepareAndSavePreformProject({
       store: sessionsStore, shop: auth.shop, userId: auth.userId, items: needsPrintedItems,
-      settings: printQueueSettings, service: { preparePreformBuildFromQueueItems, completePreformWorkerRequest },
+      settings: printQueueSettings, onProgress: req.preformTaskProgress,
+      service: { preparePreformBuildFromQueueItems, completePreformWorkerRequest },
     });
     buildResult.savedProject = project;
     const movedItemIds = [];
@@ -8596,8 +8609,9 @@ router.get('/track/:token', (req, res) => {
 
 
 router.use(createPrintUploadRouter({ store: sessionsStore, resolveAuth: resolveAuthenticatedRequest, service: { getPrintUploadFolders, uploadPrintModelToDrive } }));
+router.use(createPreformTaskRouter({ store: sessionsStore, resolveAuth: resolveAuthenticatedRequest }));
 router.use(createPreformProjectRouter({
-  store: sessionsStore, resolveAuth: resolveAuthenticatedRequest,
+  store: sessionsStore, resolveAuth: resolveAuthenticatedRequest, taskRunner: preformTaskRunner,
   fetchSheet: fetchPickListSheet, buildCatalog: buildPrintCatalogFromSheet,
   service: { updateSavedPreformProject, getPrintQueueOrientationKeys, getPendingPreformProjectParts, getPreformProjectRecoveryStatus,
     sendPreformArtifact, isRemotePreformManifest, completePreformWorkerRequest },
