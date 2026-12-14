@@ -27,6 +27,21 @@ function serializePreformProject(project) {
 
 function savePreparedPreformProject({ store, shop, userId, items, buildResult }) {
   if (!buildResult.preform?.formFilePath) return null;
+  if (buildResult.manifest.execution?.mode === 'remote') {
+    // The app can commit a worker result before its request receipt is cleared.
+    // Recover that committed project without replacing any later operator edits.
+    const existing = store.getPreformProject({ shop, id: buildResult.manifest.buildId });
+    if (existing) {
+      buildResult.manifest = existing.manifest;
+      if (existing.manifest.preformFormFilePath) buildResult.preform.formFilePath = existing.manifest.preformFormFilePath;
+      if (Array.isArray(existing.manifest.preformBuilds)) buildResult.preform.builds = existing.manifest.preformBuilds;
+      if (existing.manifest.preformSceneCount != null) buildResult.preform.sceneCount = existing.manifest.preformSceneCount;
+      buildResult.hasBuildIssues = Boolean(existing.manifest.missingFiles?.length || existing.manifest.skippedCustomItems?.length);
+      buildResult.partialBuild = Boolean(buildResult.preform && buildResult.hasBuildIssues);
+      buildResult.mode = buildResult.hasBuildIssues ? 'partial-preform' : 'preform';
+      return existing;
+    }
+  }
   // A resumed remote preparation can predate the current queue. Reserve the
   // original cards the worker packed, including their original quantities.
   if (buildResult.manifest.execution?.mode !== 'remote' || !Array.isArray(buildResult.manifest.sourceQueueItems)) {

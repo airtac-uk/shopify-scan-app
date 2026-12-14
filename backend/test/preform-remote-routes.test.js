@@ -203,3 +203,73 @@ test('recovered preparation reserves its original queue snapshot when new jobs h
     1: { projectId: 'sls-build-route' }, 2: { projectId: project.id },
   });
 });
+
+test('retrying an already committed remote preparation returns the current project without undoing later edits', t => {
+  const f = fixture(t);
+  const receipt = { key: 'receipt-key', jobId: 'committed-job' };
+  const staleResult = { manifest: clone(f.project().manifest),
+    preform: { formFilePath: f.files.review, sceneCount: 9, builds: [{ buildId: 'stale-scene' }], packing: { preserve: true } },
+    hasBuildIssues: true, partialBuild: true, mode: 'partial-preform', workerRequest: receipt };
+  const releasedManifest = clone(f.project().manifest);
+  releasedManifest.preformBuilds[0].releasedAt = '2026-12-14T12:00:00.000Z';
+  releasedManifest.exportFilePath = f.files.ready;
+  const released = f.store.savePreformProjectRecord({ shop, id: f.project().id,
+    manifest: releasedManifest, expectedRevision: 1 });
+  const repackedManifest = clone(released.manifest);
+  repackedManifest.preformBuilds[0].releasedAt = null;
+  repackedManifest.exportFilePath = '';
+  repackedManifest.preformFormFilePath = `${repackedManifest.buildDir}/repacked-review.form`;
+  repackedManifest.preformSceneCount = 1;
+  const current = f.store.savePreformProjectRecord({ shop, id: released.id,
+    manifest: repackedManifest, expectedRevision: 2 });
+  const queueBefore = f.db.prepare('SELECT * FROM print_queue_items').all();
+  const reservationsBefore = f.store.getPrintBuildReservations({ shop });
+  const changesBefore = f.db.prepare('SELECT total_changes() AS count').get().count;
+
+  const recovered = savePreparedPreformProject({ store: f.store, shop, userId: 'another-operator',
+    items: [{ id: 99, sku: 'NEW', quantity: 5 }], buildResult: staleResult });
+
+  assert.deepEqual(recovered, current);
+  assert.deepEqual(staleResult.manifest, current.manifest);
+  assert.equal(staleResult.preform.formFilePath, current.manifest.preformFormFilePath);
+  assert.equal(staleResult.preform.sceneCount, 1);
+  assert.deepEqual(staleResult.preform.builds, current.manifest.preformBuilds);
+  assert.deepEqual(staleResult.preform.packing, { preserve: true });
+  assert.equal(staleResult.hasBuildIssues, false);
+  assert.equal(staleResult.partialBuild, false);
+  assert.equal(staleResult.mode, 'preform');
+  assert.equal(staleResult.workerRequest, receipt);
+  assert.equal(recovered.revision, 3);
+  assert.equal(recovered.manifest.preformFormFilePath, `${repackedManifest.buildDir}/repacked-review.form`);
+  assert.deepEqual(f.store.getPreformProject({ shop, id: current.id }), current);
+  assert.deepEqual(f.store.getPrintBuildReservations({ shop }), reservationsBefore);
+  assert.deepEqual(f.db.prepare('SELECT * FROM print_queue_items').all(), queueBefore);
+  assert.equal(f.db.prepare('SELECT total_changes() AS count').get().count, changesBefore);
+  assert.equal(queueBefore[0].stageKey, 'in_build');
+  assert.deepEqual(staleResult.manifest.sourceQueueItems, f.project().manifest.sourceQueueItems);
+});
+
+test('duplicate local preparations retain their existing conflict behavior', t => {
+  const f = fixture(t, { remote: false });
+  const result = { manifest: clone(f.project().manifest), preform: { formFilePath: f.files.review } };
+  assert.throws(() => savePreparedPreformProject({ store: f.store, shop, userId: 'operator',
+    items: result.manifest.sourceQueueItems, buildResult: result }), error => error.status === 409);
+  assert.equal(f.store.getPreformProject({ shop, id: f.project().id }).revision, 1);
+});
+
+test('remote preparation recovery never reuses another shop project with the same build id', t => {
+  const f = fixture(t);
+  const otherShop = 'shop-b.myshopify.com';
+  const original = clone(f.project());
+  f.db.prepare('INSERT INTO print_queue_items VALUES (?,1,?,NULL,NULL,NULL,?,1,?)').run(otherShop, 'needs_printed', 'A', '[]');
+  const otherRoot = `preform-worker://${crypto.createHash('sha256').update(otherShop).digest('hex')}/sls-build-route`;
+  const otherManifest = JSON.parse(JSON.stringify(original.manifest).split(original.manifest.buildDir).join(otherRoot));
+  const result = { manifest: otherManifest, preform: { formFilePath: otherManifest.preformFormFilePath } };
+  const created = savePreparedPreformProject({ store: f.store, shop: otherShop, userId: 'operator',
+    items: otherManifest.sourceQueueItems, buildResult: result });
+  assert.equal(created.revision, 1);
+  assert.equal(created.manifest.buildDir, otherRoot);
+  assert.deepEqual(f.store.getPreformProject({ shop, id: original.id }), original);
+  assert.deepEqual(f.store.getPreformProject({ shop: otherShop, id: created.id }), created);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM preform_projects').get().count, 2);
+});
