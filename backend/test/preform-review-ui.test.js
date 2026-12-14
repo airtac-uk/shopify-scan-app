@@ -25,7 +25,7 @@ function fixture(script, { cached = [], initialProject = project() } = {}) {
     return elements.get(id);
   };
   const state = { project: clone(initialProject), actionError: null,
-    recovery: { entries: [], readyCount: 0, orientationRequiredCount: 0 }, failList: false };
+    recovery: { entries: [], readyCount: 0, orientationRequiredCount: 0 }, failList: false, calls: [] };
   const response = (data, ok = true) => ({ ok, json: async () => clone(data) });
   const context = vm.createContext({
     console, URL, URLSearchParams, Map, Set,
@@ -35,6 +35,7 @@ function fixture(script, { cached = [], initialProject = project() } = {}) {
       history: { replaceState() {} }, localStorage: { getItem: () => JSON.stringify(cached), setItem() {} }, setTimeout() {} },
     fetch: async (url, options = {}) => {
       const pathname = new URL(url, 'http://review.fixture').pathname;
+      state.calls.push({ pathname, method: options.method || 'GET' });
       if (pathname.endsWith('/actions')) return state.actionError
         ? response({ success: false, ...state.actionError, project: state.project }, false)
         : response({ success: true, project: state.project, repackedBuildCount: 1 });
@@ -51,72 +52,50 @@ function fixture(script, { cached = [], initialProject = project() } = {}) {
   return { state, element, run,
     setProject(value = state.project) {
       if (script === 'print-build.js') run(`savedProject = ${JSON.stringify(value)}; activeBuildKey = 'scene-1'; renderBuildProject();`);
-      else run(`savedPreformProjects = [${JSON.stringify(value)}]; renderSavedPreformProjects();`);
+      else state.project = clone(value);
     },
   };
 }
 
-test('restored review links are warned until checked, deduplicate by URL and follow current project status', async () => {
+test('print queue keeps one SLS builds navigation link and hides cached build controls', () => {
+  const html = fs.readFileSync(path.join(frontend, '../print_queue.html'), 'utf8');
+  assert.match(html, /href="\/print_build.html">SLS builds<\/a>/);
+  assert.doesNotMatch(html, /id="printQueueBuildBtn"|id="printQueueSavedBuilds"|id="printQueueUrgentOrientations"/);
   const f = fixture('print-queue.js', { cached: [
-    { href, label: 'Download for review (.form)' }, { href, label: 'Older plain download label' },
+    { href, label: 'Download for review (.form)' },
     { href: '/api/preform-projects/project-1/manifest', label: 'Download Manifest' },
+    { href: '/api/print-queue/preform-builds/legacy/form/download', label: 'Download old build' },
+    { href: '/print_config.html?walkthrough=urgent', label: 'Orient all files' },
   ] });
-  f.run('setStatus("Ready", "info")');
-  const actions = f.element('printQueueStatusActions');
-  assert.equal((actions.innerHTML.match(/href="\/api\/preform-projects\/project-1\/review"/g) || []).length, 1);
-  assert.match(actions.innerHTML, /⚠ Download incomplete \/ review only/);
-  assert.match(actions.innerHTML, /Download Manifest/);
-  f.setProject(project(failure));
-  assert.match(actions.innerHTML, /⚠ Download failed build for review/);
-  assert.match(f.element('printQueueSavedBuildList').innerHTML, /REVIEW ONLY.*Packing failed/);
-  f.setProject(project());
-  assert.doesNotMatch(actions.innerHTML, /⚠|print-queue-status-action--warning/);
+  f.run('setStatus("Ready", "info", [{ href: "/awaiting_parts.html", label: "Awaiting parts" }])');
+  const actions = f.element('printQueueStatusActions').innerHTML;
+  assert.match(actions, /Awaiting parts/);
+  assert.doesNotMatch(actions, /preform-projects|preform-builds|print_config|Download|Orient all/);
+});
+
+test('print queue shows a compact build attention notice without loading build management or recovery controls', async () => {
+  const f = fixture('print-queue.js', { initialProject: { ...project(failure), hasIssues: true } });
+  await f.run('fetchSavedPreformProjects()');
+  f.run('renderUrgentOrientations([{ sku: "B" }])');
+  assert.match(f.element('printQueueBuildNotice').textContent, /1 model needs orientation.*1 saved project needs review.*Open SLS builds/);
+  assert.equal(f.element('printQueueBuildNotice').hidden, false);
+  assert.ok(f.state.calls.every(call => call.method === 'GET'));
+  assert.ok(f.state.calls.every(call => !call.pathname.endsWith('/recovery')));
+  assert.equal(f.run('typeof repackSavedPreformProject'), 'undefined');
+  assert.equal(f.run('typeof preparePreformBuild'), 'undefined');
   f.state.failList = true;
   await f.run('fetchSavedPreformProjects()');
-  assert.match(actions.innerHTML, /⚠ Download incomplete \/ review only/);
-  assert.match(actions.innerHTML, /Could not check/);
+  assert.match(f.element('printQueueBuildNotice').textContent, /Build status could not be checked/);
 });
 
-test('a successful partial repack remains a warning while downloads stay available', async () => {
-  const partial = { ...project(warning), hasIssues: true, missingFiles: [{ sku: 'B', reason: 'File missing' }] };
-  const f = fixture('print-queue.js', { initialProject: partial });
-  f.setProject();
-  await f.run('repackSavedPreformProject("project-1", 2, "repack")');
-  assert.equal(f.element('printQueueStatus').dataset.type, 'warning');
-  assert.match(f.element('printQueueStatus').textContent, /REVIEW ONLY.*Missing models/);
-  assert.match(f.element('printQueueStatusActions').innerHTML, /href="\/api\/preform-projects\/project-1\/review"/);
-  assert.match(f.element('printQueueStatusActions').innerHTML, /⚠ Download incomplete \/ review only/);
-  assert.doesNotMatch(f.element('printQueueStatus').textContent, /Missing model files remain listed for reference/);
-});
-
-test('recovered files needing orientation are actionable directly from the queue and a blocked repack preserves warning downloads', async () => {
-  const pending = { ...project(warning), hasIssues: true, missingFiles: [{ sku: 'B' }] };
-  const f = fixture('print-queue.js', { initialProject: pending, cached: [{ href, label: 'Download for review (.form)' }] });
-  f.state.recovery = { entries: [{ sku: 'B', orientationKey: 'B', status: 'orientation_required', reason: 'Save orientation' }],
-    readyCount: 0, orientationRequiredCount: 1 };
-  await f.run('fetchSavedPreformProjects()');
-  await f.run('refreshSavedPreformRecovery()');
-  assert.match(f.element('printQueueSavedBuildList').innerHTML, /href="\/print_config.html\?orient=B">Orient B/);
-  f.state.actionError = { code: 'PRINT_ORIENTATION_REQUIRED', error: 'Orient B first', orientationRequired: [{ sku: 'B' }] };
-  await f.run('repackSavedPreformProject("project-1", 2)');
-  assert.equal(f.element('printQueueStatus').dataset.type, 'error');
-  assert.match(f.element('printQueueStatus').textContent, /incomplete.*inspection only/);
-  assert.match(f.element('printQueueStatusActions').innerHTML, /walkthrough=urgent/);
-  assert.match(f.element('printQueueStatusActions').innerHTML, /⚠ Download incomplete \/ review only/);
-});
-
-test('packing failures keep a flagged last-saved download after refresh and legacy artifacts never appear verified', async () => {
-  const f = fixture('print-queue.js', { cached: [{ href, label: 'Download for review (.form)' }] });
-  f.setProject();
-  f.state.project = project(failure);
-  f.state.actionError = { error: 'Synthetic packing failure' };
-  await f.run('repackSavedPreformProject("project-1", 2)');
-  assert.equal(f.element('printQueueStatus').dataset.type, 'error');
-  assert.match(f.element('printQueueStatusActions').innerHTML, /⚠ Download failed build for review/);
-  await f.run('fetchSavedPreformProjects()');
-  assert.match(f.element('printQueueSavedBuildList').innerHTML, /Packing failed/);
-  f.run('saveLatestPreformBuildDownloadActions([{href:"/api/print-queue/preform-builds/old/form/download",label:"Download PreForm Project"}]); setStatus("Old file", "info")');
-  assert.match(f.element('printQueueStatusActions').innerHTML, /⚠ Download saved build for inspection only/);
+test('running build progress does not disable normal print queue operations', () => {
+  const f = fixture('print-queue.js');
+  f.run('preformTaskBusy = true; setLoading(false)');
+  assert.equal(f.run('printQueueLoading'), false);
+  assert.equal(f.element('printQueueRefreshBtn').disabled, false);
+  f.run('setLoading(true)');
+  assert.equal(f.run('printQueueLoading'), true);
+  assert.equal(f.element('printQueueRefreshBtn').disabled, true);
 });
 
 test('the review page displays persistent failure warnings without hiding its saved download', async () => {

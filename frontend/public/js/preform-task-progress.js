@@ -5,16 +5,20 @@
   const operationLabels = { prepare: 'Preparing builds', repack: 'Repacking builds', rebuild: 'Regenerating builds',
     overstock: 'Adding overstock', fill_queue: 'Adding queued parts', remove_overstock: 'Removing overstock', release: 'Releasing build' };
 
-  window.createPreformTaskMonitor = function ({ prefix, onState = () => {}, onFinished = () => {}, onUnsupported = () => {} } = {}) {
+  window.createPreformTaskMonitor = function ({ prefix, onState = () => {}, onFinished = () => {}, onUnsupported = () => {}, persistHandled = true } = {}) {
     let task = null, timer = null, requestSequence = 0, discovering = false, connectionError = false, supported = true;
     const handled = new Set();
-    try { for (const id of JSON.parse(window.localStorage?.getItem(SEEN_KEY) || '[]')) handled.add(id); } catch (_) {}
+    if (persistHandled) {
+      try { for (const id of JSON.parse(window.localStorage?.getItem(SEEN_KEY) || '[]')) handled.add(id); } catch (_) {}
+    }
     const element = suffix => document.getElementById(`${prefix}${suffix}`);
     const active = () => Boolean(task && ACTIVE.has(task.status));
     const clearTimer = () => { if (timer !== null) window.clearTimeout?.(timer); timer = null; };
     const remember = id => {
       handled.add(id);
-      try { window.localStorage?.setItem(SEEN_KEY, JSON.stringify([...handled].slice(-20))); } catch (_) {}
+      if (persistHandled) {
+        try { window.localStorage?.setItem(SEEN_KEY, JSON.stringify([...handled].slice(-20))); } catch (_) {}
+      }
     };
     function render() {
       const panel = element('Progress');

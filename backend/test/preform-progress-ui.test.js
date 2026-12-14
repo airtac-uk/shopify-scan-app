@@ -111,22 +111,29 @@ test('lost status connections keep the task busy and reconnect without claiming 
   assert.equal(f.finished.length, 1);
 });
 
-test('a discovered queue task keeps prepare disabled through queue refresh and restores its saved download on completion', async () => {
+test('queue task progress stays read-only, leaves queue controls available and links to the build workspace', async () => {
   const f = fixture({ script: 'print-queue.js' });
   f.state.current = running();
   f.run('initializeQueuePreformTasks()');
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(f.run('printQueueLoading'), true);
+  assert.equal(f.run('printQueueLoading'), false);
   f.run('setLoading(true); setLoading(false)');
-  assert.equal(f.run('printQueueLoading'), true);
-  await f.run('preparePreformBuild()');
+  assert.equal(f.run('printQueueLoading'), false);
+  assert.equal(f.run('typeof preparePreformBuild'), 'undefined');
   assert.equal(f.calls.filter(call => call.options.method === 'POST').length, 0);
   f.state.current = { ...running(), status: 'succeeded', result: { success: true, project: project(),
     downloads: { reviewForm: project().reviewDownloadUrl } } };
   await f.tick();
   assert.equal(f.run('printQueueLoading'), false);
-  assert.match(f.element('printQueueStatus').textContent, /Saved 1 SLS build/);
-  assert.match(f.element('printQueueStatusActions').innerHTML, /project-1\/review/);
+  assert.match(f.element('printQueueStatus').textContent, /Open SLS builds/);
+  assert.doesNotMatch(f.element('printQueueStatusActions').innerHTML, /\/api\/preform-projects/);
+  assert.equal(f.calls.filter(call => call.options.method === 'POST').length, 0);
+  // Observing completion from the queue must not consume the workspace's
+  // pending completion when the operator returns to its original build tab.
+  const workspace = fixture({ stored: f.stored }); workspace.monitor();
+  workspace.state.current = f.state.current;
+  await workspace.run('monitor.discover()');
+  assert.equal(workspace.finished.length, 1);
 });
 
 test('review actions request async work once, stay busy, then apply the saved task result', async () => {
@@ -180,17 +187,16 @@ test('a different project’s completed task preserves the explicit project sele
   assert.match(f.element('buildStatus').textContent, /selected project is unchanged/);
 });
 
-test('submit conflicts attach to the existing task without marking the selected layout as failed', async () => {
-  for (const script of ['print-queue.js', 'print-build.js']) {
-    const f = fixture({ script });
-    if (script === 'print-queue.js') f.run('initializeQueuePreformTasks()');
-    else f.run(`savedProject = ${JSON.stringify(project())}; activeBuildKey = 'scene-1'; initializeBuildTasks();`);
+test('workspace prepare and project-action conflicts attach to the running task without marking the selected layout as failed', async () => {
+  for (const operation of ['prepare', 'repack']) {
+    const f = fixture({ script: 'print-build.js' });
+    f.run(`savedProject = ${JSON.stringify(project())}; activeBuildKey = 'scene-1'; initializeBuildTasks();`);
     await new Promise(resolve => setImmediate(resolve));
     f.state.postError = { error: 'Another build is running.', task: running({ operation: 'repack', projectId: 'other-project' }) };
-    await f.run(script === 'print-queue.js' ? 'preparePreformBuild()' : 'actOnBuild("repack")');
-    assert.equal(f.run(script === 'print-queue.js' ? 'printQueueLoading' : 'buildBusy'), true);
+    await f.run(operation === 'prepare' ? 'prepareSlsBuilds()' : 'actOnBuild("repack")');
+    assert.equal(f.run('buildBusy'), true);
     assert.equal(f.calls.filter(call => call.options.method === 'POST').length, 1);
-    if (script === 'print-build.js') assert.equal(f.run('savedProject.reviewStatus.level'), 'ok');
+    assert.equal(f.run('savedProject.reviewStatus.level'), 'ok');
   }
 });
 

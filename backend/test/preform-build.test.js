@@ -1014,27 +1014,16 @@ test('previous separate-build manifests still download through their existing ZI
   assert.equal(helpers.getExistingPreformBuildArtifacts(buildId).length, 3);
 });
 
-test('the queue offers one project download and explains that all scenes are in that file', () => {
-  const source = fs.readFileSync(path.join(__dirname, '../../frontend/public/js/print-queue.js'), 'utf8');
-  const context = vm.createContext({ console, URL, document: { addEventListener() {} }, window: { location: { origin: 'http://fixture' } } });
-  vm.runInContext(source, context);
-  const result = {
-    manifest: { preformFormFilePath: '/project.form', modelInstanceCount: 5 },
-    preform: { formFilePath: '/project.form', builds: [{}, {}, {}] },
-    downloads: { form: '/form/download', zip: '/zip/download', manifest: '/manifest/download' },
-  };
-  assert.deepEqual(clean(context.getPreformBuildDownloadActions(result)), [
-    { href: '/form/download', label: 'Download PreForm Project' },
-    { href: '/manifest/download', label: 'Download Manifest' },
-  ]);
-  assert.match(context.formatPreformBuildSummary(result), /All 3 builds are included in one \.form project/);
-  result.partialBuild = true;
-  assert.equal(context.getPreformBuildDownloadActions(result)[0].label, 'Download Partial PreForm Project');
-  result.downloads = clean(downloadHelpers({ service: {} }).getPreformBuildDownloads({ savedProject: { id: 'saved-project' } }));
-  assert.deepEqual(clean(context.getPreformBuildDownloadActions(result)).slice(0, 2), [
-    { href: '/api/preform-projects/saved-project/review', label: 'Download for review (.form)' },
-    { href: '/print_build.html?project=saved-project', label: 'Review / top up saved builds' },
-  ]);
+test('saved builds expose one project review file through the SLS workspace, including all held scenes', () => {
+  const downloads = clean(downloadHelpers({ service: {} }).getPreformBuildDownloads({ savedProject: { id: 'saved-project' } }));
+  assert.deepEqual(downloads, {
+    reviewForm: '/api/preform-projects/saved-project/review',
+    review: '/print_build.html?project=saved-project',
+    manifest: '/api/preform-projects/saved-project/manifest',
+  });
+  const html = fs.readFileSync(path.join(__dirname, '../../frontend/public/print_build.html'), 'utf8');
+  assert.equal((html.match(/id="buildReviewDownload"/g) || []).length, 1);
+  assert.match(html, /download includes all scenes, including held builds/i);
 });
 
 const rotationBoundsError = { code: 'TRANSFORM_NOT_ALLOWED', message: 'Model cannot be rotated out of the build volume, because the scene keeps models inside it' };

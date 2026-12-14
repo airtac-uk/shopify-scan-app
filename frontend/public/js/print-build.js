@@ -6,6 +6,10 @@ let buildBusy = false;
 let buildRequestBusy = false;
 let buildTaskBusy = false;
 let buildTaskMonitor = null;
+let buildOrientationRequirements = [];
+let buildOrientationsError = '';
+let buildOrientationsBusy = false;
+let initiatedPrepareTaskId = '';
 let buildViewReady = false;
 let buildViewRequested = false;
 let buildViewLoading = false;
@@ -19,10 +23,12 @@ let stockMatchIndex = 0;
 let stockMatches = [];
 let buildRecovery = null;
 let buildRecoverySequence = 0;
+let otherBuildRecoverySequence = 0;
 const $ = (id) => document.getElementById(id);
 const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
 const percent = (value) => `${Math.round((Number(value) || 0) * 100)}%`;
 const isReturnedBuildProject = () => Boolean(savedProject?.returnedToQueueAt || savedProject?.returnedToQueue || savedProject?.isRedundant);
+const projectSelectorLabel = project => `${new Date(project.createdAt).toLocaleString('en-GB')} · ${project.builds.length} builds${project.hasIssues ? ' · missing models' : project.reviewStatus?.level === 'error' ? ' · needs attention' : project.reviewStatus?.level === 'warning' ? ' · review required' : ''}`;
 
 function clearReturnedBuildDownloads(projectId) {
   const key = 'printQueue.latestPreformDownloadActions';
@@ -43,9 +49,9 @@ function clearReturnedBuildDownloads(projectId) {
 
 function getSavedBuildReviewStatus() {
   if (isReturnedBuildProject()) return { level: 'warning', reviewOnly: true,
-    message: 'This build is redundant: its parts were returned to Needs Printed. Do not print this file; prepare a new build from the queue.' };
+    message: 'This build is redundant: its parts were returned to Needs Printed. Do not print this file; choose Prepare SLS Builds here to pack them again.' };
   const supplied = savedProject?.reviewStatus;
-  const recovery = buildRecovery?.projectId === savedProject?.id && buildRecovery.revision === savedProject?.revision ? buildRecovery : null;
+  const recovery = buildRecovery && savedProject && buildRecovery.projectId === savedProject.id && buildRecovery.revision === savedProject.revision ? buildRecovery : null;
   if (supplied?.level === 'error') return supplied;
   if (Number(recovery?.orientationRequiredCount) > 0) return {
     level: 'warning', reviewOnly: true,
@@ -386,6 +392,7 @@ async function refreshBuildRecovery(force = false) {
   }
   renderBuildRecovery();
   renderBuildReviewWarning();
+  fetchBuildOrientations();
 }
 function setBuildBusy(value) {
   buildRequestBusy = Boolean(value);
@@ -397,6 +404,11 @@ function renderBuildControls() {
   const build = currentBuild();
   const returned = isReturnedBuildProject();
   const editable = !!build && !build.releasedAt && !buildBusy && !returned;
+  if ($('buildPrepare')) {
+    $('buildPrepare').disabled = buildBusy;
+    $('buildPrepare').textContent = buildBusy && activeBuildOperation === 'prepare' ? 'Preparing builds…' : 'Prepare SLS Builds';
+  }
+  if ($('buildClearUnusedOrientations')) $('buildClearUnusedOrientations').disabled = buildBusy || buildOrientationsBusy;
   const packingInvalid = savedProject?.reviewStatus?.issues?.some(issue => issue.code === 'PACKING_INVALID');
   $('buildRelease').disabled = !editable || !build.readiness.eligible || packingInvalid;
   $('buildPackStock').disabled = !editable || !stockCart.length;
@@ -425,7 +437,7 @@ function renderBuildProject() {
   if ($('buildReleaseActions')) $('buildReleaseActions').hidden = returned;
   if (returned) {
     const projects = [savedProject, ...savedProjectList.filter(project => project.id !== savedProject.id)];
-    $('buildProjectSelect').innerHTML = projects.map(project => `<option value="${escapeHtml(project.id)}">${escapeHtml(new Date(project.createdAt).toLocaleString('en-GB'))} · ${project.id === savedProject.id ? 'redundant — parts returned to queue' : `${project.builds.length} builds`}</option>`).join('');
+    $('buildProjectSelect').innerHTML = projects.map(project => `<option value="${escapeHtml(project.id)}">${project.id === savedProject.id ? `${escapeHtml(new Date(project.createdAt).toLocaleString('en-GB'))} · redundant — parts returned to queue` : escapeHtml(projectSelectorLabel(project))}</option>`).join('');
     $('buildProjectSelect').value = savedProject.id;
   }
   $('buildReviewDownload').hidden = !savedProject?.reviewDownloadUrl;
@@ -492,9 +504,14 @@ async function loadSavedBuild(projectId = null) {
   try {
     const list = await readBuildResponse(await fetch('/api/preform-projects', { headers: { Accept: 'application/json' } }));
     savedProjectList = list.projects || [];
-    $('buildProjectSelect').innerHTML = savedProjectList.map((project) => `<option value="${escapeHtml(project.id)}">${escapeHtml(new Date(project.createdAt).toLocaleString('en-GB'))} · ${project.builds.length} builds</option>`).join('');
+    $('buildProjectSelect').innerHTML = savedProjectList.map((project) => `<option value="${escapeHtml(project.id)}">${escapeHtml(projectSelectorLabel(project))}</option>`).join('');
     const id = projectId || new URLSearchParams(window.location.search).get('project') || savedProjectList[0]?.id;
-    if (!id) { setBuildStatus('No saved SLS builds yet. Prepare a build from Print Queue.'); return; }
+    if (!id) {
+      savedProject = null; activeBuildKey = ''; renderBuildProject();
+      setBuildStatus('No saved SLS builds yet. Choose Prepare SLS Builds to pack the available work in Needs Printed.');
+      refreshOtherBuildRecovery();
+      return;
+    }
     const data = await readBuildResponse(await fetch(`/api/preform-projects/${encodeURIComponent(id)}`, { headers: { Accept: 'application/json' } }));
     savedProject = data.project;
     if (isReturnedBuildProject()) {
@@ -507,6 +524,7 @@ async function loadSavedBuild(projectId = null) {
     window.history.replaceState(null, '', url);
     renderBuildProject();
     refreshBuildRecovery(true);
+    refreshOtherBuildRecovery(true);
     await Promise.all([fetchIncomingJobs(), showBuildContents()]);
     const review = getSavedBuildReviewStatus();
     setBuildStatus(review.level !== 'ok' ? `REVIEW ONLY — ${review.message}`
@@ -551,6 +569,129 @@ function renderStockCart() {
   renderBuildControls();
 }
 let activeBuildOperation = '';
+async function refreshOtherBuildRecovery(force = false) {
+  const sequence = ++otherBuildRecoverySequence;
+  const selectedProjectId = savedProject?.id;
+  const projects = savedProjectList.filter(project => project.hasIssues && project.id !== selectedProjectId);
+  const results = await Promise.all(projects.map(async project => {
+    try {
+      const data = await readBuildResponse(await fetch(`/api/preform-projects/${encodeURIComponent(project.id)}/recovery${force ? '?refresh=1' : ''}`, { headers: { Accept: 'application/json' } }));
+      if (data.revision !== project.revision) return { project, message: 'This project changed. Open it to review the latest version.' };
+      const recovery = data.recovery || {};
+      const messages = [];
+      if (recovery.readyCount) messages.push(`${recovery.readyCount} previously missing ${recovery.readyCount === 1 ? 'model is' : 'models are'} ready. Open this project to regenerate its builds.`);
+      if (recovery.orientationRequiredCount) messages.push(`${recovery.orientationRequiredCount} recovered ${recovery.orientationRequiredCount === 1 ? 'model needs' : 'models need'} orientation first.`);
+      if (recovery.error) messages.push('Model availability could not be checked. Open the project to retry.');
+      return messages.length ? { project, message: messages.join(' ') } : null;
+    } catch (_) { return { project, message: 'Model availability could not be checked. Open the project to retry.' }; }
+  }));
+  if (sequence !== otherBuildRecoverySequence || savedProject?.id !== selectedProjectId) return;
+  const notices = results.filter(Boolean);
+  if ($('buildOtherRecovery')) $('buildOtherRecovery').hidden = notices.length === 0;
+  if ($('buildOtherRecoveryList')) $('buildOtherRecoveryList').innerHTML = notices.map(({ project, message }) => `<li><a href="/print_build.html?project=${encodeURIComponent(project.id)}">${escapeHtml(new Date(project.createdAt).toLocaleString('en-GB'))}</a> — ${escapeHtml(message)}</li>`).join('');
+  await fetchBuildOrientations();
+}
+function renderBuildOrientations(requirements = buildOrientationRequirements) {
+  buildOrientationRequirements = (Array.isArray(requirements) ? requirements : []).filter(item => item?.sku);
+  const panel = $('buildOrientations');
+  if (panel) panel.hidden = !buildOrientationRequirements.length && !buildOrientationsError;
+  if ($('buildOrientationsSummary')) $('buildOrientationsSummary').textContent = buildOrientationsError
+    || `${buildOrientationRequirements.length} ${buildOrientationRequirements.length === 1 ? 'file needs' : 'files need'} orientation before preparation. Flags clear when oriented or no longer needed.`;
+  if ($('buildOrientationsList')) $('buildOrientationsList').innerHTML = buildOrientationRequirements.map(item => {
+    const fileName = String(item.driveFile?.name || '').trim();
+    const label = item.sku.startsWith('DRIVEFILE:') ? fileName || item.title || 'Custom file' : item.sku;
+    const reason = item.status === 'stale' ? 'Drive file changed' : 'not oriented';
+    return `<li><a href="/print_config.html?walkthrough=urgent&amp;orient=${encodeURIComponent(item.sku)}">${escapeHtml(label)}${fileName && label !== fileName ? ` (${escapeHtml(fileName)})` : ''} — ${reason}</a></li>`;
+  }).join('');
+}
+async function fetchBuildOrientations() {
+  try {
+    const data = await readBuildResponse(await fetch('/api/print-queue/orientation-requests', { headers: { Accept: 'application/json' } }));
+    buildOrientationsError = '';
+    renderBuildOrientations(data.requirements);
+  } catch (_) {
+    buildOrientationsError = 'Could not check required orientations. Refresh to try again.';
+    renderBuildOrientations();
+  }
+}
+async function clearUnusedBuildOrientations() {
+  if (buildBusy || buildOrientationsBusy) return;
+  buildOrientationsBusy = true; renderBuildControls();
+  try {
+    const data = await readBuildResponse(await fetch('/api/print-queue/orientation-requests/clear-unused', {
+      method: 'POST', headers: { Accept: 'application/json' },
+    }));
+    buildOrientationsError = ''; renderBuildOrientations(data.requirements);
+    setBuildStatus(data.removedCount ? `Cleared ${data.removedCount} unused orientation ${data.removedCount === 1 ? 'flag' : 'flags'}.`
+      : 'No unused flags found. Remaining files are still needed by queued work or saved builds.', 'success');
+  } catch (error) { setBuildStatus(error.message, 'error'); }
+  finally { buildOrientationsBusy = false; renderBuildControls(); }
+}
+function rememberPreparedTask(id) {
+  initiatedPrepareTaskId = id || '';
+  try {
+    if (id) window.sessionStorage?.setItem('slsBuilds.prepareTask', id);
+    else window.sessionStorage?.removeItem('slsBuilds.prepareTask');
+  } catch (_) { /* Preparing still works if browser storage is unavailable. */ }
+}
+function isOwnPreparedTask(task) {
+  if (!initiatedPrepareTaskId) {
+    try { initiatedPrepareTaskId = window.sessionStorage?.getItem('slsBuilds.prepareTask') || ''; } catch (_) {}
+  }
+  return task?.operation === 'prepare' && task.id === initiatedPrepareTaskId;
+}
+function showBuildPreparationError(error) {
+  setBuildStatus(error.message, 'error');
+  if (error.data?.code === 'PRINT_ORIENTATION_REQUIRED') {
+    buildOrientationsError = ''; renderBuildOrientations(error.data.orientationRequired);
+    $('buildStatusActions').innerHTML = '<a class="print-queue-status-action" href="/print_config.html?walkthrough=urgent">Orient flagged files, then prepare again</a>';
+  }
+}
+async function prepareSlsBuilds(task = null) {
+  if (!task && buildBusy) return;
+  activeBuildOperation = 'prepare'; setBuildBusy(true);
+  $('buildStatusActions').innerHTML = '';
+  setBuildStatus('Checking queued parts and saved orientations, then preparing SLS builds…', 'info');
+  try {
+    if (task && task.status !== 'succeeded') throw buildTaskFailure(task);
+    const data = task ? task.result : await readBuildResponse(await fetch('/api/print-queue/preform-build', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ queueKey: 'sls', ...(buildTaskMonitor ? { async: true } : {}) }),
+    }));
+    if (data.task && buildTaskMonitor) {
+      rememberPreparedTask(data.task.id);
+      await buildTaskMonitor.watch(data.task);
+      return;
+    }
+    if (data.project?.id) {
+      stockCart = []; selectedIncoming = null; activeBuildKey = ''; buildViewRequested = false;
+      setBuildBusy(false);
+      await loadSavedBuild(data.project.id);
+      const review = getSavedBuildReviewStatus();
+      setBuildStatus(review.level === 'ok' ? 'SLS builds prepared and saved for review.'
+        : `REVIEW ONLY — ${review.message}`, review.level === 'ok' ? 'success' : review.level);
+    } else {
+      const issues = [...(data.manifest?.missingFiles || []), ...(data.manifest?.skippedCustomItems || [])]
+        .map(part => `${part.sku || part.title || part.customFileName || 'Model'}: ${part.reason || 'file unavailable'}`);
+      setBuildStatus(issues.length
+        ? `No saved build was created. ${issues.join('; ')}. Add or correct these model files, then prepare again.`
+        : 'No saved build was created. Check the PreForm connection and build settings before retrying.', 'warning');
+    }
+    rememberPreparedTask('');
+  } catch (error) {
+    if (error.data?.task && buildTaskMonitor) {
+      await buildTaskMonitor.watch(error.data.task);
+      setBuildStatus('A build task is already running. Follow its progress above; refreshing reconnects to it.', 'info');
+    } else {
+      showBuildPreparationError(error);
+      if (!task && buildTaskMonitor && !error.data) buildTaskMonitor.discover();
+    }
+    if (task) rememberPreparedTask('');
+  } finally {
+    activeBuildOperation = ''; setBuildBusy(false);
+    fetchBuildOrientations();
+  }
+}
 function buildTaskFailure(task) {
   const data = task.error || {};
   const error = new Error(data.message || data.error || 'The build task was interrupted. Check saved builds, then retry.');
@@ -563,17 +704,21 @@ function initializeBuildTasks() {
     onUnsupported() { buildTaskMonitor = null; buildTaskBusy = false; setBuildBusy(buildRequestBusy); },
     onState(task, state) {
       buildTaskBusy = state.active || state.discovering;
+      if (state.active && task?.operation === 'prepare') activeBuildOperation = 'prepare';
       setBuildBusy(buildRequestBusy);
     },
     async onFinished(task) {
+      await fetchBuildOrientations();
       const resultProject = task.result?.project || task.error?.project;
       if (resultProject?.returnedToQueueAt || resultProject?.isRedundant) {
         clearReturnedBuildDownloads(resultProject.id);
         if (savedProject?.id === resultProject.id) { savedProject = resultProject; renderBuildProject(); }
-        setBuildStatus('The old build is redundant — its parts were returned to Needs Printed. Prepare a new build from the queue.', 'warning');
-        $('buildStatusActions').innerHTML = '<a class="print-queue-status-action" href="/print_queue.html">Go to Print Queue</a>';
+        setBuildStatus('The old build is redundant — its parts were returned to Needs Printed. Choose Prepare SLS Builds here to pack them again.', 'warning');
+        $('buildStatusActions').innerHTML = '';
+        if (isOwnPreparedTask(task)) rememberPreparedTask('');
         return;
       }
+      if (isOwnPreparedTask(task)) { await prepareSlsBuilds(task); return; }
       if (!savedProject || task.operation === 'prepare' || task.projectId !== savedProject.id) {
         const requestedProject = new URLSearchParams(window.location.search).get('project');
         if (task.status === 'succeeded' && resultProject?.id) {
@@ -585,7 +730,7 @@ function initializeBuildTasks() {
             $('buildStatusActions').innerHTML = `<a class="print-queue-status-action" href="/print_build.html?project=${encodeURIComponent(resultProject.id)}">Review the completed build</a>`;
           }
         }
-        else if (task.status !== 'succeeded') setBuildStatus(buildTaskFailure(task).message, 'error');
+        else if (task.status !== 'succeeded') showBuildPreparationError(buildTaskFailure(task));
         return;
       }
       await actOnBuild(task.operation, {}, task);
@@ -625,7 +770,7 @@ async function actOnBuild(operation, extra = {}, task = null) {
       buildRecoverySequence += 1;
       renderBuildProject();
       setBuildStatus(`Returned ${data.returnedItemCount} ${data.returnedItemCount === 1 ? 'job' : 'jobs'} to Needs Printed. The old project and all its builds are now redundant. Quantities and instructions are unchanged. Return any other saved projects you want to combine, then choose Prepare SLS Builds to pack them together.`, 'success');
-      $('buildStatusActions').innerHTML = '<a class="print-queue-status-action" href="/print_queue.html">Go to Print Queue</a>';
+      $('buildStatusActions').innerHTML = '';
       return;
     }
     activeBuildKey = operation !== 'rebuild' && savedProject.builds.some((build) => build.key === selectedKey) ? selectedKey
@@ -778,6 +923,8 @@ async function showBuildContents() {
 }
 
 document.addEventListener('DOMContentLoaded', () => {
+  $('buildPrepare')?.addEventListener('click', () => prepareSlsBuilds());
+  $('buildClearUnusedOrientations')?.addEventListener('click', clearUnusedBuildOrientations);
   $('buildProjectSelect').addEventListener('change', () => { activeBuildKey = ''; buildContentsScope = 'build'; stockCart = []; selectedIncoming = null; buildViewRequested = false; loadSavedBuild($('buildProjectSelect').value); });
   $('buildSceneSelect').addEventListener('change', async () => {
     activeBuildKey = $('buildSceneSelect').value; buildContentsScope = 'build'; stockCart = []; renderBuildProject(); await showBuildContents();
@@ -795,7 +942,7 @@ document.addEventListener('DOMContentLoaded', () => {
     buildContentsScope = 'build'; stockCart = [];
     renderBuildProject(); await showBuildContents();
   });
-  $('buildRefresh').addEventListener('click', () => { selectedIncoming = null; loadStockCatalog(); loadSavedBuild(savedProject?.id); });
+  $('buildRefresh').addEventListener('click', () => { selectedIncoming = null; loadStockCatalog(); loadSavedBuild(savedProject?.id); fetchBuildOrientations(); });
   $('buildResetView').addEventListener('click', () => buildViewer?.reset());
   $('buildLoadView').addEventListener('click', () => { buildViewRequested = true; showBuildContents(); });
   $('buildRetry').addEventListener('click', () => actOnBuild('rebuild'));
@@ -848,11 +995,11 @@ document.addEventListener('DOMContentLoaded', () => {
     const button = event.target.closest('[data-overstock-remove]');
     if (button) actOnBuild('remove_overstock', { sku: button.dataset.overstockRemove });
   });
-  loadSavedBuild().finally(initializeBuildTasks); loadStockCatalog();
+  loadSavedBuild().finally(initializeBuildTasks); loadStockCatalog(); fetchBuildOrientations();
   window.addEventListener('focus', () => {
-    if (!buildBusy) refreshBuildRecovery(true);
+    if (!buildBusy) { refreshBuildRecovery(true); refreshOtherBuildRecovery(true); }
     if (buildTaskMonitor && !buildTaskMonitor.active) buildTaskMonitor.discover();
   });
-  window.addEventListener('storage', (event) => { if (event.key === 'printModelOrientationUpdatedAt' && !buildBusy) refreshBuildRecovery(true); });
-  window.setInterval(() => { if (!buildBusy && !document.hidden) refreshBuildRecovery(); }, 30000);
+  window.addEventListener('storage', (event) => { if (event.key === 'printModelOrientationUpdatedAt' && !buildBusy) { refreshBuildRecovery(true); refreshOtherBuildRecovery(true); } });
+  window.setInterval(() => { if (!buildBusy && !document.hidden) { refreshBuildRecovery(); refreshOtherBuildRecovery(); } }, 30000);
 });

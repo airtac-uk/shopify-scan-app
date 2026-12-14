@@ -76,10 +76,8 @@ let stlPreviewRenderSession = 0;
 let latestPreformBuildDownloadActions = loadLatestPreformBuildDownloadActions();
 let urgentOrientationRequirements = [];
 let urgentOrientationListLoaded = false;
-let activePreformRepackId = '';
-let activePreformOperation = '';
-let savedPreformProjects = [];
-let savedPreformRecoverySequence = 0;
+let savedBuildAttentionCount = 0;
+let savedBuildStatusUnavailable = false;
 let currentPrintStatusActions = [];
 
 function getProjectReviewStatus(project) {
@@ -107,26 +105,12 @@ function getProjectReviewStatus(project) {
     message: 'The saved download has not been checked. Inspect it in PreForm before printing.' };
 }
 
-function normalizePreformStatusAction(action) {
-  const href = String(action?.href || '').trim();
-  const match = href.match(/^\/api\/preform-projects\/([^/?#]+)\/(review|export)(?:[?#]|$)/);
-  if (!match) {
-    if (/^\/api\/print-queue\/preform-builds\/[^/?#]+\/(?:form|zip)\/download(?:[?#]|$)/.test(href)) return {
-      ...action, warning: true, label: '⚠ Download saved build for inspection only',
-      title: 'This saved artifact has not been checked. Inspect its contents and layout in PreForm before printing.',
-    };
-    return action;
-  }
-  let projectId;
-  try { projectId = decodeURIComponent(match[1]); } catch (err) { return action; }
-  const project = savedPreformProjects.find(item => item.id === projectId);
-  const review = getProjectReviewStatus(project);
-  const warning = review.level !== 'ok';
-  return { ...action,
-    label: warning ? (review.level === 'error' ? '⚠ Download failed build for review (.form)' : '⚠ Download incomplete / review only (.form)')
-      : match[2] === 'export' ? 'Download released builds (.form)' : 'Download for review (.form)',
-    warning, title: warning ? review.message : '',
-  };
+function isBuildStatusAction(action) {
+  try {
+    const pathname = new URL(action?.href || '', window.location.origin).pathname;
+    return /^\/api\/(?:preform-projects|print-queue\/preform-builds)(?:\/|$)/.test(pathname)
+      || ['/print_build.html', '/print_config.html'].includes(pathname);
+  } catch (_) { return false; }
 }
 
 function renderQueueStatusActions() {
@@ -227,12 +211,12 @@ function mergeStatusActions(actions = []) {
   [...actions, ...latestPreformBuildDownloadActions].forEach((action) => {
     const href = String(action?.href || '').trim();
     const label = String(action?.label || '').trim();
-    if (!href || !label) return;
+    if (!href || !label || isBuildStatusAction(action)) return;
 
     const key = href;
     if (seen.has(key)) return;
     seen.add(key);
-    merged.push(normalizePreformStatusAction({ ...action, href, label }));
+    merged.push({ ...action, href, label });
   });
   return merged;
 }
@@ -302,30 +286,13 @@ function isManualCadPrintItem(item) {
 
 function setLoading(isLoading) {
   printQueueRequestLoading = Boolean(isLoading);
-  printQueueLoading = printQueueRequestLoading || preformTaskBusy;
+  printQueueLoading = printQueueRequestLoading;
   const spinner = document.getElementById('printQueueSpinner');
   const refreshBtn = document.getElementById('printQueueRefreshBtn');
-  const buildBtn = document.getElementById('printQueueBuildBtn');
-
   if (spinner) spinner.style.display = printQueueLoading ? 'inline-block' : 'none';
   if (refreshBtn) refreshBtn.disabled = printQueueLoading;
-  if (buildBtn) buildBtn.disabled = printQueueLoading || !PRINT_QUEUE_CONFIG.supportsPreformBuild
-    || !printQueueItems.some((item) => !isManualCadPrintItem(item) && (!item.isRework || (item.childItems || []).some((part) => !part.isRework))
-      && item.stageKey === 'needs_printed' && !item.savedBuild);
   document.querySelectorAll('[data-print-add-sku]').forEach((button) => {
     button.disabled = Boolean(printCatalogAddingSku) || Boolean(getCatalogAddedFeedback(button.getAttribute('data-print-add-sku')));
-  });
-  document.querySelectorAll('[data-preform-repack-id]').forEach((button) => {
-    button.disabled = printQueueLoading;
-    button.textContent = button.dataset.preformRepackId === activePreformRepackId && activePreformOperation === 'repack' ? 'Repacking…' : 'Repack all builds';
-  });
-  document.querySelectorAll('[data-preform-rebuild-id]').forEach((button) => {
-    button.disabled = printQueueLoading;
-    button.textContent = button.dataset.preformRebuildId === activePreformRepackId && activePreformOperation === 'rebuild' ? 'Regenerating…' : 'Regenerate builds';
-  });
-  document.querySelectorAll('[data-preform-return-id]').forEach((button) => {
-    button.disabled = printQueueLoading;
-    button.textContent = button.dataset.preformReturnId === activePreformRepackId && activePreformOperation === 'return_to_queue' ? 'Returning parts…' : 'Return parts to queue';
   });
 }
 
@@ -1589,7 +1556,7 @@ async function fetchPrintQueue({ silent = false, includeCatalog = false } = {}) 
     if (!silent) {
       const ready = new URLSearchParams(window.location.search).get('orientationReady') === '1';
       setStatus(ready && urgentOrientationListLoaded && urgentOrientationRequirements.length === 0
-        ? 'Orientations saved. Choose Prepare SLS Builds to check the queue and pack your builds.'
+        ? 'Orientations saved. Open SLS builds to prepare the queued parts.'
         : `Loaded ${printQueueItems.length} ${PRINT_QUEUE_CONFIG.label} jobs.`, 'success');
     }
   } catch (err) {
@@ -1819,438 +1786,65 @@ function formatPutAwayResultMessage(data) {
   ].filter(Boolean).join(' ');
 }
 
-function formatPreformMissingFile(file) {
-  const sku = String(file?.sku || '').trim();
-  const title = String(file?.title || '').trim();
-  const label = sku || title || 'Unnamed part';
-  const quantity = Math.max(1, Number(file?.quantity) || 1);
-  const fileLabel = `${label}.form/.stl/.3mf`;
-
-  return quantity > 1 ? `${fileLabel} (x${quantity})` : fileLabel;
-}
-
-function formatPreformCustomIssue(item) {
-  const title = String(item?.title || '').trim() || 'Unnamed custom job';
-  const quantity = Math.max(1, Number(item?.quantity) || 1);
-  return quantity > 1 ? `${title} (x${quantity})` : title;
-}
-
-function formatPreformIssueInstructions(missingFiles, skippedCustomItems) {
+function renderQueueBuildNotice() {
+  const notice = document.getElementById('printQueueBuildNotice');
+  if (!notice) return;
   const messages = [];
-  const missingList = missingFiles.map(formatPreformMissingFile).filter(Boolean);
-  const customList = skippedCustomItems.map(formatPreformCustomIssue).filter(Boolean);
-
-  if (missingList.length > 0) {
-    messages.push(`Missing or misnamed model files: ${missingList.join(', ')}. Upload these as FORM/STL/3MF files, or correct the filenames in Google Drive.`);
-  }
-  if (customList.length > 0) {
-    messages.push(`Custom jobs missing a Drive file link: ${customList.join(', ')}.`);
-  }
-
-  return messages;
+  if (urgentOrientationRequirements.length) messages.push(`${urgentOrientationRequirements.length} ${urgentOrientationRequirements.length === 1 ? 'model needs' : 'models need'} orientation`);
+  if (savedBuildAttentionCount) messages.push(`${savedBuildAttentionCount} saved ${savedBuildAttentionCount === 1 ? 'project needs' : 'projects need'} review`);
+  if (savedBuildStatusUnavailable) messages.push('Build status could not be checked');
+  notice.hidden = !messages.length;
+  notice.textContent = messages.length ? `${messages.join(' · ')}. Open SLS builds for details.` : '';
 }
 
 function renderUrgentOrientations(requirements) {
-  urgentOrientationRequirements = (Array.isArray(requirements) ? requirements : [])
-    .filter((item) => item?.sku);
+  urgentOrientationRequirements = (Array.isArray(requirements) ? requirements : []).filter(item => item?.sku);
   urgentOrientationListLoaded = true;
-  const panel = document.getElementById('printQueueUrgentOrientations');
-  const summary = document.getElementById('printQueueUrgentSummary');
-  const list = document.getElementById('printQueueUrgentList');
-  if (panel) panel.hidden = urgentOrientationRequirements.length === 0;
-  if (summary) summary.textContent = `${urgentOrientationRequirements.length} ${urgentOrientationRequirements.length === 1 ? 'file needs' : 'files need'} attention before build preparation. Flags clear when oriented or no longer needed by queued work or saved builds.`;
-  if (list) list.innerHTML = urgentOrientationRequirements.map((item) => `
-    <li><a href="/print_config.html?walkthrough=urgent&amp;orient=${encodeURIComponent(item.sku)}">${escapeHtml(formatOrientationRequirement(item))}</a></li>
-  `).join('');
+  renderQueueBuildNotice();
 }
 
 async function fetchUrgentOrientations() {
   try {
-    const response = await fetch('/api/print-queue/orientation-requests', { headers: { Accept: 'application/json' } });
-    const data = await readJsonResponse(response, 'Could not load urgent orientations');
+    const data = await readJsonResponse(await fetch('/api/print-queue/orientation-requests', {
+      headers: { Accept: 'application/json' },
+    }), 'Could not check model orientations');
     renderUrgentOrientations(data.requirements);
-  } catch (err) {
-    urgentOrientationListLoaded = false;
-    const summary = document.getElementById('printQueueUrgentSummary');
-    if (summary) summary.textContent = 'Could not refresh the urgent list. Refresh the queue to try again.';
-  }
-}
-
-async function clearUnusedOrientations() {
-  const button = document.getElementById('printQueueClearUnusedOrientations');
-  if (button?.disabled) return;
-  if (button) button.disabled = true;
-  try {
-    const data = await readJsonResponse(await fetch('/api/print-queue/orientation-requests/clear-unused', {
-      method: 'POST', headers: { Accept: 'application/json' },
-    }), 'Could not clear unused orientation flags');
-    renderUrgentOrientations(data.requirements);
-    setStatus(data.removedCount
-      ? `Cleared ${data.removedCount} unused orientation ${data.removedCount === 1 ? 'flag' : 'flags'}.`
-      : 'No unused flags found. Remaining files are needed by queued work or pending build parts.', 'success');
-  } catch (err) { setStatus(err.message, 'error'); }
-  finally { if (button) button.disabled = false; }
-}
-
-function formatOrientationRequirement(requirement) {
-  const sku = String(requirement?.sku || '').trim();
-  const status = String(requirement?.status || '').trim();
-  const fileName = String(requirement?.driveFile?.name || '').trim();
-  const reason = status === 'stale'
-    ? 'Drive file changed'
-    : 'not oriented';
-  const label = sku.startsWith('DRIVEFILE:') ? (fileName || requirement.title || 'Custom file') : sku;
-  return [label, fileName && label !== fileName ? `(${fileName})` : '', reason].filter(Boolean).join(' ');
+  } catch (_) { urgentOrientationListLoaded = false; }
 }
 
 function formatOrientationRequiredSummary(requirements) {
-  const items = Array.isArray(requirements) ? requirements : [];
-  const labels = items.map(formatOrientationRequirement).filter(Boolean);
-  const labelSummary = labels.join(', ');
-
-  return [
-    'Build blocked: STL/3MF parts, including sub SKUs and custom files, need a saved orientation matching the current file. FORM files use their embedded orientation automatically.',
-    labelSummary ? `Orient these files: ${labelSummary}.` : '',
-    'These files are flagged as urgent. Open the walkthrough to orient and save them one by one.',
-  ].filter(Boolean).join(' ');
+  const count = Array.isArray(requirements) ? requirements.length : 0;
+  return `${count || 'Some'} ${count === 1 ? 'model needs' : 'models need'} a saved orientation. Open SLS builds to review the flagged files.`;
 }
 
-function getOrientationRequiredActions(requirements) {
-  const items = Array.isArray(requirements) ? requirements : [];
-  const actions = [];
-
-  if (items.length) {
-    actions.push({
-      href: '/print_config.html?walkthrough=urgent',
-      label: `Orient all ${items.length} flagged ${items.length === 1 ? 'file' : 'files'}`,
-    });
-  }
-  actions.push({
-    href: '/print_config.html',
-    label: 'Open Orientation Library',
-  });
-
-  return actions;
-}
-
-function getPreformBuildDownloadActions(data) {
-  const downloads = data?.downloads && typeof data.downloads === 'object' ? data.downloads : {};
-  const actions = [];
-  const buildCount = Array.isArray(data?.preform?.builds) ? data.preform.builds.length : 0;
-  if (downloads.reviewForm) actions.push({ href: downloads.reviewForm, label: 'Download for review (.form)' });
-  if (downloads.review) actions.push({ href: downloads.review, label: 'Review / top up saved builds' });
-
-  if (downloads.form) {
-    actions.push({
-      href: downloads.form,
-      label: data?.partialBuild ? 'Download Partial PreForm Project' : 'Download PreForm Project',
-    });
-  } else if (downloads.zip) {
-    actions.push({
-      href: downloads.zip,
-      label: data?.partialBuild
-        ? 'Download Partial Build Zip'
-        : (buildCount > 1 ? 'Download Builds Zip' : 'Download Build Zip'),
-    });
-  }
-
-  if (downloads.manifest) {
-    actions.push({
-      href: downloads.manifest,
-      label: 'Download Manifest',
-    });
-  }
-
-  return actions;
-}
-
-function formatPreformDensity(value) {
-  const density = Number(value);
-  return Number.isFinite(density) && density > 0 ? `${Math.round(density * 100)}%` : '-';
-}
-
-function formatPreformBuildDensitySummary(preform) {
-  const builds = Array.isArray(preform?.builds) ? preform.builds : [];
-  if (builds.length <= 1) return '';
-
-  const densityLabels = builds.map((build, index) => {
-    const layerCount = Number(build.layerCount || 0);
-    const layerLabel = layerCount > 0 ? `, ${layerCount} layers` : '';
-    return `Build ${index + 1}: ${formatPreformDensity(build.buildDensity)}${layerLabel}`;
-  });
-  return `Densities: ${densityLabels.join(', ')}.`;
-}
-
-function formatPreformBuildSummary(data) {
-  const manifest = data?.manifest || {};
-  const preform = data?.preform || null;
-  const missingFiles = Array.isArray(manifest.missingFiles) ? manifest.missingFiles : [];
-  const skippedCustomItems = Array.isArray(manifest.skippedCustomItems) ? manifest.skippedCustomItems : [];
-  const movedCount = Array.isArray(data?.movedItemIds) ? data.movedItemIds.length : 0;
-  const issueCount = missingFiles.length + skippedCustomItems.length;
-  const resolvedPartCount = Number(manifest.resolvedPartCount || 0);
-  const modelInstanceCount = Number(manifest.modelInstanceCount || 0);
-  const issueInstructions = formatPreformIssueInstructions(missingFiles, skippedCustomItems);
-  if (data.project) {
-    const review = getProjectReviewStatus(data.project);
-    return [data.resumedPreparation ? 'Recovered the previous preparation. New queue changes remain available for the next build.' : '',
-      review.level !== 'ok' ? `REVIEW ONLY — ${review.message}` : '',
-      `Saved ${data.project.builds.length} SLS ${data.project.builds.length === 1 ? 'build' : 'builds'} for review.`,
-      'All parts are packed together, with saved X/Y tilt preserved and Z rotation free.',
-      'Open builds are kept for later or topped up with queued work and selected overstock.',
-      'Release needs 90% build height and at least 20% packing density; 30% is ideal.',
-      ...issueInstructions, 'Queue cards stay reserved until their parts are released.'].filter(Boolean).join(' ');
-  }
-  const buildCount = Array.isArray(preform?.builds) ? preform.builds.length : 0;
-  const buildLabel = buildCount > 1 ? `${buildCount} PreForm builds` : 'PreForm build';
-  const densitySummary = formatPreformBuildDensitySummary(preform);
-  const projectSummary = manifest.preformFormFilePath
-    ? `All ${buildCount} ${buildCount === 1 ? 'build is' : 'builds are'} included in one .form project.`
-    : '';
-
-  if (preform?.formFilePath) {
-    if (issueCount > 0) {
-      return [
-        `Created partial ${buildLabel} with ${modelInstanceCount} model ${modelInstanceCount === 1 ? 'instance' : 'instances'}, but it is missing parts.`,
-        projectSummary,
-        densitySummary,
-        'Do not treat this as a complete build until the missing files are fixed.',
-        ...issueInstructions,
-        'Cards were left in Needs Printed.',
-      ].filter(Boolean).join(' ');
-    }
-
-    return [
-      `Created ${buildLabel} with ${modelInstanceCount} model ${modelInstanceCount === 1 ? 'instance' : 'instances'}.`,
-      projectSummary,
-      'Spacing: 4 mm between parts and 5 mm from the walls.',
-      densitySummary,
-      movedCount > 0 ? `Moved ${movedCount} queue ${movedCount === 1 ? 'card' : 'cards'} to In Build.` : '',
-    ].filter(Boolean).join(' ');
-  }
-
-  if (issueCount > 0) {
-    const missingLabel = missingFiles.length > 0
-      ? `Missing ${missingFiles.length} model ${missingFiles.length === 1 ? 'file' : 'files'}`
-      : '';
-    const customLabel = skippedCustomItems.length > 0
-      ? `${skippedCustomItems.length} custom ${skippedCustomItems.length === 1 ? 'job needs' : 'jobs need'} a Drive file link`
-      : '';
-    return [
-      `Prepared a manifest with ${resolvedPartCount} resolved ${resolvedPartCount === 1 ? 'part' : 'parts'}.`,
-      [missingLabel, customLabel].filter(Boolean).join('; '),
-      ...issueInstructions,
-      `Manifest: ${data.manifestPath || manifest.buildDir || '-'}.`,
-    ].filter(Boolean).join(' ');
-  }
-
-  return [
-    `Prepared a build manifest with ${modelInstanceCount} model ${modelInstanceCount === 1 ? 'instance' : 'instances'}.`,
-    data.manifestPath ? `Manifest: ${data.manifestPath}.` : '',
-    'PreFormServer is not configured, so no .form file was created.',
-  ].filter(Boolean).join(' ');
-}
-
-function preformTaskFailure(task) {
-  const data = task.error || {};
-  const error = new Error(data.message || data.error || 'The build task was interrupted. Check saved builds, then retry.');
-  error.data = data;
-  return error;
-}
-
-async function showRedundantQueueTask(task) {
-  const project = task?.result?.project || task?.error?.project;
-  if (!project?.returnedToQueueAt && !project?.isRedundant) return false;
-  removeReturnedProjectDownloadActions(project.id);
-  setLoading(false);
-  await fetchPrintQueue({ silent: true, includeCatalog: false });
-  setStatus('Redundant build — these parts were returned to Needs Printed. Prepare a new build from the queue.', 'warning');
-  return true;
+function getOrientationRequiredActions() {
+  // Build navigation has one permanent link above the queue.
+  return [];
 }
 
 function initializeQueuePreformTasks() {
   if (!PRINT_QUEUE_CONFIG.supportsPreformBuild || !window.createPreformTaskMonitor) return;
   preformTaskMonitor = window.createPreformTaskMonitor({ prefix: 'printQueueBuild',
-    onUnsupported() { preformTaskMonitor = null; preformTaskBusy = false; setLoading(printQueueRequestLoading); },
-    onState(task, state) {
-      preformTaskBusy = state.active || state.discovering;
-      if (state.active) { activePreformRepackId = task.projectId || ''; activePreformOperation = task.operation; }
-      setLoading(printQueueRequestLoading);
-    },
-    onFinished(task) {
-      return task.operation === 'prepare' ? preparePreformBuild({ task })
-        : repackSavedPreformProject(task.projectId, null, task.operation, task);
+    persistHandled: false,
+    onUnsupported() { preformTaskMonitor = null; preformTaskBusy = false; },
+    onState(task, state) { preformTaskBusy = state.active || state.discovering; },
+    async onFinished(task) {
+      const project = task.result?.project || task.error?.project;
+      await fetchPrintQueue({ silent: true, includeCatalog: false });
+      if (project?.returnedToQueueAt || project?.isRedundant) {
+        removeReturnedProjectDownloadActions(project.id);
+        setStatus('Redundant build — these parts were returned to Needs Printed. Open SLS builds to prepare a new build.', 'warning');
+      } else if (task.status === 'succeeded') {
+        const review = project ? getProjectReviewStatus(project) : null;
+        setStatus(review && review.level !== 'ok'
+          ? `Build task completed with warnings — ${review.message} Open SLS builds to review.`
+          : 'Build task completed. Open SLS builds to review.', review && review.level !== 'ok' ? review.level : 'success');
+      } else {
+        setStatus(`${task.error?.message || task.error?.error || 'The build task was interrupted.'} Open SLS builds to review.`, task.status === 'interrupted' ? 'warning' : 'error');
+      }
     },
   });
   preformTaskMonitor.discover();
-}
-
-async function preparePreformBuild(options = {}) {
-  const task = options?.task;
-  if (!task && printQueueLoading) return;
-  if (!PRINT_QUEUE_CONFIG.supportsPreformBuild) {
-    setStatus('PreForm build preparation is only available for the SLS / Adapter print queue.', 'error');
-    return;
-  }
-
-  setLoading(true);
-  setStatus('Checking saved orientations, then packing all parts together with Z rotation free, 4 mm between parts and 5 mm from the walls. Overflow parts will go into further builds. This can take several minutes...', 'info');
-
-  try {
-    if (task && await showRedundantQueueTask(task)) return;
-    if (task && task.status !== 'succeeded') throw preformTaskFailure(task);
-    const response = task ? null : await fetch(withQueueParam('/api/print-queue/preform-build'), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      },
-      body: JSON.stringify({ moveToInBuild: true, queueKey: PRINT_QUEUE_KEY, ...(preformTaskMonitor ? { async: true } : {}) }),
-    });
-    const data = task ? task.result : await readJsonResponse(response, 'Failed to prepare SLS build');
-    if (data.task && preformTaskMonitor) { setLoading(false); await preformTaskMonitor.watch(data.task); return; }
-    if (data.project?.returnedToQueueAt || data.project?.isRedundant) {
-      removeReturnedProjectDownloadActions(data.project.id);
-      setLoading(false);
-      await fetchPrintQueue({ silent: true, includeCatalog: false });
-      setStatus('Redundant build — these parts were returned to Needs Printed. Prepare a new build from the queue.', 'warning');
-      return;
-    }
-
-    setLoading(false);
-    await fetchPrintQueue({ silent: true, includeCatalog: false });
-    const issueCount = Number(data?.manifest?.missingFiles?.length || 0)
-      + Number(data?.manifest?.skippedCustomItems?.length || 0);
-    const downloadActions = getPreformBuildDownloadActions(data);
-    if (downloadActions.length > 0) {
-      saveLatestPreformBuildDownloadActions(downloadActions);
-    }
-    setStatus(
-      formatPreformBuildSummary(data),
-      data.project ? (getProjectReviewStatus(data.project).level === 'ok' ? 'success' : getProjectReviewStatus(data.project).level)
-        : issueCount > 0 ? 'error' : 'success',
-      downloadActions
-    );
-  } catch (err) {
-    if (err.data?.task && preformTaskMonitor) {
-      setLoading(false);
-      await preformTaskMonitor.watch(err.data.task);
-      setStatus('A build task is already running. Its progress is shown below; refreshing will reconnect to it.', 'info');
-      return;
-    }
-    if (err?.data?.code === 'PRINT_ORIENTATION_REQUIRED') {
-      const requirements = Array.isArray(err.data.orientationRequired)
-        ? err.data.orientationRequired
-        : [];
-      renderUrgentOrientations(requirements);
-      setStatus(
-        formatOrientationRequiredSummary(requirements),
-        'error',
-        getOrientationRequiredActions(requirements)
-      );
-      setLoading(false);
-      return;
-    }
-
-    setStatus(err?.data?.mayStillBeRunning
-      ? `${err.message} The worker may still be packing. Try again to resume the same preparation.`
-      : `Error: ${err.message}`, 'error');
-    setLoading(false);
-    if (!task && preformTaskMonitor && !err.data) preformTaskMonitor.discover();
-  }
-}
-
-async function repackSavedPreformProject(projectId, revision, operation = 'repack', task = null) {
-  if ((!task && printQueueLoading) || !PRINT_QUEUE_CONFIG.supportsPreformBuild) return;
-  activePreformRepackId = projectId;
-  activePreformOperation = operation;
-  setLoading(true);
-  setStatus(operation === 'rebuild'
-    ? 'Regenerating builds to include recovered missing models. Released builds stay unchanged. This can take several minutes…'
-    : 'Repacking every build in this project, including released builds. All parts are packed together with Z rotation free, 4 mm between parts and 5 mm from the walls. Parts, quantities, overstock and queue stages are kept. This can take several minutes…', 'info');
-  try {
-    if (task && await showRedundantQueueTask(task)) return;
-    if (task && task.status !== 'succeeded') throw preformTaskFailure(task);
-    const response = task ? null : await fetch(`/api/preform-projects/${encodeURIComponent(projectId)}/actions`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ operation, revision: Number(revision), ...(preformTaskMonitor ? { async: true } : {}) }),
-    });
-    const data = task ? task.result : await readJsonResponse(response, 'Could not repack the saved builds');
-    if (data.task && preformTaskMonitor) { await preformTaskMonitor.watch(data.task); return; }
-    if (data.project?.returnedToQueueAt || data.project?.isRedundant) {
-      removeReturnedProjectDownloadActions(data.project.id);
-      setLoading(false);
-      await fetchPrintQueue({ silent: true, includeCatalog: false });
-      setStatus('Redundant build — these parts were returned to Needs Printed. Prepare a new build from the queue.', 'warning');
-      return;
-    }
-    savedPreformProjects = [data.project, ...savedPreformProjects.filter(project => project.id !== data.project.id)];
-    const actions = getPreformBuildDownloadActions({ downloads: {
-      reviewForm: data.project.reviewDownloadUrl, review: data.project.reviewUrl,
-      manifest: `/api/preform-projects/${encodeURIComponent(projectId)}/manifest`,
-    } });
-    saveLatestPreformBuildDownloadActions(actions);
-    activePreformRepackId = '';
-    setLoading(false);
-    await fetchPrintQueue({ silent: true, includeCatalog: false });
-    const review = getProjectReviewStatus(data.project);
-    setStatus(review.level !== 'ok' ? `REVIEW ONLY — ${review.message} The saved file remains available for inspection.`
-      : operation === 'rebuild'
-        ? 'Builds regenerated with the recovered models. Download the updated .form file. Released builds were kept.'
-        : operation === 'repack' ? `Repacked all ${data.repackedBuildCount} saved ${data.repackedBuildCount === 1 ? 'build' : 'builds'}. Download the updated .form file for review. Queue stages are unchanged.`
-          : 'Build update completed. Review the saved project before printing.',
-    review.level === 'ok' ? 'success' : review.level, actions);
-  } catch (err) {
-    if (err.data?.task && preformTaskMonitor) {
-      await preformTaskMonitor.watch(err.data.task);
-      setStatus('A build task is already running. Its progress is shown below; refreshing will reconnect to it.', 'info');
-      return;
-    }
-    const previous = savedPreformProjects.find(project => project.id === projectId);
-    const failedProject = err.data?.project || ((task || !preformTaskMonitor) && previous && { ...previous,
-      reviewStatus: { level: 'error', reviewOnly: true, message: `${operation === 'rebuild' ? 'Regeneration' : 'Repacking'} failed: ${err.message}` },
-    });
-    if (failedProject) savedPreformProjects = [failedProject, ...savedPreformProjects.filter(project => project.id !== projectId)];
-    renderSavedPreformProjects();
-    if (err.data?.code === 'PRINT_ORIENTATION_REQUIRED') {
-      await fetchUrgentOrientations();
-      setStatus('Build update blocked: save the recovered models’ orientations, then regenerate builds. The saved download is incomplete and remains available for inspection only.', 'error', getOrientationRequiredActions(err.data.orientationRequired));
-    } else setStatus(`${operation === 'rebuild' ? 'Regeneration' : 'Repacking'} failed: ${err.message}`, 'error');
-    if (!task && preformTaskMonitor && !err.data) preformTaskMonitor.discover();
-  } finally {
-    if (!preformTaskBusy) { activePreformRepackId = ''; activePreformOperation = ''; }
-    setLoading(false);
-  }
-}
-
-async function returnSavedPreformProjectToQueue(projectId, revision) {
-  if (printQueueLoading || !PRINT_QUEUE_CONFIG.supportsPreformBuild) return;
-  const project = savedPreformProjects.find(project => project.id === projectId);
-  if (!project || project.returnedToQueueAt || project.canReturnToQueue === false) return;
-  if (!window.confirm('Return every part in this saved project to Needs Printed? This marks the old project and all its builds as redundant, including any released but unprinted builds. Quantities, sub-parts and instructions are kept.\n\nConfirm that none of these parts have been printed yet. You can then return other projects and prepare them all together.')) return;
-  activePreformRepackId = projectId;
-  activePreformOperation = 'return_to_queue';
-  setLoading(true);
-  setStatus('Returning this project’s parts to Needs Printed…', 'info');
-  try {
-    const response = await fetch(`/api/preform-projects/${encodeURIComponent(projectId)}/actions`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ operation: 'return_to_queue', revision: Number(revision) }),
-    });
-    const data = await readJsonResponse(response, 'Could not return the saved parts to the queue');
-    savedPreformProjects = savedPreformProjects.filter(project => project.id !== projectId);
-    removeReturnedProjectDownloadActions(projectId);
-    renderSavedPreformProjects();
-    setLoading(false);
-    await fetchPrintQueue({ silent: true, includeCatalog: false });
-    setStatus(`Returned ${data.returnedItemCount} ${data.returnedItemCount === 1 ? 'job' : 'jobs'} to Needs Printed. The old project and all its builds are now redundant. Quantities and instructions are unchanged. Return any other saved projects you want to combine, then choose Prepare SLS Builds to pack them together.`, 'success');
-  } catch (err) {
-    setStatus(`Could not return the parts: ${err.message}`, 'error');
-  } finally {
-    activePreformRepackId = '';
-    activePreformOperation = '';
-    setLoading(false);
-  }
 }
 
 function clearPrintQueueDiscoPressTimer() {
@@ -2479,7 +2073,6 @@ function bindBoardEvents(board) {
 
 document.addEventListener('DOMContentLoaded', () => {
   const refreshBtn = document.getElementById('printQueueRefreshBtn');
-  const buildBtn = document.getElementById('printQueueBuildBtn');
   const catalogSearch = document.getElementById('printCatalogSearch');
   const catalogList = document.getElementById('printCatalogList');
   const board = document.getElementById('printQueueBoard');
@@ -2488,30 +2081,12 @@ document.addEventListener('DOMContentLoaded', () => {
   const putAwayConfirmBtn = document.getElementById('printPutAwayConfirmBtn');
 
   document.body?.classList.toggle('print-queue-page--fdm', PRINT_QUEUE_KEY === 'fdm');
-  if (buildBtn && !PRINT_QUEUE_CONFIG.supportsPreformBuild) {
-    buildBtn.hidden = true;
-    buildBtn.disabled = true;
-  }
 
   if (refreshBtn) {
     refreshBtn.addEventListener('click', () => {
       fetchPrintQueue({ includeCatalog: true });
     });
   }
-  document.getElementById('printQueueClearUnusedOrientations')?.addEventListener('click', clearUnusedOrientations);
-
-  if (buildBtn) {
-    buildBtn.addEventListener('click', preparePreformBuild);
-  }
-  document.getElementById('printQueueSavedBuildList')?.addEventListener('click', (event) => {
-    const returnButton = event.target instanceof Element ? event.target.closest('[data-preform-return-id]') : null;
-    if (returnButton) { returnSavedPreformProjectToQueue(returnButton.dataset.preformReturnId, returnButton.dataset.preformReturnRevision); return; }
-    const rebuild = event.target instanceof Element ? event.target.closest('[data-preform-rebuild-id]') : null;
-    if (rebuild) { repackSavedPreformProject(rebuild.dataset.preformRebuildId, rebuild.dataset.preformRebuildRevision, 'rebuild'); return; }
-    const button = event.target instanceof Element ? event.target.closest('[data-preform-repack-id]') : null;
-    if (button) repackSavedPreformProject(button.dataset.preformRepackId, button.dataset.preformRepackRevision);
-  });
-
   if (catalogSearch) {
     catalogSearch.addEventListener('input', renderCatalog);
   }
@@ -2583,76 +2158,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
 async function fetchSavedPreformProjects() {
   try {
-    const response = await fetch('/api/preform-projects', { headers: { Accept: 'application/json' } });
-    const data = await readJsonResponse(response, 'Could not load saved builds');
-    const projects = (Array.isArray(data.projects) ? data.projects : []).filter(project => !project.returnedToQueueAt);
-    savedPreformProjects = projects.map((project) => ({ ...project,
-      recovery: savedPreformProjects.find((previous) => previous.id === project.id && previous.revision === project.revision)?.recovery,
-    }));
-    renderSavedPreformProjects();
-    refreshSavedPreformRecovery();
-  } catch (err) {
-    savedPreformProjects = savedPreformProjects.map(project => ({ ...project,
-      reviewStatusVerificationError: 'Could not check the saved build status. Download for inspection only and refresh before printing.',
-    }));
-    if (savedPreformProjects.length) renderSavedPreformProjects();
-    else renderQueueStatusActions();
-    const list = document.getElementById('printQueueSavedBuildList');
-    if (list && !list.innerHTML) {
-      const panel = document.getElementById('printQueueSavedBuilds');
-      if (panel) panel.hidden = false;
-      list.textContent = 'Saved builds could not be loaded. Refresh the queue to try again.';
-    }
-  }
-}
-
-function renderSavedPreformProjects() {
-  const panel = document.getElementById('printQueueSavedBuilds');
-  const list = document.getElementById('printQueueSavedBuildList');
-  if (panel) panel.hidden = savedPreformProjects.length === 0;
-  if (!list) return;
-  list.innerHTML = savedPreformProjects.map((project) => {
-    const builds = project.builds || [];
-    const open = builds.filter((build) => build.state !== 'released').length;
-    const recovery = project.recovery;
-    const review = getProjectReviewStatus(project);
-    const warning = review.level !== 'ok';
-    const orientationEntries = (recovery?.entries || []).filter(entry => entry.status === 'orientation_required' && entry.orientationKey);
-    const notice = recovery?.readyCount ? `${recovery.readyCount} previously missing ${recovery.readyCount === 1 ? 'model is' : 'models are'} ready — regenerate builds to include them.${recovery.orientationRequiredCount ? ` ${recovery.orientationRequiredCount} other models need orientation first.` : ''}`
-      : recovery?.orientationRequiredCount ? 'Missing files are now available. Save their orientations, then regenerate builds.'
-        : project.recoveryError || '';
-    return `<article class="print-saved-build-row" data-recovery-ready="${Boolean(recovery?.readyCount)}" data-review-level="${escapeHtmlAttribute(review.level)}">
-      <div><strong>${escapeHtml(formatTimestamp(project.createdAt))}</strong>
-        <p>${builds.length} builds · ${open} held · ${builds.length - open} released${project.hasIssues ? ' · missing files need attention' : ''}</p>
-        ${warning ? `<p class="print-project-review-warning" role="alert"><strong>⚠ REVIEW ONLY</strong> — ${escapeHtml(review.message)} Do not print this download until the issues are resolved and its layout checked.</p>` : ''}
-        ${notice ? `<p class="print-build-recovery-notice" role="status">${escapeHtml(notice)}</p>` : ''}</div>
-      <div class="print-build-release-actions">
-        <a class="print-queue-status-action${warning ? ' print-queue-status-action--warning' : ''}" href="/api/preform-projects/${encodeURIComponent(project.id)}/review">${warning ? review.level === 'error' ? '⚠ Download failed build for review (.form)' : '⚠ Download incomplete / review only (.form)' : 'Download for review (.form)'}</a>
-        <a class="print-queue-status-action" href="/print_build.html?project=${encodeURIComponent(project.id)}">${recovery?.orientationRequiredCount ? 'Review recovered models / orient' : open ? 'Review / top up' : 'View released builds'}</a>
-        ${orientationEntries.map(entry => `<a class="print-queue-status-action" href="/print_config.html?orient=${encodeURIComponent(entry.orientationKey)}">Orient ${escapeHtml(entry.sku || entry.title || entry.orientationKey)}</a>`).join('')}
-        ${recovery?.canRegenerate ? `<button type="button" class="print-queue-status-action" data-preform-rebuild-id="${escapeHtmlAttribute(project.id)}" data-preform-rebuild-revision="${project.revision}" ${printQueueLoading ? 'disabled' : ''}>${activePreformRepackId === project.id && activePreformOperation === 'rebuild' ? 'Regenerating…' : 'Regenerate builds'}</button>` : ''}
-        ${builds.length ? `<button type="button" class="print-queue-status-action" data-preform-repack-id="${escapeHtmlAttribute(project.id)}" data-preform-repack-revision="${project.revision}" ${printQueueLoading ? 'disabled' : ''}>${activePreformRepackId === project.id && activePreformOperation === 'repack' ? 'Repacking…' : 'Repack all builds'}</button>` : ''}
-        ${project.canReturnToQueue !== false && !project.returnedToQueueAt ? `<button type="button" class="print-queue-status-action" data-preform-return-id="${escapeHtmlAttribute(project.id)}" data-preform-return-revision="${project.revision}" ${printQueueLoading ? 'disabled' : ''}>${activePreformRepackId === project.id && activePreformOperation === 'return_to_queue' ? 'Returning parts…' : 'Return parts to queue'}</button>` : ''}
-      </div>
-    </article>`;
-  }).join('');
-  renderQueueStatusActions();
-}
-
-async function refreshSavedPreformRecovery() {
-  const sequence = ++savedPreformRecoverySequence;
-  await Promise.allSettled(savedPreformProjects.filter((project) => project.hasIssues).map(async (project) => {
-    try {
-      const data = await readJsonResponse(await fetch(`/api/preform-projects/${encodeURIComponent(project.id)}/recovery`, { headers: { Accept: 'application/json' } }), 'Could not check recovered models');
-      if (sequence !== savedPreformRecoverySequence) return;
-      project.recovery = data.revision === project.revision ? data.recovery : null;
-      if (data.revision === project.revision && data.reviewStatus) project.reviewStatus = data.reviewStatus;
-      project.recoveryError = data.revision === project.revision ? '' : 'Build changed — refresh the queue to check the latest version.';
-    } catch (err) {
-      if (sequence !== savedPreformRecoverySequence) return;
-      project.recovery = null;
-      project.recoveryError = 'Could not check model availability. Refresh to retry.';
-    }
-    renderSavedPreformProjects();
-  }));
+    const data = await readJsonResponse(await fetch('/api/preform-projects', {
+      headers: { Accept: 'application/json' },
+    }), 'Could not check saved builds');
+    const projects = Array.isArray(data.projects) ? data.projects : [];
+    savedBuildAttentionCount = projects.filter(project => !project.returnedToQueueAt
+      && (project.hasIssues || getProjectReviewStatus(project).level !== 'ok')).length;
+    savedBuildStatusUnavailable = false;
+  } catch (_) { savedBuildStatusUnavailable = true; }
+  renderQueueBuildNotice();
 }

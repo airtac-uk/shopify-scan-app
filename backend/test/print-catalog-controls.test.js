@@ -139,26 +139,20 @@ test('a failed refresh restores catalogue controls so the operator can try again
 test('catalogue additions remain independent of an active PreForm preparation', async () => {
   const f = fixture();
   await f.run('fetchPrintQueue({ silent: true, includeCatalog: true })');
-  const finish = f.hold('/api/print-queue/preform-build');
-  const preparing = f.run('preparePreformBuild()');
-  assert.equal(f.run('printQueueLoading'), true);
+  f.run('preformTaskBusy = true; setLoading(false)');
+  assert.equal(f.run('printQueueLoading'), false);
   assert.equal(f.button('GLK-MP5').disabled, false);
   await f.run('addCatalogSkuToQueue("GLK-MP5", 12)');
-  assert.equal(f.run('printQueueLoading'), true);
+  assert.equal(f.run('printQueueLoading'), false);
   assert.equal(f.run('printQueueItems.find(item => item.sku === "GLK-MP5").quantity'), 12);
-  await f.run('preparePreformBuild()');
   const preparations = f.requests.filter(request => request.pathname === '/api/print-queue/preform-build');
-  assert.equal(preparations.length, 1);
-  assert.deepEqual(preparations[0].body, { moveToInBuild: true, queueKey: 'sls' });
-  assert.deepEqual(preparations[0].preparedIds, [1]);
+  assert.equal(preparations.length, 0);
   const addition = f.requests.find(request => request.pathname === '/api/print-queue/catalog');
   assert.deepEqual(addition.body, { sku: 'GLK-MP5', quantity: 12, queueKey: 'sls' });
-  finish();
-  await preparing;
   assert.equal(f.run('printQueueLoading'), false);
   assert.equal(f.run('printQueueItems.find(item => item.sku === "GLK-MP5").stageKey'), 'needs_printed');
   assert.equal(f.run('printQueueItems.find(item => item.sku === "GLK-MP5").quantity'), 12);
-  assert.equal(f.requests.filter(request => request.pathname === '/api/print-queue/preform-build').length, 1);
+  assert.equal(f.requests.filter(request => request.pathname === '/api/print-queue/preform-build').length, 0);
 });
 
 test('an in-flight add prevents duplicate submissions and keeps only recent-success feedback disabled until expiry', async () => {

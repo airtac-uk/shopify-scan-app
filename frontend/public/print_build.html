@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Saved SLS Builds</title>
+  <title>SLS Builds</title>
   <link rel="stylesheet" href="css/style.css?v=build-progress-20261214" />
   <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.164.1/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.164.1/examples/jsm/"}}</script>
   <script src="/js/theme-secret.js" defer></script>
@@ -16,8 +16,8 @@
       <a class="pick-list-link" href="/print_config.html">Orientation Library</a>
       <a class="pick-list-link" href="/putting_away.html">Part Explorer</a>
     </nav>
-    <h1>Saved SLS builds</h1>
-    <p>Inspect, top up, and release your builds. Open builds are saved after every change.</p>
+    <h1>SLS builds</h1>
+    <p>Prepare queued parts, review saved builds, top up, and release builds for printing.</p>
   </header>
   <section class="print-queue-controls">
     <div class="print-build-selectors">
@@ -25,6 +25,7 @@
       <label>Build <select id="buildSceneSelect" aria-label="Build within project"></select></label>
     </div>
     <div class="print-queue-actions">
+      <button id="buildPrepare" type="button" disabled>Prepare SLS Builds</button>
       <a id="buildReviewDownload" class="print-queue-status-action" hidden>Download for review (.form)</a>
       <button id="buildRepack" type="button" disabled>Repack all builds</button>
       <button id="buildReturnToQueue" type="button" disabled>Return parts to queue</button>
@@ -39,6 +40,22 @@
       <p id="buildTaskProgressDetail" class="print-queue-muted"></p>
     </div>
     <div id="buildStatusActions" class="print-queue-status-actions"></div>
+  </section>
+  <section id="buildOrientations" class="print-queue-panel print-orientation-urgent" hidden aria-labelledby="buildOrientationsTitle">
+    <div class="print-queue-panel__head">
+      <div>
+        <span class="print-orientation-urgent__badge">Urgent</span>
+        <h2 id="buildOrientationsTitle">Models waiting for orientation</h2>
+        <p id="buildOrientationsSummary" aria-live="polite"></p>
+      </div>
+      <a class="print-queue-status-action" href="/print_config.html?walkthrough=urgent">Orient all flagged files</a>
+      <button id="buildClearUnusedOrientations" type="button">Clear unused flags</button>
+    </div>
+    <details><summary>Show flagged files</summary><ul id="buildOrientationsList" class="print-orientation-urgent__files"></ul></details>
+  </section>
+  <section id="buildOtherRecovery" class="print-queue-panel" hidden aria-labelledby="buildOtherRecoveryTitle">
+    <h2 id="buildOtherRecoveryTitle">Other saved builds need attention</h2>
+    <ul id="buildOtherRecoveryList" class="print-orientation-urgent__files" aria-live="polite"></ul>
   </section>
   <section id="buildIssues" class="print-queue-panel print-orientation-urgent" hidden>
     <h2 id="buildIssuesTitle">Missing files need attention</h2>
@@ -93,6 +110,6 @@
 <script src="/js/auth-guard.js"></script>
 <script src="/js/employee-shell.js"></script>
 <script src="/js/preform-task-progress.js?v=build-progress-20261214"></script>
-<script src="/js/print-build.js?v=build-progress-20261214"></script>
+<script src="/js/print-build.js?v=sls-workspace-20261214"></script>
 </body>
 </html>
