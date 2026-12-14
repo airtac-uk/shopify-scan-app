@@ -58,7 +58,7 @@ function createPreformWorkerClient({ fetchImpl = fetch, env = process.env, sleep
     return {
       baseUrl, token,
       requestTimeoutMs: positiveNumber(requestTimeoutMs ?? env.PREFORM_WORKER_REQUEST_TIMEOUT_MS, 30000),
-      jobTimeoutMs: positiveNumber(jobTimeoutMs ?? env.PREFORM_WORKER_JOB_TIMEOUT_MS, 30 * 60 * 1000),
+      jobTimeoutMs: positiveNumber(jobTimeoutMs ?? env.PREFORM_WORKER_JOB_TIMEOUT_MS, 2 * 60 * 60 * 1000),
       pollIntervalMs: positiveNumber(pollIntervalMs ?? env.PREFORM_WORKER_POLL_INTERVAL_MS, 1000),
       artifactTimeoutMs: positiveNumber(artifactTimeoutMs ?? env.PREFORM_WORKER_ARTIFACT_TIMEOUT_MS, 10 * 60 * 1000),
     };

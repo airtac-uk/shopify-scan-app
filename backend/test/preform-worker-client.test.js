@@ -321,6 +321,43 @@ test('accepted-job reconnects never bypass authentication or malformed success r
   }
 });
 
+test('the default monitoring budget lets a healthy worker job complete after 45 virtual minutes', async () => {
+  const pollIntervalMs = 15 * 60 * 1000;
+  const result = { buildId: 'large-production-build' };
+  const f = fixture([job('queued'),
+    job('running', { progress: { stage: 'importing', completed: 500, total: 1409, unit: 'models' } }),
+    job('running', { progress: { stage: 'importing', completed: 1200, total: 1409, unit: 'models' } }),
+    job('succeeded', { result })], { pollIntervalMs });
+  assert.deepEqual(await f.client.runJob(input), result);
+  assert.deepEqual(f.sleeps, [pollIntervalMs, pollIntervalMs, pollIntervalMs]);
+  assert.equal(f.sleeps.reduce((sum, milliseconds) => sum + milliseconds, 0), 45 * 60 * 1000);
+  assert.equal(f.requests.filter(request => request.method === 'POST').length, 1);
+  assert.equal(f.requests.length, 4);
+  assert(f.requests.slice(1).every(request => request.method === 'GET' && request.url === f.requests[1].url));
+});
+
+test('the default monitoring deadline is still bounded at two virtual hours', async () => {
+  const f = fixture([job('running'), job('running')], { pollIntervalMs: 60 * 60 * 1000 });
+  await assert.rejects(f.client.runJob(input), error => error.code === 'PREFORM_WORKER_TIMEOUT'
+    && error.workerJobId === id && error.mayStillBeRunning === true);
+  assert.equal(f.sleeps.reduce((sum, milliseconds) => sum + milliseconds, 0), 2 * 60 * 60 * 1000);
+  assert.equal(f.requests.filter(request => request.method === 'POST').length, 1);
+});
+
+test('environment monitoring deadlines and explicit overrides retain their shorter budgets', async () => {
+  for (const options of [
+    { env: { ...env, PREFORM_WORKER_JOB_TIMEOUT_MS: '1500' } },
+    { env: { ...env, PREFORM_WORKER_JOB_TIMEOUT_MS: '1' }, jobTimeoutMs: 1500 },
+  ]) {
+    const f = fixture([job('running'), job('running')], { ...options, pollIntervalMs: 1000 });
+    await assert.rejects(f.client.runJob(input), error => error.code === 'PREFORM_WORKER_TIMEOUT'
+      && error.workerJobId === id && error.mayStillBeRunning === true);
+    assert.deepEqual(f.sleeps, [1000, 500]);
+    assert.equal(f.requests.length, 2);
+    assert.equal(f.requests.filter(request => request.method === 'POST').length, 1);
+  }
+});
+
 test('polling has a bounded deadline and exposes a resumable job ID without starting another job', async () => {
   const f = fixture([job('running'), job('running')], { jobTimeoutMs: 1500, pollIntervalMs: 1000 });
   await assert.rejects(f.client.runJob(input), error => {

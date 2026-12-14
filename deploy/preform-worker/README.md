@@ -68,6 +68,8 @@ The main app saves remote request receipts beside its `SESSION_DB` database by d
 
 Once a worker job is accepted, transient status-poll failures reconnect to that same job UUID until the original job deadline. Progress reports that it is reconnecting; no replacement build is submitted. Authentication, invalid responses and terminal worker errors still stop immediately. If the worker restarted, its persisted interruption result is shown rather than a generic connection failure.
 
+The main app monitors each remote job for up to two hours by default. Set `PREFORM_WORKER_JOB_TIMEOUT_MS` to override this monitoring budget; an explicit client `jobTimeoutMs` takes precedence. Transient status reads reconnect to the same accepted UUID within that deadline. Reaching the deadline stops the app's wait, not the worker job; retrying through the request journal reconnects to that job rather than submitting another build. The per-request and artifact-transfer timeouts remain separate.
+
 For local development, leave `PREFORM_EXECUTION_MODE` unset or set it to `local`, and keep `PREFORM_SERVER_URL=http://127.0.0.1:3010`. Local mode does not need a worker, Docker, remote job polling, or worker credentials. To disable remote mode in production, retain the saved remote build files and configure a reachable local PreForm endpoint before expecting local build preparation to work.
 
 ## Small-part cages
