@@ -5,6 +5,7 @@ const fs = require('fs');
 const crypto = require('crypto');
 const { createOrderSummaryStore } = require('./orderPageSummaryService');
 const { createPrintOrientationRequestStore } = require('./printOrientationRequests');
+const { getPrintOrientationDemand } = require('./printOrientationDemand');
 const { createPreformProjectStore } = require('./preformProjects');
 const { createPrintQueueUploadStore } = require('./printQueueUploads');
 const { createSecondaryLocationStore } = require('./secondaryLocations');
@@ -26,7 +27,13 @@ if (!fs.existsSync(path.dirname(dbPath))) {
 
 // Open database
 const db = new Database(dbPath);
-const printOrientationRequestStore = createPrintOrientationRequestStore(db);
+const printOrientationRequestStore = createPrintOrientationRequestStore(db, {
+  getDemand: ({ shop }) => {
+    const { getPrintQueueOrientationKeys, getPendingPreformProjectParts } = require('./preformBuildService');
+    return getPrintOrientationDemand({ db, shop,
+      getQueueOrientationKeys: getPrintQueueOrientationKeys, getPendingParts: getPendingPreformProjectParts });
+  },
+});
 const preformProjectStore = createPreformProjectStore(db);
 const printQueueUploadStore = createPrintQueueUploadStore(db);
 const secondaryLocationStore = createSecondaryLocationStore(db);
@@ -3484,50 +3491,32 @@ module.exports = {
   },
 
   removePrintQueueItem({ shop, id, removedBy = null, removedAt = null } = {}) {
-    preformProjectStore.assertPrintQueueItemUnreserved({ shop, id });
-    const normalizedShop = String(shop || '').trim();
-    const normalizedId = Number(id);
-    if (!normalizedShop || !Number.isInteger(normalizedId) || normalizedId <= 0) {
-      return { item: null, reason: 'not_found' };
-    }
+    return db.transaction(() => {
+      preformProjectStore.assertPrintQueueItemUnreserved({ shop, id });
+      const normalizedShop = String(shop || '').trim();
+      const normalizedId = Number(id);
+      if (!normalizedShop || !Number.isInteger(normalizedId) || normalizedId <= 0) {
+        return { item: null, reason: 'not_found' };
+      }
 
-    const existingRow = db.prepare(`
-      SELECT *
-      FROM print_queue_items
-      WHERE shop = ?
-        AND id = ?
-        AND removedAt IS NULL
-      LIMIT 1
-    `).get(normalizedShop, normalizedId);
-    const existingItem = buildPrintQueueItemRecord(existingRow);
-    if (!existingItem) {
-      return { item: null, reason: 'not_found' };
-    }
+      const existingRow = db.prepare(`
+        SELECT * FROM print_queue_items
+        WHERE shop = ? AND id = ? AND removedAt IS NULL LIMIT 1
+      `).get(normalizedShop, normalizedId);
+      if (!existingRow) return { item: null, reason: 'not_found' };
 
-    const nowIso = removedAt || new Date().toISOString();
-    const safeRemovedBy = removedBy ? String(removedBy).trim() : null;
-    db.prepare(`
-      UPDATE print_queue_items
-      SET removedAt = ?,
-          removedBy = ?,
-          updatedAt = ?
-      WHERE shop = ?
-        AND id = ?
-        AND removedAt IS NULL
-    `).run(nowIso, safeRemovedBy, nowIso, normalizedShop, normalizedId);
+      const nowIso = removedAt || new Date().toISOString();
+      const safeRemovedBy = removedBy ? String(removedBy).trim() : null;
+      db.prepare(`
+        UPDATE print_queue_items SET removedAt = ?, removedBy = ?, updatedAt = ?
+        WHERE shop = ? AND id = ? AND removedAt IS NULL
+      `).run(nowIso, safeRemovedBy, nowIso, normalizedShop, normalizedId);
+      printOrientationRequestStore.prunePrintOrientationRequests({ shop: normalizedShop });
 
-    const updatedRow = db.prepare(`
-      SELECT *
-      FROM print_queue_items
-      WHERE shop = ?
-        AND id = ?
-      LIMIT 1
-    `).get(normalizedShop, normalizedId);
-
-    return {
-      item: buildPrintQueueItemRecord(updatedRow),
-      reason: null,
-    };
+      const updatedRow = db.prepare('SELECT * FROM print_queue_items WHERE shop = ? AND id = ?')
+        .get(normalizedShop, normalizedId);
+      return { item: buildPrintQueueItemRecord(updatedRow), reason: null };
+    })();
   },
 
   getAwaitingPartsSummary({ shop, typeGroup } = {}) {

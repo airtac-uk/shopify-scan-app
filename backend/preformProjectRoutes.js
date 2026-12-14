@@ -95,10 +95,11 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatal
       throw err;
     } finally { entry.promise = null; }
   }
-  function fail(res, err, auth) {
+  function fail(res, err, auth, projectId) {
     if (res.headersSent) { res.destroy(err); return; }
     if (err.code === 'PRINT_ORIENTATION_REQUIRED' && auth) {
-      const requirements = store.flagPrintOrientationRequests({ shop: auth.shop, requirements: err.orientationRequired || [], requestedBy: auth.userId });
+      const requirements = store.flagPrintOrientationRequests({ shop: auth.shop, projectId,
+        requirements: err.orientationRequired || [], requestedBy: auth.userId });
       return res.status(409).json({ success: false, code: err.code, error: err.message, orientationRequired: requirements });
     }
     return res.status(err.status || 500).json({ success: false, error: err.message || 'Saved build operation failed.',
@@ -250,7 +251,7 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatal
         cageFillLimitReached: result.cageFillLimitReached === true,
         acceptedParts: result.acceptedParts || [], notFitParts: result.notFitParts || [],
         unavailableParts: result.unavailableParts || [], recoveredParts: result.recoveredParts || [] });
-    } catch (err) { return fail(res, err, auth); }
+    } catch (err) { return fail(res, err, auth, req.body?.operation === 'overstock' ? req.params.id : null); }
     finally { if (lock) updating.delete(lock); }
   });
   return router;

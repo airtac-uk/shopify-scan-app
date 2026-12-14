@@ -729,7 +729,7 @@ function renderOrientationWalkthrough() {
     if (badge) badge.textContent = complete ? 'Complete' : 'Urgent';
   }
   const title = document.getElementById('printUrgentOrientationTitle');
-  if (title) title.textContent = complete ? 'All flagged files oriented'
+  if (title) title.textContent = complete ? 'No required orientations remaining'
     : (active ? 'Urgent orientation walkthrough' : 'STLs waiting for orientation');
   const progress = document.getElementById('printUrgentOrientationProgress');
   if (progress) progress.textContent = !urgentOrientationsLoaded ? 'Loading the urgent list…'
@@ -798,7 +798,7 @@ async function continueOrientationWalkthrough() {
     disposeOrientationViewer();
     orientationCurrentEuler = null;
     renderOrientationWalkthrough();
-    setWalkthroughMessage('Every flagged file now has a saved orientation. Return to Print Queue and choose Prepare SLS Builds.', 'success');
+    setWalkthroughMessage('No files currently require orientation. Return to Print Queue and choose Prepare SLS Builds.', 'success');
     return;
   }
   await loadWalkthroughPart(urgentOrientationRequirements[0].sku);

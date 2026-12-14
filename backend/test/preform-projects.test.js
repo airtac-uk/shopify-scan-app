@@ -695,7 +695,9 @@ function api(f) {
   };
   const store = {
     ...f.store, getPrintQueueSettings: () => ({ ...state.settings }), getPrintPartOrientationsForSkus: () => state.orientations, getActivePrintQueueItems: () => [],
-    flagPrintOrientationRequests: ({ requirements }) => { state.flagged = requirements; return requirements; },
+    flagPrintOrientationRequests: ({ requirements, projectId }) => {
+      state.flagged = requirements; state.flaggedProjectId = projectId; return requirements;
+    },
   };
   const router = createPreformProjectRouter({
     store, resolveAuth: () => state.auth,
@@ -863,7 +865,20 @@ test('missing top-up orientations are flagged urgent and leave the project revis
   assert.equal(result.status, 409);
   assert.equal(result.data.code, 'PRINT_ORIENTATION_REQUIRED');
   assert.equal(a.state.flagged[0].sku, 'B');
+  assert.equal(a.state.flaggedProjectId, f.project.id);
   assert.equal(f.store.getPreformProject({ shop: 'shop-a', id: f.project.id }).revision, 1);
+});
+
+test('queued-file orientation failures do not retain a project-only flag after the queued work disappears', async (t) => {
+  const f = fixture(t); const a = api(f);
+  a.state.update = async () => {
+    const error = new Error('Orient queued A first');
+    error.code = 'PRINT_ORIENTATION_REQUIRED'; error.orientationRequired = [{ sku: 'A' }]; throw error;
+  };
+  const result = await a.call('POST', '/api/preform-projects/:id/actions', { body: { operation: 'rebuild' } });
+  assert.equal(result.status, 409);
+  assert.equal(a.state.flagged[0].sku, 'A');
+  assert.equal(a.state.flaggedProjectId, null);
 });
 
 test('a second operator cannot overwrite an in-flight top-up', async (t) => {

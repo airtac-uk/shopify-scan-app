@@ -1768,7 +1768,7 @@ function renderUrgentOrientations(requirements) {
   const summary = document.getElementById('printQueueUrgentSummary');
   const list = document.getElementById('printQueueUrgentList');
   if (panel) panel.hidden = urgentOrientationRequirements.length === 0;
-  if (summary) summary.textContent = `${urgentOrientationRequirements.length} ${urgentOrientationRequirements.length === 1 ? 'file needs' : 'files need'} attention before build preparation. Flags remain until the orientations are saved.`;
+  if (summary) summary.textContent = `${urgentOrientationRequirements.length} ${urgentOrientationRequirements.length === 1 ? 'file needs' : 'files need'} attention before build preparation. Flags clear when oriented or no longer needed by queued work or saved builds.`;
   if (list) list.innerHTML = urgentOrientationRequirements.map((item) => `
     <li><a href="/print_config.html?walkthrough=urgent&amp;orient=${encodeURIComponent(item.sku)}">${escapeHtml(formatOrientationRequirement(item))}</a></li>
   `).join('');

@@ -246,7 +246,7 @@ test('walkthrough disables saving until a face is chosen, then saves and advance
   assert.equal(f.pending.size, 0);
   assert.equal(f.elements.printOrientationWorkspace.hidden, true);
   assert.equal(f.elements.printOrientationReturnBtn.hidden, false);
-  assert.equal(f.elements.printUrgentOrientationTitle.textContent, 'All flagged files oriented');
+  assert.equal(f.elements.printUrgentOrientationTitle.textContent, 'No required orientations remaining');
 });
 
 test('skipping a part leaves its urgent flag and a failed save never advances', async () => {
