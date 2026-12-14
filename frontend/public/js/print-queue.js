@@ -51,6 +51,8 @@ let printQueueStages = PRINT_QUEUE_STAGE_CONFIGS[PRINT_QUEUE_KEY] || [
 let printQueueItems = [];
 let printCatalogItems = [];
 let printCatalogAddedFeedback = new Map();
+let printCatalogAddingSku = '';
+let printQueueRefreshPending = false;
 let printQueueLoading = false;
 let printQueuePollId = null;
 let draggedPrintItemId = '';
@@ -241,6 +243,9 @@ function setLoading(isLoading) {
   if (buildBtn) buildBtn.disabled = printQueueLoading || !PRINT_QUEUE_CONFIG.supportsPreformBuild
     || !printQueueItems.some((item) => !isManualCadPrintItem(item) && (!item.isRework || (item.childItems || []).some((part) => !part.isRework))
       && item.stageKey === 'needs_printed' && !item.savedBuild);
+  document.querySelectorAll('[data-print-add-sku]').forEach((button) => {
+    button.disabled = Boolean(printCatalogAddingSku) || Boolean(getCatalogAddedFeedback(button.getAttribute('data-print-add-sku')));
+  });
   document.querySelectorAll('[data-preform-repack-id]').forEach((button) => {
     button.disabled = printQueueLoading;
     button.textContent = button.dataset.preformRepackId === activePreformRepackId && activePreformOperation === 'repack' ? 'Repacking…' : 'Repack all builds';
@@ -1138,7 +1143,8 @@ function renderCatalog() {
         const queuedCount = getQueuedCatalogCount(item.sku);
         const addedFeedback = getCatalogAddedFeedback(item.sku);
         const isRecentlyAdded = Boolean(addedFeedback);
-        const addLabel = isRecentlyAdded ? '✓ Added' : 'Add';
+        const isAdding = printCatalogAddingSku === item.sku;
+        const addLabel = isAdding ? 'Adding…' : isRecentlyAdded ? '✓ Added' : 'Add';
         const addedCount = Number(addedFeedback?.createdPartCount || addedFeedback?.createdCount || 0);
         const addTitle = isRecentlyAdded
           ? `${addedCount} build parts added`
@@ -1159,7 +1165,7 @@ function renderCatalog() {
                     class="print-catalog-add-btn${isRecentlyAdded ? ' is-added' : ''}"
                     data-print-add-sku="${escapeHtmlAttribute(item.sku)}"
                     title="${escapeHtmlAttribute(addTitle)}"
-                    ${isRecentlyAdded || printQueueLoading ? 'disabled' : ''}
+                    ${isRecentlyAdded || printCatalogAddingSku ? 'disabled' : ''}
                   >
                     ${escapeHtml(addLabel)}
                   </button>
@@ -1518,15 +1524,20 @@ async function fetchPrintQueue({ silent = false, includeCatalog = false } = {}) 
     renderBoard();
   } finally {
     setLoading(false);
+    if (printQueueRefreshPending) {
+      printQueueRefreshPending = false;
+      await fetchPrintQueue({ silent: true, includeCatalog: false });
+    }
   }
 }
 
 async function addCatalogSkuToQueue(sku, quantity = null) {
   const normalizedSku = String(sku || '').trim().toUpperCase();
-  if (!normalizedSku || printQueueLoading) return;
+  if (!normalizedSku || printCatalogAddingSku || getCatalogAddedFeedback(normalizedSku)) return false;
   const requestedQuantity = Math.max(1, Math.floor(Number(quantity) || 1));
 
-  setLoading(true);
+  printCatalogAddingSku = normalizedSku;
+  renderCatalog();
   setStatus(`Adding ${normalizedSku} x${requestedQuantity}...`, 'info');
 
   try {
@@ -1544,15 +1555,19 @@ async function addCatalogSkuToQueue(sku, quantity = null) {
       createdCount: data.createdCount || 0,
       createdPartCount: data.createdPartCount || 0,
     });
-    setLoading(false);
+    const createdItems = Array.isArray(data.createdItems) ? data.createdItems : [];
+    const createdIds = new Set(createdItems.map((item) => String(item.id)));
+    printQueueItems = [...createdItems, ...printQueueItems.filter((item) => !createdIds.has(String(item.id)))];
+    renderBoard();
     renderCatalog();
-    await fetchPrintQueue({ silent: true, includeCatalog: false });
-    renderCatalog();
+    if (printQueueLoading) printQueueRefreshPending = true;
+    else await fetchPrintQueue({ silent: true, includeCatalog: false });
     const addedPartCount = Number(data.createdPartCount || data.createdCount || 0);
     setStatus(
       `Added ${data.createdCount || 0} ${PRINT_QUEUE_CONFIG.label} card with ${addedPartCount} ${addedPartCount === 1 ? 'part' : 'parts'} for ${normalizedSku} at x${requestedQuantity}.`,
       'success'
     );
+    return true;
   } catch (err) {
     if (err?.data?.code === 'PRINT_ORIENTATION_REQUIRED') {
       const requirements = Array.isArray(err.data.orientationRequired)
@@ -1563,12 +1578,14 @@ async function addCatalogSkuToQueue(sku, quantity = null) {
         'error',
         getOrientationRequiredActions(requirements)
       );
-      setLoading(false);
-      return;
+      return false;
     }
 
     setStatus(`Error: ${err.message}`, 'error');
-    setLoading(false);
+    return false;
+  } finally {
+    printCatalogAddingSku = '';
+    renderCatalog();
   }
 }
 
@@ -2305,6 +2322,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
       event.preventDefault();
       const sku = button.getAttribute('data-print-add-sku');
+      if (printCatalogAddingSku || getCatalogAddedFeedback(sku)) return;
       const item = printCatalogItems.find((catalogItem) => normalizeSearchText(catalogItem?.sku) === normalizeSearchText(sku));
       const quantity = promptCatalogPrintQuantity(item || { sku });
       if (quantity === null) return;
