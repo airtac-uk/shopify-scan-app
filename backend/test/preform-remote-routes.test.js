@@ -1,0 +1,205 @@
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const test = require('node:test');
+const Database = require('better-sqlite3');
+const { createPreformProjectStore } = require('../preformProjects');
+const { createPreformProjectRouter, savePreparedPreformProject } = require('../preformProjectRoutes');
+
+const shop = 'shop-a.myshopify.com';
+const clone = value => JSON.parse(JSON.stringify(value));
+function fixture(t, { remote = true, failUpdate = false, failCommit = false, artifactError = false, released = false } = {}) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'preform-route-'));
+  const db = new Database(':memory:');
+  t.after(() => { db.close(); fs.rmSync(directory, { recursive: true, force: true }); });
+  db.exec('CREATE TABLE print_queue_items (shop TEXT,id INTEGER,stageKey TEXT,removedAt TEXT,updatedAt TEXT,completedAt TEXT,sku TEXT,quantity INTEGER,childItemsJson TEXT)');
+  db.prepare('INSERT INTO print_queue_items VALUES (?,1,?,NULL,NULL,NULL,?,1,?)').run(shop, 'needs_printed', 'A', '[]');
+  const root = remote ? `preform-worker://${crypto.createHash('sha256').update(shop).digest('hex')}/sls-build-route` : directory;
+  const files = { review: `${root}/all-scenes.form`, ready: `${root}/ready-scenes.form`, queued: `${root}/queued.stl`, overstock: `${root}/overstock.stl` };
+  if (!remote) for (const file of Object.values(files)) fs.writeFileSync(file, 'saved model bytes');
+  const card = { id: 1, sku: 'A', quantity: 1, childItems: [], stageKey: 'needs_printed' };
+  const manifest = { buildId: 'sls-build-route', buildDir: root, preformFormFilePath: files.review,
+    ...(released ? { exportFilePath: files.ready } : {}), ...(remote ? { execution: { mode: 'remote', protocol: 1 } } : {}),
+    sourceQueueItems: [card], missingFiles: [], skippedCustomItems: [],
+    preformBuilds: [{ buildId: 'scene-1', importedCount: 1, heightRatio: 0.95, massPackingDensity: 0.3,
+      parts: [{ sku: 'A', quantity: 1, queueItemIds: [1] }], previews: { queued: files.queued, overstock: files.overstock } }],
+  };
+  const store = createPreformProjectStore(db), sent = [], updates = [], flags = [], acknowledgments = [];
+  let project = store.savePreformProjectRecord({ shop, id: manifest.buildId, manifest });
+  const service = {
+    isRemotePreformManifest: value => value.execution?.mode === 'remote',
+    sendPreformArtifact: async args => {
+      sent.push({ shop: args.shop, manifest: args.manifest, file: args.file, filename: args.filename });
+      if (artifactError) throw Object.assign(new Error('Worker unavailable'), { status: 503 });
+      args.res.setHeader('Content-Type', args.filename.endsWith('.stl') ? 'model/stl' : 'application/octet-stream');
+      args.res.end('remote bytes');
+    },
+    getPrintQueueOrientationKeys: () => ['A'],
+    updateSavedPreformProject: async args => {
+      updates.push(args);
+      if (failUpdate) throw Object.assign(new Error('Worker stopped'), { status: 503, workerJobId: 'pending-job', mayStillBeRunning: true });
+      const updated = clone(args.project.manifest);
+      if (args.operation === 'release') {
+        updated.preformBuilds[0].releasedAt = '2026-12-14T12:00:00.000Z';
+        updated.exportFilePath = files.ready;
+      }
+      return { manifest: updated, workerRequest: { jobId: 'finished-job' } };
+    },
+    completePreformWorkerRequest: result => {
+      assert.equal(store.getPreformProject({ shop, id: manifest.buildId }).revision, 2);
+      acknowledgments.push(result.workerRequest);
+    },
+  };
+  const router = createPreformProjectRouter({
+    store: { ...store,
+      ...(failCommit ? { savePreformProjectRecord: () => { throw new Error('Database commit failed'); } } : {}),
+      getPrintQueueSettings: () => ({ driveFolderIds: ['model-folder'] }),
+      getPrintPartOrientationsForSkus: () => ({ A: { orientation: { x: 0, y: 0, z: 0 } } }),
+      flagPrintOrientationRequests: args => { flags.push(args); return args.requirements; },
+    },
+    resolveAuth: (req, res, options) => {
+      if (!req.auth) { res.status(401).json({ success: false }); return null; }
+      if (req.method === 'POST') assert.equal(options.requireUser, true);
+      return req.auth;
+    },
+    fetchSheet: async () => ({ skuMap: new Map() }), buildCatalog: () => [], service,
+  });
+  async function call(method, endpoint, { auth = { shop, userId: 'operator' }, params = {}, query = {}, body = {} } = {}) {
+    const layer = router.stack.find(entry => entry.route?.path === endpoint && entry.route.methods[method.toLowerCase()]);
+    assert.ok(layer, endpoint);
+    const response = { status: 200, headers: {}, data: null, downloaded: null, file: null, ended: null, destroyed: null };
+    const res = {
+      headersSent: false,
+      setHeader(key, value) { response.headers[key] = value; },
+      status(status) { response.status = status; return this; },
+      json(data) { response.data = clone(data); return data; },
+      download(file, filename) { response.downloaded = { file, filename }; },
+      sendFile(file) { response.file = file; },
+      end(value) { response.ended = value; },
+      destroy(error) { response.destroyed = error.message; },
+    };
+    await layer.route.stack[0].handle({ method, auth, params: { id: project.id, ...params }, query, body: { revision: project.revision, ...body } }, res);
+    project = store.getPreformProject({ shop, id: project.id });
+    return response;
+  }
+  return { db, store, files, sent, updates, flags, acknowledgments, service, call, project: () => project };
+}
+
+test('remote review and released exports dispatch authenticated tenant artifact handles without touching local files', async t => {
+  const f = fixture(t, { released: true });
+  const review = await f.call('GET', '/api/preform-projects/:id/review');
+  const ready = await f.call('GET', '/api/preform-projects/:id/export');
+  assert.equal(review.status, 200); assert.equal(ready.status, 200);
+  assert.equal(review.ended, 'remote bytes');
+  assert.equal(review.downloaded, null);
+  assert.deepEqual(f.sent.map(call => ({ shop: call.shop, file: call.file, filename: call.filename })), [
+    { shop, file: f.files.review, filename: 'sls-build-route-review.form' },
+    { shop, file: f.files.ready, filename: 'sls-build-route-ready.form' },
+  ]);
+  assert.equal(review.headers['Cache-Control'], 'private, no-store');
+});
+
+test('remote preview dispatches only known scene purposes at the current revision', async t => {
+  const f = fixture(t);
+  const endpoint = '/api/preform-projects/:id/scenes/:scene/preview/:purpose';
+  const params = { scene: 'scene-1', purpose: 'queued' };
+  const preview = await f.call('GET', endpoint, { params, query: { revision: '1' } });
+  assert.equal(preview.status, 200);
+  assert.equal(f.sent[0].file, f.files.queued);
+  assert.equal(f.sent[0].filename, 'scene-1-queued.stl');
+  assert.equal(f.sent[0].shop, shop);
+  assert.equal((await f.call('GET', endpoint, { params, query: { revision: '0' } })).status, 409);
+  assert.equal((await f.call('GET', endpoint, { params: { scene: 'unknown', purpose: 'queued' } })).status, 404);
+  assert.equal((await f.call('GET', endpoint, { params: { scene: 'scene-1', purpose: 'secrets' } })).status, 404);
+  assert.equal(f.sent.length, 1);
+});
+
+test('artifact requests require authentication, project ownership and a released export', async t => {
+  const f = fixture(t);
+  assert.equal((await f.call('GET', '/api/preform-projects/:id/review', { auth: null })).status, 401);
+  assert.equal((await f.call('GET', '/api/preform-projects/:id/review', { auth: { shop: 'other-shop' } })).status, 404);
+  assert.equal((await f.call('GET', '/api/preform-projects/:id/export')).status, 409);
+  assert.equal(f.sent.length, 0);
+});
+
+test('existing local review, export and preview downloads retain filesystem behavior', async t => {
+  const f = fixture(t, { remote: false, released: true });
+  const review = await f.call('GET', '/api/preform-projects/:id/review');
+  const ready = await f.call('GET', '/api/preform-projects/:id/export');
+  const preview = await f.call('GET', '/api/preform-projects/:id/scenes/:scene/preview/:purpose', { params: { scene: 'scene-1', purpose: 'queued' } });
+  assert.deepEqual(review.downloaded, { file: f.files.review, filename: 'sls-build-route-review.form' });
+  assert.deepEqual(ready.downloaded, { file: f.files.ready, filename: 'sls-build-route-ready.form' });
+  assert.equal(preview.file, f.files.queued);
+  assert.equal(f.sent.length, 0);
+});
+
+test('remote action errors leave database revisions, queue stages and reservations unchanged', async t => {
+  const f = fixture(t, { failUpdate: true });
+  const before = clone(f.project());
+  const reservations = f.store.getPrintBuildReservations({ shop });
+  const result = await f.call('POST', '/api/preform-projects/:id/actions', { body: { operation: 'release', sceneKey: 'scene-1' } });
+  assert.equal(result.status, 503);
+  assert.equal(result.data.success, false);
+  assert.equal(result.data.workerJobId, 'pending-job');
+  assert.equal(result.data.mayStillBeRunning, true);
+  assert.deepEqual(f.acknowledgments, []);
+  assert.equal(f.updates[0].shop, shop);
+  assert.deepEqual(f.project(), before);
+  assert.deepEqual(f.store.getPrintBuildReservations({ shop }), reservations);
+  assert.equal(f.db.prepare('SELECT stageKey FROM print_queue_items').get().stageKey, 'needs_printed');
+});
+
+test('successful remote release saves its returned manifest once and advances its queue card', async t => {
+  const f = fixture(t);
+  const result = await f.call('POST', '/api/preform-projects/:id/actions', { body: { operation: 'release', sceneKey: 'scene-1' } });
+  assert.equal(result.status, 200);
+  assert.equal(f.project().revision, 2);
+  assert.equal(f.project().manifest.exportFilePath, f.files.ready);
+  assert.equal(f.updates[0].project.revision, 1);
+  assert.equal(f.db.prepare('SELECT stageKey FROM print_queue_items').get().stageKey, 'in_build');
+  assert.deepEqual(f.store.getPrintBuildReservations({ shop }), {});
+  assert.deepEqual(f.acknowledgments, [{ jobId: 'finished-job' }]);
+});
+
+test('a failed database commit retains the worker result for a safe retry', async t => {
+  const f = fixture(t, { failCommit: true });
+  const result = await f.call('POST', '/api/preform-projects/:id/actions', { body: { operation: 'release', sceneKey: 'scene-1' } });
+  assert.equal(result.status, 500);
+  assert.deepEqual(f.acknowledgments, []);
+  assert.equal(f.project().revision, 1);
+  assert.equal(f.db.prepare('SELECT stageKey FROM print_queue_items').get().stageKey, 'needs_printed');
+});
+
+test('stale revisions and unauthorized mutations never reach the remote service', async t => {
+  const f = fixture(t);
+  assert.equal((await f.call('POST', '/api/preform-projects/:id/actions', { body: { revision: 0, operation: 'release' } })).status, 409);
+  assert.equal((await f.call('POST', '/api/preform-projects/:id/actions', { auth: null, body: { operation: 'release' } })).status, 401);
+  assert.equal(f.updates.length, 0);
+  assert.equal(f.project().revision, 1);
+});
+
+test('worker download failures become controlled errors without changing project state', async t => {
+  const f = fixture(t, { artifactError: true });
+  const result = await f.call('GET', '/api/preform-projects/:id/review');
+  assert.equal(result.status, 503);
+  assert.match(result.data.error, /Worker unavailable/);
+  assert.equal(f.project().revision, 1);
+});
+
+test('recovered preparation reserves its original queue snapshot when new jobs have arrived', async t => {
+  const f = fixture(t);
+  f.db.prepare('INSERT INTO print_queue_items VALUES (?,2,?,NULL,NULL,NULL,?,1,?)').run(shop, 'needs_printed', 'B', '[]');
+  const original = [{ id: 2, sku: 'B', quantity: 1, childItems: [], stageKey: 'needs_printed' }];
+  const result = { manifest: clone(f.project().manifest), preform: { formFilePath: f.files.review } };
+  result.manifest.buildId = 'sls-build-recovered';
+  result.manifest.sourceQueueItems = original;
+  result.manifest.preformBuilds[0].parts = [{ sku: 'B', quantity: 1, queueItemIds: [2] }];
+  const project = savePreparedPreformProject({ store: f.store, shop, userId: 'operator',
+    items: [...original, { id: 3, sku: 'NEW', quantity: 3 }], buildResult: result });
+  assert.deepEqual(project.manifest.sourceQueueItems, original);
+  assert.deepEqual(f.store.getPrintBuildReservations({ shop }), {
+    1: { projectId: 'sls-build-route' }, 2: { projectId: project.id },
+  });
+});

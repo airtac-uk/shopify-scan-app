@@ -730,6 +730,7 @@ function route(f, items, settings = f.settings) {
     getDriveModelFileForSku: f.service.getDriveModelFileForSku,
     getOrientationFileStatus: f.service.getPrintPartOrientationStatus,
     preparePreformBuildFromQueueItems: f.service.preparePreformBuildFromQueueItems,
+    completePreformWorkerRequest: () => {},
     getPreformBuildDownloads: () => ({}),
     savePreparedPreformProject: require('../preformProjectRoutes').savePreparedPreformProject,
     serializePreformProject: require('../preformProjectRoutes').serializePreformProject,

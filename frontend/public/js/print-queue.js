@@ -1886,11 +1886,12 @@ function formatPreformBuildSummary(data) {
   const modelInstanceCount = Number(manifest.modelInstanceCount || 0);
   const issueInstructions = formatPreformIssueInstructions(missingFiles, skippedCustomItems);
   if (data.project) {
-    return [`Saved ${data.project.builds.length} SLS ${data.project.builds.length === 1 ? 'build' : 'builds'} for review.`,
+    return [data.resumedPreparation ? 'Recovered the previous preparation. New queue changes remain available for the next build.' : '',
+      `Saved ${data.project.builds.length} SLS ${data.project.builds.length === 1 ? 'build' : 'builds'} for review.`,
       'All parts are packed together, with saved X/Y tilt preserved and Z rotation free.',
       'Open builds are kept for later or topped up with queued work and selected overstock.',
       'Release needs 90% build height and at least 20% packing density; 30% is ideal.',
-      ...issueInstructions, 'Queue cards stay reserved until their parts are released.'].join(' ');
+      ...issueInstructions, 'Queue cards stay reserved until their parts are released.'].filter(Boolean).join(' ');
   }
   const buildCount = Array.isArray(preform?.builds) ? preform.builds.length : 0;
   const buildLabel = buildCount > 1 ? `${buildCount} PreForm builds` : 'PreForm build';
@@ -1991,7 +1992,9 @@ async function preparePreformBuild() {
       return;
     }
 
-    setStatus(`Error: ${err.message}`, 'error');
+    setStatus(err?.data?.mayStillBeRunning
+      ? `${err.message} The worker may still be packing. Try again to resume the same preparation.`
+      : `Error: ${err.message}`, 'error');
     setLoading(false);
   }
 }

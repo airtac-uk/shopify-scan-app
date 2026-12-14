@@ -1,0 +1,268 @@
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const { Readable } = require('node:stream');
+const test = require('node:test');
+const { Response } = require('node-fetch');
+const { createPreformWorkerClient, validateArtifactHandle } = require('../preformWorkerClient');
+
+const id = '29377273-5278-452e-8cf1-570016fe83fb';
+const shop = 'fixture.myshopify.com';
+const token = 'fixture-worker-token-that-is-at-least-32-characters';
+const env = { PREFORM_WORKER_URL: 'http://worker.fixture:10000', PREFORM_WORKER_TOKEN: token };
+const handle = (file = 'build-ready.form', tenantShop = shop) => `preform-worker://${crypto.createHash('sha256').update(tenantShop).digest('hex')}/sls-build-fixture/${file}`;
+const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } });
+const job = (status, extra = {}) => json({ success: true, job: { id, shop, operation: 'prepare', status, ...extra } });
+const input = { shop, operation: 'prepare', payload: { items: [{ id: 1, sku: 'A', quantity: 2 }], settings: {} } };
+
+function fixture(responses, options = {}) {
+  const requests = [], sleeps = [];
+  let instant = 0;
+  const client = createPreformWorkerClient({ env, createJobId: () => id,
+    now: () => instant,
+    sleep: async milliseconds => { sleeps.push(milliseconds); instant += milliseconds; },
+    fetchImpl: async (url, request) => {
+      requests.push({ url, ...request });
+      const response = responses.shift();
+      if (response instanceof Error) throw response;
+      assert.ok(response, 'Unexpected worker request');
+      return typeof response === 'function' ? response(url, request) : response;
+    }, ...options,
+  });
+  return { client, requests, sleeps };
+}
+
+test('worker client performs no network access until explicitly called and validates configuration safely', async () => {
+  let calls = 0;
+  for (const invalid of [
+    {}, { ...env, PREFORM_WORKER_TOKEN: 'short' },
+    { ...env, PREFORM_WORKER_URL: 'file:///private/secret' },
+    { ...env, PREFORM_WORKER_URL: 'https://user:private-password@worker.fixture' },
+    { ...env, PREFORM_WORKER_URL: 'https://worker.fixture/?key=private-key' },
+  ]) {
+    const client = createPreformWorkerClient({ env: invalid, fetchImpl: () => { calls++; } });
+    assert.equal(calls, 0);
+    await assert.rejects(client.runJob(input), error => {
+      assert.equal(error.code, 'PREFORM_WORKER_CONFIG');
+      assert.doesNotMatch(error.message, /private-password|private-key/);
+      return true;
+    });
+  }
+  assert.equal(calls, 0);
+});
+
+test('queued jobs are polled with Bearer authentication and return only the operation result', async () => {
+  const result = { manifest: { preformFormFilePath: handle() } };
+  const f = fixture([job('queued'), job('running'), job('succeeded', { result })]);
+  assert.deepEqual(await f.client.runJob(input), result);
+  assert.equal(f.requests.length, 3);
+  assert.deepEqual(JSON.parse(f.requests[0].body), { id, ...input });
+  assert.match(f.requests[1].url, new RegExp(`/v1/jobs/${id}\\?shop=fixture.myshopify.com$`));
+  for (const request of f.requests) {
+    assert.equal(request.headers.Authorization, `Bearer ${token}`);
+    assert.equal(request.redirect, 'error');
+    assert.ok(request.timeout > 0 && request.timeout <= 30000);
+  }
+});
+
+test('invalid operations and unserializable payloads fail before contacting the worker', async () => {
+  const f = fixture([]);
+  const circular = {}; circular.self = circular;
+  for (const args of [{ ...input, operation: 'delete' }, { ...input, payload: [] }, { ...input, payload: circular }, { ...input, payload: { quantity: 1n } }]) {
+    await assert.rejects(f.client.runJob(args), error => error.code === 'PREFORM_WORKER_JOB_INVALID');
+  }
+  assert.equal(f.requests.length, 0);
+});
+
+test('a lost POST response retries with exactly the same job ID and payload', async () => {
+  const f = fixture([new Error('connection lost'), job('succeeded', { result: { buildId: 'one-build' } })]);
+  assert.deepEqual(await f.client.runJob(input), { buildId: 'one-build' });
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.requests[0].body, f.requests[1].body);
+  assert.equal(f.sleeps.length, 1);
+});
+
+test('resumed IDs are canonical and retry payloads cannot change through caller mutation', async () => {
+  const value = { ...input, payload: { items: [{ quantity: 2 }] }, jobId: id.toUpperCase() };
+  const f = fixture([
+    () => { value.payload.items[0].quantity = 999; throw new Error('response lost'); },
+    job('succeeded', { result: { complete: true } }),
+  ]);
+  await f.client.runJob(value);
+  assert.equal(JSON.parse(f.requests[0].body).id, id);
+  assert.equal(f.requests[0].body, f.requests[1].body);
+  assert.equal(JSON.parse(f.requests[1].body).payload.items[0].quantity, 2);
+});
+
+test('independent invocations create new job IDs while an explicit job ID resumes the original', async () => {
+  let lastId;
+  const ids = [];
+  const client = createPreformWorkerClient({ env, fetchImpl: async (_url, request) => {
+    lastId = JSON.parse(request.body).id; ids.push(lastId);
+    return json({ success: true, job: { id: lastId, status: 'succeeded', result: { complete: true } } });
+  } });
+  await client.runJob(input);
+  await client.runJob(input);
+  await client.runJob({ ...input, jobId: ids[0] });
+  assert.notEqual(ids[0], ids[1]);
+  assert.equal(ids[0], ids[2]);
+});
+
+test('a pending prepare resumes its original result even when the current queue payload changed', async () => {
+  const original = { manifest: { sourceQueueItems: [{ id: 1, sku: 'A', quantity: 2 }] } };
+  const f = fixture([job('running'), job('succeeded', { result: original })]);
+  const changed = { ...input, payload: { items: [{ id: 2, sku: 'NEW', quantity: 8 }], settings: {} },
+    jobId: id, resumeExisting: true };
+  assert.deepEqual(await f.client.runJob(changed), original);
+  assert.equal(f.requests.length, 2);
+  assert.ok(f.requests.every(request => request.method === 'GET' && request.body === undefined));
+});
+
+test('a journaled UUID not yet accepted by the worker is submitted once after a 404 status read', async () => {
+  const f = fixture([json({ success: false, error: 'Not found' }, 404), job('succeeded', { result: { complete: true } })]);
+  assert.deepEqual(await f.client.runJob({ ...input, jobId: id, resumeExisting: true }), { complete: true });
+  assert.deepEqual(f.requests.map(request => request.method), ['GET', 'POST']);
+  assert.deepEqual(JSON.parse(f.requests[1].body), { id, ...input });
+});
+
+test('a raced submission conflict resumes the already accepted UUID without another packing job', async () => {
+  const f = fixture([json({ success: false, error: 'Not found' }, 404),
+    json({ success: false, error: 'This UUID already belongs to the original payload' }, 409),
+    job('succeeded', { result: { originalBuild: true } })]);
+  assert.deepEqual(await f.client.runJob({ ...input, jobId: id, resumeExisting: true }), { originalBuild: true });
+  assert.deepEqual(f.requests.map(request => request.method), ['GET', 'POST', 'GET']);
+  assert.equal(f.requests[0].url, f.requests[2].url);
+  assert.equal(JSON.parse(f.requests[1].body).id, id);
+});
+
+test('resuming requires authenticated matching shop and operation metadata and never bypasses access errors', async () => {
+  for (const status of [401, 403]) {
+    const f = fixture([json({ success: false, error: 'Access denied' }, status)]);
+    await assert.rejects(f.client.runJob({ ...input, jobId: id, resumeExisting: true }), error => error.status === status);
+    assert.equal(f.requests.length, 1);
+    assert.equal(f.requests[0].method, 'GET');
+  }
+  for (const value of [
+    { id, operation: 'prepare', status: 'succeeded', result: {} },
+    { id, shop, status: 'succeeded', result: {} },
+    { id, shop: 'other-shop', operation: 'prepare', status: 'succeeded', result: {} },
+    { id, shop, operation: 'preview', status: 'succeeded', result: {} },
+    { id, shop, operation: 'prepare', status: 'unknown', result: {} },
+  ]) {
+    const f = fixture([json({ success: true, job: value })]);
+    await assert.rejects(f.client.runJob({ ...input, jobId: id, resumeExisting: true }),
+      error => error.code === 'PREFORM_WORKER_INVALID_RESPONSE');
+    assert.equal(f.requests.length, 1);
+  }
+  const deniedAfterConflict = fixture([json({ success: false, error: 'Not found' }, 404),
+    json({ success: false, error: 'Conflict' }, 409), json({ success: false, error: 'Access denied' }, 403)]);
+  await assert.rejects(deniedAfterConflict.client.runJob({ ...input, jobId: id, resumeExisting: true }), error => error.status === 403);
+  assert.equal(deniedAfterConflict.requests.length, 3);
+});
+
+test('terminal failures retain orientation details, status and job ID without retrying a failed job', async () => {
+  const orientationRequired = [{ sku: 'A', status: 'stale' }];
+  const f = fixture([job('failed', { error: { status: 409, code: 'PRINT_ORIENTATION_REQUIRED', message: 'Orient part A first', orientationRequired } })]);
+  await assert.rejects(f.client.runJob(input), error => {
+    assert.equal(error.message, 'Orient part A first');
+    assert.equal(error.status, 409);
+    assert.equal(error.code, 'PRINT_ORIENTATION_REQUIRED');
+    assert.equal(error.workerJobId, id);
+    assert.equal(error.mayStillBeRunning, false);
+    assert.deepEqual(error.orientationRequired, orientationRequired);
+    return true;
+  });
+  assert.equal(f.requests.length, 1);
+});
+
+test('authorization and idempotency conflicts fail immediately rather than resubmitting jobs', async () => {
+  for (const status of [401, 403, 409]) {
+    const f = fixture([json({ success: false, error: { message: 'Rejected', code: 'WORKER_REJECTED' } }, status)]);
+    await assert.rejects(f.client.runJob(input), error => error.status === status && error.code === 'WORKER_REJECTED');
+    assert.equal(f.requests.length, 1);
+  }
+});
+
+test('transient status reads retry with the same job reference', async () => {
+  const f = fixture([job('queued'), json({ success: false, error: 'Try later' }, 503), job('succeeded', { result: { ready: true } })]);
+  assert.deepEqual(await f.client.runJob(input), { ready: true });
+  assert.equal(f.requests[1].url, f.requests[2].url);
+});
+
+test('polling has a bounded deadline and exposes a resumable job ID without starting another job', async () => {
+  const f = fixture([job('running'), job('running')], { jobTimeoutMs: 1500, pollIntervalMs: 1000 });
+  await assert.rejects(f.client.runJob(input), error => {
+    assert.equal(error.status, 504);
+    assert.equal(error.workerJobId, id);
+    assert.equal(error.mayStillBeRunning, true);
+    return true;
+  });
+  assert.equal(f.requests.filter(request => request.method === 'POST').length, 1);
+  assert.equal(f.requests.length, 2);
+});
+
+test('transport retries are bounded and never expose the configured token', async () => {
+  const f = fixture(Array.from({ length: 3 }, () => new Error(`network failure ${token}`)));
+  await assert.rejects(f.client.runJob(input), error => {
+    assert.equal(error.workerJobId, id);
+    assert.equal(error.code, 'PREFORM_WORKER_UNAVAILABLE');
+    assert.ok(!error.message.includes(token));
+    return true;
+  });
+  assert.equal(f.requests.length, 3);
+});
+
+test('malformed or cross-shop status responses never become a successful result', async () => {
+  for (const value of [
+    { id: 'another-job', status: 'succeeded', result: {} },
+    { id, shop: 'another-shop', status: 'succeeded', result: {} },
+    { id, operation: 'preview', status: 'succeeded', result: {} },
+    { id, status: 'unknown' }, { id, status: 'succeeded' }, { id, status: 'succeeded', result: [] },
+  ]) {
+    const f = fixture([json({ success: true, job: value })]);
+    await assert.rejects(f.client.runJob(input), error => error.code === 'PREFORM_WORKER_INVALID_RESPONSE');
+  }
+});
+
+test('artifact references reject other shops, traversal, encoded separators and noncanonical URLs before contacting the worker', async () => {
+  const f = fixture([]);
+  for (const file of [
+    handle('build.form', 'other-shop'), 'https://outside.example/file.form',
+    handle('../secret'), handle('%2e%2e/secret'), handle('%2Fetc%2Fpasswd'),
+    handle('a%5Cb'), handle('a//b'), handle('x?file=secret'), handle('x#secret'),
+    handle('%00secret'), handle('%zz'), handle('file name.form'),
+  ]) await assert.rejects(f.client.openArtifact({ shop, file }), error => error.code === 'PREFORM_WORKER_ARTIFACT_INVALID');
+  assert.equal(f.requests.length, 0);
+  assert.equal(validateArtifactHandle({ shop, file: handle('revision-2/scene_queued.stl') }), handle('revision-2/scene_queued.stl'));
+});
+
+test('artifact downloads preserve streaming and authentication without buffering file data', async () => {
+  const stream = Readable.from([Buffer.from('native FORM bytes')]);
+  const response = new Response(stream, { headers: { 'Content-Type': 'application/octet-stream' } });
+  const f = fixture([response]);
+  const actual = await f.client.openArtifact({ shop, file: handle() });
+  assert.equal(actual, response);
+  assert.equal(actual.body, stream);
+  const requested = new URL(f.requests[0].url);
+  assert.equal(requested.searchParams.get('file'), handle());
+  assert.equal(requested.searchParams.get('shop'), shop);
+  assert.equal(f.requests[0].headers.Authorization, `Bearer ${token}`);
+  assert.equal(await actual.text(), 'native FORM bytes');
+});
+
+test('JSON manifests are legitimate artifacts while JSON or HTML cannot masquerade as a FORM download', async () => {
+  const manifest = new Response('{"buildId":"fixture"}', { headers: { 'Content-Type': 'application/json' } });
+  const f = fixture([manifest]);
+  assert.equal(await (await f.client.openArtifact({ shop, file: handle('manifest.json') })).text(), '{"buildId":"fixture"}');
+  for (const type of ['application/json', 'text/html']) {
+    const invalid = fixture([new Response('not a FORM file', { headers: { 'Content-Type': type } })]);
+    await assert.rejects(invalid.client.openArtifact({ shop, file: handle() }), error => error.code === 'PREFORM_WORKER_INVALID_RESPONSE');
+  }
+});
+
+test('large native FORM downloads use a separate configurable transfer timeout', async () => {
+  const f = fixture([new Response('native FORM bytes', { headers: { 'Content-Type': 'application/octet-stream' } })], {
+    env: { ...env, PREFORM_WORKER_ARTIFACT_TIMEOUT_MS: '600123' },
+  });
+  await f.client.openArtifact({ shop, file: handle() });
+  assert.equal(f.requests[0].timeout, 600123);
+});

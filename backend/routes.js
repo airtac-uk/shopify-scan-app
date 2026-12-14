@@ -47,7 +47,6 @@ const {
   parsePositiveInteger,
 } = require('./printQueueService');
 const {
-  preparePreformBuildFromQueueItems,
   getPrintUploadFolders,
   uploadPrintModelToDrive,
   getPendingPreformProjectParts,
@@ -55,13 +54,13 @@ const {
   getDriveModelFileForSku,
   getPrintQueueOrientationKeys,
   getPrintPartOrientationStatus: getOrientationFileStatus,
-  openDriveModelFileStreamForSku,
   openDriveQcPdfStreamForSku,
   readPreformBuildManifest,
   resolvePreformBuildArtifact,
   transformStlBufferOrientation,
-  updateSavedPreformProject,
 } = require('./preformBuildService');
+const { preparePreformBuildFromQueueItems, updateSavedPreformProject, openDriveModelFileStreamForSku,
+  sendPreformArtifact, isRemotePreformManifest, completePreformWorkerRequest } = require('./preformExecutionService');
 const { createPreformProjectRouter, serializePreformProject, savePreparedPreformProject } = require('./preformProjectRoutes');
 const { createPrintUploadRouter } = require('./printUploadRoutes');
 const {
@@ -6129,7 +6128,7 @@ router.get('/api/print-queue/stl/:sku/download', async (req, res) => {
 
     const printQueueSettings = sessionsStore.getPrintQueueSettings({ shop: auth.shop });
     const previewRequested = ['1', 'true'].includes(String(req.query?.preview || '').toLowerCase());
-    const download = await openDriveModelFileStreamForSku(sku, printQueueSettings, { preview: previewRequested });
+    const download = await openDriveModelFileStreamForSku(sku, printQueueSettings, { preview: previewRequested, shop: auth.shop });
     if (!download) {
       return res.status(404).json({
         success: false,
@@ -6145,8 +6144,8 @@ router.get('/api/print-queue/stl/:sku/download', async (req, res) => {
     );
     const savedOrientation = sessionsStore.getPrintPartOrientation({ shop: auth.shop, sku });
     const orientationStatus = getOrientationFileStatus(savedOrientation, download.file);
-    if (download.previewFile) {
-      const source = fs.readFileSync(download.previewFile);
+    if (download.previewFile || download.previewBuffer) {
+      const source = download.previewBuffer || fs.readFileSync(download.previewFile);
       const oriented = fileExtension !== 'form' && !rawRequested && orientationStatus === 'current';
       const buffer = oriented ? transformStlBufferOrientation(source, savedOrientation.orientation) : source;
       res.setHeader('Content-Type', 'model/stl');
@@ -6386,10 +6385,11 @@ router.post('/api/print-queue/preform-build', async (req, res) => {
       shop: auth.shop,
       skus: orientationSkus,
     });
-    const buildResult = await preparePreformBuildFromQueueItems(needsPrintedItems, printQueueSettings);
+    const buildResult = await preparePreformBuildFromQueueItems(needsPrintedItems, printQueueSettings, { shop: auth.shop });
     const project = savePreparedPreformProject({
       store: sessionsStore, shop: auth.shop, userId: auth.userId, items: needsPrintedItems, buildResult,
     });
+    completePreformWorkerRequest(buildResult);
     buildResult.savedProject = project;
     const movedItemIds = [];
     const hasBuildIssues = Boolean(buildResult.hasBuildIssues)
@@ -6404,6 +6404,7 @@ router.post('/api/print-queue/preform-build', async (req, res) => {
       preform: buildResult.preform,
       hasBuildIssues,
       partialBuild: Boolean(buildResult.partialBuild),
+      resumedPreparation: buildResult.workerRequest?.inputChanged === true,
       downloads: getPreformBuildDownloads(buildResult),
       movedItemIds,
       project: project ? serializePreformProject(project) : null,
@@ -6424,6 +6425,7 @@ router.post('/api/print-queue/preform-build', async (req, res) => {
     return res.status(err.status === 409 ? 409 : 500).json({
       success: false,
       error: err.message || 'Server error',
+      ...(err.workerJobId ? { workerJobId: err.workerJobId, mayStillBeRunning: err.mayStillBeRunning === true } : {}),
     });
   }
 });
@@ -8578,7 +8580,8 @@ router.use(createPrintUploadRouter({ store: sessionsStore, resolveAuth: resolveA
 router.use(createPreformProjectRouter({
   store: sessionsStore, resolveAuth: resolveAuthenticatedRequest,
   fetchSheet: fetchPickListSheet, buildCatalog: buildPrintCatalogFromSheet,
-  service: { updateSavedPreformProject, getPrintQueueOrientationKeys, getPendingPreformProjectParts, getPreformProjectRecoveryStatus },
+  service: { updateSavedPreformProject, getPrintQueueOrientationKeys, getPendingPreformProjectParts, getPreformProjectRecoveryStatus,
+    sendPreformArtifact, isRemotePreformManifest, completePreformWorkerRequest },
 }));
 
 module.exports = router;

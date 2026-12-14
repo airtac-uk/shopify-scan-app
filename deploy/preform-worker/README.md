@@ -1,0 +1,111 @@
+# Private PreForm build worker on Render
+
+This deploys PreFormServer and the scan app's build worker together in a **new private service**. The existing scan app keeps its Node deployment, database, URL and printing setup. Its local PreForm path remains the default when `PREFORM_EXECUTION_MODE` is unset or `local`.
+
+The worker downloads the model files it needs from Google Drive into its own storage. PreFormServer reads and writes those local files. There is no FUSE mount, shared disk between Render services, or copy of the scan app's SQLite database in this image.
+
+## Image and process startup
+
+Build from the repository root with `deploy/preform-worker/Dockerfile`. The Dockerfile pins the official Formlabs Linux/amd64 image and the same Node 20.19.6 runtime currently used by the repository:
+
+- PreFormServer: `formlabs/preform-server@sha256:7e06d2431b446bbc29dc02c13b961a8e98d340af16b962077a0ec52022d19185`.
+- Node builder: `node:20.19.6-bookworm-slim@sha256:2b082e775b783759418ee22c67644b5fe4a1660138f99b27c0f44b3c5818ed70`.
+
+Both image digests were read from the public Docker registry on 14 December 2026. The Formlabs entrypoint was inspected from image metadata; `entrypoint.sh` retains its `/opt/setup-virtual-xorg-display.sh` virtual-display setup.
+
+The entrypoint removes stale display-99 Xvfb lock/socket files left by a container restart, then gives the official virtual-display setup 30 seconds to succeed. The supervisor starts PreFormServer on port 3010, waits for a successful `GET /v1/`, and then starts `backend/preformWorkerServer.js` on port 10000. If either process exits, it stops the other and exits with a failure so Render can replace the container. SIGTERM/SIGINT stop both processes cleanly. PreForm's own in-memory scenes do not survive a restart; durable jobs and saved FORM files belong on the worker's persistent disk.
+
+The container's worker always uses its local PreFormServer. Do not set `PREFORM_EXECUTION_MODE=remote` inside this service.
+
+## Render service
+
+`render.example.yaml` contains only the new worker. Review its region before applying it: the worker and the existing app must be in the same Render workspace and region for private networking.
+
+Use:
+
+- Service type: **Private Service**, runtime Docker.
+- Repository root as Docker context.
+- Dockerfile: `deploy/preform-worker/Dockerfile`.
+- One instance, with a persistent disk mounted at `/var/data/preform-worker`.
+- A 4 CPU / 8 GB trial instance (`4c-8g`) and 20 GB disk are included as starting values. Size them from a representative packing benchmark before production use. These are paid resources; the example does not create them by itself.
+- Automatic deployments off while testing and during the initial cutover. Finish active packing before redeploying.
+
+The container defines a Docker health check against `/healthz`. Render private services do not use the Blueprint `healthCheckPath` field; that field is for web services. Verify readiness through the worker's internal address before enabling remote mode on the app.
+
+Keep the **entire service private**. The raw PreForm API on port 3010 has no authentication and listens on the container's interfaces. `EXPOSE 10000` is metadata, not a firewall. The worker API on port 10000 uses the shared worker token; it is the address the scan app should use.
+
+## Secrets and Drive access
+
+Set the following worker values through Render's environment/secrets UI or API:
+
+| Variable | Value |
+| --- | --- |
+| `PREFORM_WORKER_TOKEN` | The shared secret used only by the app and worker. The Blueprint can generate it. |
+| `GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON` | The existing app service account's JSON credentials. Raw JSON or the base64 form accepted by the existing Drive client can be used. |
+| `PORT` | `10000` |
+| `PREFORM_WORKER_DATA_DIR` | `/var/data/preform-worker` |
+| `PREFORM_EXECUTION_MODE` | `local` |
+
+The Dockerfile also sets `PREFORM_ENV_DATA_DIRECTORY=/var/data/preform-worker/preform-state`, keeps PreForm logs concise, and disables PreFormServer telemetry. `PREFORM_SCENE_CACHE_SIZE` defaults to 10000, matching the current multi-scene workflow; the server releases unused scenes as operations finish. `PREFORM_STARTUP_TIMEOUT_MS` defaults to 180000.
+
+The service account must be able to read the configured model library folders and the Shared Drive Print Queue Uploads folder. Reusing the already shared account avoids adding another Drive identity. Output builds are stored on the worker disk and served through the app; writing them into Drive is not required. Do not add Shopify, shipping, PrintNode or production database credentials to this worker.
+
+Credentials and local state are excluded from the Docker build context, and only backend JavaScript source plus installed dependencies are copied into the runtime image.
+
+## Enable remote builds on the existing app
+
+After the worker passes its smoke checks, apply a normal app code deployment and set these values on the existing scan app:
+
+```env
+PREFORM_EXECUTION_MODE=remote
+PREFORM_WORKER_URL=http://YOUR_WORKER_INTERNAL_HOST:10000
+PREFORM_WORKER_TOKEN=THE_SAME_WORKER_SECRET
+```
+
+Use the worker's actual Render internal hostname. Do not put the token in a URL, browser code, committed `.env` file or log. The worker has its own deployment lifecycle; the main app continues using its current deployment method.
+
+The main app saves remote request receipts beside its `SESSION_DB` database by default, in `preform-worker-requests/requests.sqlite`. This must be on the app's persistent disk. Set `PREFORM_WORKER_REQUEST_DIR` to another persistent directory if necessary. A retry after an app restart reuses the accepted worker job rather than packing it again; the receipt is acknowledged only after the app saves the project change. Local mode does not open this journal. On a worker restart, queued jobs resume and any job that was running is marked interrupted for an operator to retry; uncertain packing operations are never automatically repeated.
+
+For local development, leave `PREFORM_EXECUTION_MODE` unset or set it to `local`, and keep `PREFORM_SERVER_URL=http://127.0.0.1:3010`. Local mode does not need a worker, Docker, remote job polling, or worker credentials. To disable remote mode in production, retain the saved remote build files and configure a reachable local PreForm endpoint before expecting local build preparation to work.
+
+## Verification
+
+The process supervisor can be checked independently of Formlabs and Drive:
+
+```sh
+node --test deploy/preform-worker/supervisor.test.js
+bash -n deploy/preform-worker/entrypoint.sh
+```
+
+Build the actual Linux image when Docker is running:
+
+```sh
+docker buildx build --platform linux/amd64 --load \
+  --file deploy/preform-worker/Dockerfile \
+  --tag scan-app-preform-worker:test .
+```
+
+For an isolated local worker trial, put worker-only secrets in a private file outside the repository, then run:
+
+```sh
+docker run --rm --platform linux/amd64 \
+  --publish 127.0.0.1:10000:10000 \
+  --mount type=volume,src=preform-worker-test,dst=/var/data/preform-worker \
+  --env-file /ABSOLUTE/PRIVATE/PATH/preform-worker.env \
+  scan-app-preform-worker:test
+```
+
+Before production cutover, check actual STL and textured FORM inputs, saved orientation requirements, overflow into multiple builds, one FORM containing every scene, partial-build reopen/top-up/repack/release, downloads, concurrent request handling, and recovery after restarting the worker. Check a representative large build for memory use and processing time. Preserve a separate copy of any existing saved build files before moving them to another filesystem or changing their paths.
+
+Verified on 14 December 2026: the complete Linux/amd64 image built successfully under Docker Desktop on the development Mac. An isolated startup test with no Google credentials became healthy in 8.27 seconds and passed its Docker health check. A separate test then used the existing service account to read the existing `RAFFICA-M4.stl` from Drive, without changing Drive files, the app database, or the real print queue:
+
+- Missing saved orientation correctly blocked preparation with `PRINT_ORIENTATION_REQUIRED`.
+- Two copies with a test-only orientation packed in approximately 4.1 seconds and exported a 642,695-byte native FORM file. The manifest retained 4 mm part spacing, 5 mm wall spacing, free Z rotation, and no grouping.
+- The same saved FORM downloaded byte-for-byte after replacing the container. After an actual container restart, the worker became healthy, reopened that FORM and repacked both models successfully. This test found and verified the stale-Xvfb-lock fix above.
+- Adding a third queued copy to the saved build succeeded in approximately 2.6 seconds. The print settings were Fuse 1+ 30W / Nylon 12 / `DEFAULT_V5` at 0.11 mm. The partial build correctly failed the 90%-height / 20%-density release check.
+- Replaying an already completed job after restart reused its saved result and created no extra job. Unauthenticated access returned 401 and another shop could not read the test job (404).
+- Memory observed after these small operations was approximately 730–813 MiB. This is not a peak-memory measurement or a representative production packing benchmark.
+
+The final image contained neither the local database directory, local `.env`, nor local uploads. Temporary test containers and credential files were removed. Textured FORM inputs, overflow into multiple scenes and a representative large build still need a Linux trial before production cutover; this small STL trial does not establish the required production instance size.
+
+Sources: [Formlabs Docker guide](https://developer.formlabs.com/guides/preform-server-docker/), [PreForm CLI options](https://developer.formlabs.com/resources/preform-server-cli/), [Render Docker support](https://render.com/docs/docker), [Render persistent disks](https://render.com/docs/disks), [Render private networking](https://render.com/docs/private-network), [Render Blueprint reference](https://render.com/docs/blueprint-spec).

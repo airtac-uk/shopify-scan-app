@@ -27,7 +27,11 @@ function serializePreformProject(project) {
 
 function savePreparedPreformProject({ store, shop, userId, items, buildResult }) {
   if (!buildResult.preform?.formFilePath) return null;
-  buildResult.manifest.sourceQueueItems = items;
+  // A resumed remote preparation can predate the current queue. Reserve the
+  // original cards the worker packed, including their original quantities.
+  if (buildResult.manifest.execution?.mode !== 'remote' || !Array.isArray(buildResult.manifest.sourceQueueItems)) {
+    buildResult.manifest.sourceQueueItems = items;
+  }
   return store.savePreformProjectRecord({
     shop, id: buildResult.manifest.buildId, manifest: buildResult.manifest, createdBy: String(userId || ''),
   });
@@ -75,11 +79,13 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatal
     } finally { entry.promise = null; }
   }
   function fail(res, err, auth) {
+    if (res.headersSent) { res.destroy(err); return; }
     if (err.code === 'PRINT_ORIENTATION_REQUIRED' && auth) {
       const requirements = store.flagPrintOrientationRequests({ shop: auth.shop, requirements: err.orientationRequired || [], requestedBy: auth.userId });
       return res.status(409).json({ success: false, code: err.code, error: err.message, orientationRequired: requirements });
     }
-    return res.status(err.status || 500).json({ success: false, error: err.message || 'Saved build operation failed.' });
+    return res.status(err.status || 500).json({ success: false, error: err.message || 'Saved build operation failed.',
+      ...(err.workerJobId ? { workerJobId: err.workerJobId, mayStillBeRunning: err.mayStillBeRunning === true } : {}) });
   }
   router.get('/api/preform-projects', (req, res) => {
     try {
@@ -114,25 +120,31 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatal
       return res.json({ success: true, revision: project.revision, recovery });
     } catch (err) { return fail(res, err); }
   });
-  router.get('/api/preform-projects/:id/export', (req, res) => {
+  router.get('/api/preform-projects/:id/export', async (req, res) => {
     try {
       const auth = resolveAuth(req, res);
       if (!auth) return;
       const project = load(auth.shop, req.params.id);
       if (!project.manifest.exportFilePath) throw projectError('Review and release a full build before downloading a print project.');
+      if (service.isRemotePreformManifest?.(project.manifest)) return await service.sendPreformArtifact({
+        shop: auth.shop, manifest: project.manifest, file: project.manifest.exportFilePath, filename: `${project.id}-ready.form`, res,
+      });
       return res.download(safeFile(project.manifest, project.manifest.exportFilePath), `${project.id}-ready.form`);
     } catch (err) { return fail(res, err); }
   });
-  router.get('/api/preform-projects/:id/review', (req, res) => {
+  router.get('/api/preform-projects/:id/review', async (req, res) => {
     try {
       const auth = resolveAuth(req, res);
       if (!auth) return;
       const project = load(auth.shop, req.params.id);
       res.setHeader('Cache-Control', 'private, no-store');
+      if (service.isRemotePreformManifest?.(project.manifest)) return await service.sendPreformArtifact({
+        shop: auth.shop, manifest: project.manifest, file: project.manifest.preformFormFilePath, filename: `${project.id}-review.form`, res,
+      });
       return res.download(safeFile(project.manifest, project.manifest.preformFormFilePath), `${project.id}-review.form`);
     } catch (err) { return fail(res, err); }
   });
-  router.get('/api/preform-projects/:id/scenes/:scene/preview/:purpose', (req, res) => {
+  router.get('/api/preform-projects/:id/scenes/:scene/preview/:purpose', async (req, res) => {
     try {
       const auth = resolveAuth(req, res);
       if (!auth) return;
@@ -141,6 +153,9 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatal
       const build = project.manifest.preformBuilds.find((entry) => entry.buildId === req.params.scene);
       if (!build || !['queued', 'overstock'].includes(req.params.purpose)) throw projectError('Preview not found.', 404);
       res.setHeader('Cache-Control', 'private, no-store');
+      if (service.isRemotePreformManifest?.(project.manifest)) return await service.sendPreformArtifact({
+        shop: auth.shop, manifest: project.manifest, file: build.previews?.[req.params.purpose], filename: `${build.buildId}-${req.params.purpose}.stl`, res,
+      });
       return res.sendFile(safeFile(project.manifest, build.previews?.[req.params.purpose]));
     } catch (err) { return fail(res, err); }
   });
@@ -190,8 +205,9 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatal
         ...(operation === 'rebuild' ? (project.manifest.missingFiles || []).filter((part) => part.purpose === 'overstock').map((part) => part.sku) : []),
       ]);
       settings.partOrientations = store.getPrintPartOrientationsForSkus({ shop: auth.shop, skus: [...skus] });
-      const result = await service.updateSavedPreformProject({ project, sceneKey: String(req.body.sceneKey || ''), operation, parts, queueItems, settings });
+      const result = await service.updateSavedPreformProject({ shop: auth.shop, project, sceneKey: String(req.body.sceneKey || ''), operation, parts, queueItems, settings });
       const updated = store.savePreformProjectRecord({ shop: auth.shop, id: project.id, manifest: result.manifest, expectedRevision: project.revision });
+      service.completePreformWorkerRequest?.(result);
       return res.json({ success: true, project: serializePreformProject(updated), repackedBuildCount: result.repackedBuildCount || 0, addedCount: result.addedCount || 0,
         notFitCount: result.notFitCount || 0, createdBuildCount: result.createdBuildCount || 0,
         acceptedParts: result.acceptedParts || [], notFitParts: result.notFitParts || [],

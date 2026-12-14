@@ -1,0 +1,28 @@
+# Worker only. Do not rename this to the app's root render.yaml or add the
+# existing scan-app service here: its current deployment method stays unchanged.
+# Set region to the existing app's region before creating this Blueprint.
+services:
+  - type: pserv
+    name: scan-app-preform-worker
+    runtime: docker
+    region: frankfurt
+    plan: 4c-8g
+    numInstances: 1
+    dockerfilePath: ./deploy/preform-worker/Dockerfile
+    dockerContext: .
+    autoDeployTrigger: "off"
+    disk:
+      name: preform-worker-data
+      mountPath: /var/data/preform-worker
+      sizeGB: 20
+    envVars:
+      - key: PORT
+        value: "10000"
+      - key: PREFORM_WORKER_DATA_DIR
+        value: /var/data/preform-worker
+      - key: PREFORM_EXECUTION_MODE
+        value: local
+      - key: PREFORM_WORKER_TOKEN
+        generateValue: true
+      - key: GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON
+        sync: false
