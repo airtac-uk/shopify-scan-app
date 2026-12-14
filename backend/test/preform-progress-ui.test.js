@@ -111,6 +111,19 @@ test('lost status connections keep the task busy and reconnect without claiming 
   assert.equal(f.finished.length, 1);
 });
 
+test('worker reconnection stays active and explains that it is checking the same saved job', async () => {
+  const f = fixture(); f.monitor();
+  f.state.current = { ...running(), progress: { stage: 'reconnecting', label: 'Reconnecting to the build worker' } };
+  await f.run('monitor.discover()');
+  assert.equal(f.run('monitor.active'), true);
+  assert.equal(f.element('testProgress').dataset.state, 'reconnecting');
+  assert.match(f.element('testProgressDetail').textContent, /Checking the saved worker job/);
+  assert.match(f.element('testProgressDetail').textContent, /without starting another build/);
+  assert.doesNotMatch(f.element('testProgressDetail').textContent, /the build continues/);
+  assert.equal(f.finished.length, 0);
+  assert.ok(f.calls.every(call => !call.options.method));
+});
+
 test('queue task progress stays read-only, leaves queue controls available and links to the build workspace', async () => {
   const f = fixture({ script: 'print-queue.js' });
   f.state.current = running();

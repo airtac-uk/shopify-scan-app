@@ -4,6 +4,7 @@ const context = new AsyncLocalStorage();
 const labels = {
   queued: 'Waiting to start',
   starting: 'Starting build preparation',
+  reconnecting: 'Reconnecting to the build worker',
   checking_files: 'Checking model files and orientations',
   downloading: 'Downloading model files',
   importing: 'Adding models to the build',

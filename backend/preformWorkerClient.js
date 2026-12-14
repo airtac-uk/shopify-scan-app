@@ -141,10 +141,28 @@ function createPreformWorkerClient({ fetchImpl = fetch, env = process.env, sleep
       const config = configuration();
       const deadline = now() + config.jobTimeoutMs;
       const statusPath = `/v1/jobs/${encodeURIComponent(id)}?${new URLSearchParams({ shop: key })}`;
+      async function readStatus() {
+        let reconnects = 0;
+        while (true) {
+          try { return await request(statusPath, { config, deadline }); }
+          catch (error) {
+            // A lost status response does not prove that an accepted job has
+            // stopped. Reconnect to its UUID, without submitting another POST,
+            // until the original job deadline or a definitive response.
+            if (!error.retryable) throw error;
+            const remaining = deadline - now();
+            if (remaining <= 0) throw timeoutError();
+            notifyPreformProgress(onProgress, { stage: 'reconnecting' });
+            const pause = Math.min(10000, Math.max(1000, config.pollIntervalMs)
+              * (2 ** Math.min(reconnects++, 4)));
+            await sleep(Math.min(pause, remaining));
+          }
+        }
+      }
       try {
         let data;
         if (resumeExisting) {
-          try { data = await request(statusPath, { config, deadline }); }
+          try { data = await readStatus(); }
           catch (error) { if (error.status !== 404) throw error; }
         }
         if (!data) {
@@ -155,7 +173,7 @@ function createPreformWorkerClient({ fetchImpl = fetch, env = process.env, sleep
             // status read returned 404. Recover that UUID instead of packing
             // the newer queue contents as an independent job.
             if (!resumeExisting || error.status !== 409) throw error;
-            data = await request(statusPath, { config, deadline });
+            data = await readStatus();
           }
         }
         while (true) {
@@ -186,7 +204,7 @@ function createPreformWorkerClient({ fetchImpl = fetch, env = process.env, sleep
           const remaining = deadline - now();
           if (remaining <= 0) throw timeoutError();
           await sleep(Math.min(config.pollIntervalMs, remaining));
-          data = await request(statusPath, { config, deadline });
+          data = await readStatus();
         }
       } catch (error) {
         error.workerJobId = id;

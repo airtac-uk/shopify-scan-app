@@ -202,6 +202,68 @@ test('transient status reads retry with the same job reference', async () => {
   assert.equal(f.requests[1].url, f.requests[2].url);
 });
 
+test('accepted jobs reconnect beyond a failed request retry batch without another submission', async () => {
+  const progress = [];
+  const f = fixture([job('running'), ...Array.from({ length: 6 }, () => new Error(`connection lost ${token}`)),
+    job('running', { progress: { stage: 'saving' } }), job('succeeded', { result: { ready: true } })]);
+  assert.deepEqual(await f.client.runJob({ ...input, onProgress: value => progress.push(value) }), { ready: true });
+  assert.equal(f.requests.filter(request => request.method === 'POST').length, 1);
+  assert.ok(f.requests.slice(1).every(request => request.method === 'GET' && request.url === f.requests[1].url));
+  assert.deepEqual(progress.map(value => value.stage), ['packing', 'reconnecting', 'reconnecting', 'saving']);
+  assert.doesNotMatch(JSON.stringify(progress), /connection lost|fixture-worker-token/);
+});
+
+test('journaled jobs reconnect on their original status lookup without resubmitting a payload', async () => {
+  const progress = [];
+  const f = fixture([...Array.from({ length: 3 }, () => json({ success: false, error: 'Temporarily unavailable' }, 503)),
+    job('running'), job('succeeded', { result: { originalBuild: true } })]);
+  assert.deepEqual(await f.client.runJob({ ...input, jobId: id, resumeExisting: true,
+    onProgress: value => progress.push(value) }), { originalBuild: true });
+  assert.ok(f.requests.every(request => request.method === 'GET' && request.body === undefined));
+  assert.equal(progress[0].stage, 'reconnecting');
+});
+
+test('reconnecting status reads remain bounded by the original job deadline', async () => {
+  const f = fixture([job('running'), ...Array.from({ length: 20 }, () => new Error('connection lost'))],
+    { jobTimeoutMs: 2000, pollIntervalMs: 100 });
+  await assert.rejects(f.client.runJob(input), error => {
+    assert.equal(error.code, 'PREFORM_WORKER_TIMEOUT');
+    assert.equal(error.status, 504);
+    assert.equal(error.workerJobId, id);
+    assert.equal(error.mayStillBeRunning, true);
+    return true;
+  });
+  assert.equal(f.requests.filter(request => request.method === 'POST').length, 1);
+  assert.equal(f.sleeps.reduce((sum, delay) => sum + delay, 0), 2000);
+});
+
+test('a restarted worker reports its definitive interrupted job after reconnecting', async () => {
+  const f = fixture([job('running'), ...Array.from({ length: 3 }, () => new Error('connection reset')),
+    job('failed', { error: { code: 'PREFORM_WORKER_INTERRUPTED', status: 409,
+      message: 'This build was interrupted by a worker restart. Submit a new job to retry.' } })]);
+  await assert.rejects(f.client.runJob(input), error => {
+    assert.equal(error.code, 'PREFORM_WORKER_INTERRUPTED');
+    assert.equal(error.status, 409);
+    assert.equal(error.mayStillBeRunning, false);
+    assert.match(error.message, /interrupted by a worker restart/);
+    return true;
+  });
+  assert.equal(f.requests.filter(request => request.method === 'POST').length, 1);
+});
+
+test('accepted-job reconnects never bypass authentication or malformed success responses', async () => {
+  for (const response of [json({ success: false, error: 'Denied' }, 401),
+    json({ success: false, error: 'Denied' }, 403),
+    new Response('not JSON', { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    json({ success: true, job: { id, shop: 'wrong-shop', operation: 'prepare', status: 'running' } })]) {
+    const f = fixture([job('running'), response]);
+    await assert.rejects(f.client.runJob(input), error => [401, 403].includes(error.status)
+      || error.code === 'PREFORM_WORKER_INVALID_RESPONSE');
+    assert.equal(f.requests.length, 2);
+    assert.equal(f.requests.filter(request => request.method === 'POST').length, 1);
+  }
+});
+
 test('polling has a bounded deadline and exposes a resumable job ID without starting another job', async () => {
   const f = fixture([job('running'), job('running')], { jobTimeoutMs: 1500, pollIntervalMs: 1000 });
   await assert.rejects(f.client.runJob(input), error => {

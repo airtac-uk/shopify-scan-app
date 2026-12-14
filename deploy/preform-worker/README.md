@@ -27,7 +27,7 @@ Use:
 - Repository root as Docker context.
 - Dockerfile: `deploy/preform-worker/Dockerfile`.
 - One instance, with a persistent disk mounted at `/var/data/preform-worker`.
-- A 4 CPU / 8 GB trial instance (`4c-8g`) and 20 GB disk are included as starting values. Size them from a representative packing benchmark before production use. These are paid resources; the example does not create them by itself.
+- The example starts with 4 CPU / 8 GB (`4c-8g`) and a 20 GB disk. Production was increased to 4 CPU / 16 GB (`4c-16g`) on 14 December after Render confirmed an out-of-memory kill during a full-queue pack on the 8 GB instance. Size future changes from representative packing workloads. These are paid resources; the example does not create them by itself.
 - Automatic deployments off while testing and during the initial cutover. Finish active packing before redeploying.
 
 The container defines a Docker health check against `/healthz`. Render private services do not use the Blueprint `healthCheckPath` field; that field is for web services. Verify readiness through the worker's internal address before enabling remote mode on the app.
@@ -65,6 +65,8 @@ PREFORM_WORKER_TOKEN=THE_SAME_WORKER_SECRET
 Use the worker's actual Render internal hostname. Do not put the token in a URL, browser code, committed `.env` file or log. The worker has its own deployment lifecycle; the main app continues using its current deployment method.
 
 The main app saves remote request receipts beside its `SESSION_DB` database by default, in `preform-worker-requests/requests.sqlite`. This must be on the app's persistent disk. Set `PREFORM_WORKER_REQUEST_DIR` to another persistent directory if necessary. A retry after an app restart reuses the accepted worker job rather than packing it again; the receipt is acknowledged only after the app saves the project change. Local mode does not open this journal. On a worker restart, queued jobs resume and any job that was running is marked interrupted for an operator to retry; uncertain packing operations are never automatically repeated.
+
+Once a worker job is accepted, transient status-poll failures reconnect to that same job UUID until the original job deadline. Progress reports that it is reconnecting; no replacement build is submitted. Authentication, invalid responses and terminal worker errors still stop immediately. If the worker restarted, its persisted interruption result is shown rather than a generic connection failure.
 
 For local development, leave `PREFORM_EXECUTION_MODE` unset or set it to `local`, and keep `PREFORM_SERVER_URL=http://127.0.0.1:3010`. Local mode does not need a worker, Docker, remote job polling, or worker credentials. To disable remote mode in production, retain the saved remote build files and configure a reachable local PreForm endpoint before expecting local build preparation to work.
 

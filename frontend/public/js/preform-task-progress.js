@@ -24,7 +24,8 @@
       const panel = element('Progress');
       if (!panel) return;
       panel.hidden = !task && !discovering;
-      panel.dataset.state = connectionError ? 'reconnecting' : task?.status || 'checking';
+      const reconnecting = connectionError || task?.progress?.stage === 'reconnecting' && ACTIVE.has(task.status);
+      panel.dataset.state = reconnecting ? 'reconnecting' : task?.status || 'checking';
       const label = element('ProgressLabel'), detail = element('ProgressDetail'), bar = element('ProgressBar');
       if (!task) {
         if (label) label.textContent = 'Checking for a running build…';
@@ -59,7 +60,8 @@
         : redundant ? 'The old layout is redundant. Prepare a new build from Needs Printed; do not print the old file.'
           : task.status === 'succeeded' ? `Finished · ${elapsed}`
           : terminal ? (task.error?.message || task.error?.error || 'The build stopped. Review the message below before retrying.')
-            : `${elapsed} elapsed · ${task.status === 'recovering' ? 'Reconnecting to the saved worker task.' : 'You can leave or refresh this page; the build continues.'}${!measured ? ' This step does not report a percentage.' : ''}`;
+            : progress.stage === 'reconnecting' ? `${elapsed} elapsed · Checking the saved worker job after a lost connection. This page will reconnect automatically without starting another build.`
+              : `${elapsed} elapsed · ${task.status === 'recovering' ? 'Reconnecting to the saved worker task.' : 'You can leave or refresh this page; the build continues.'}${!measured ? ' This step does not report a percentage.' : ''}`;
     }
     function notify() { render(); onState(task, { active: active(), discovering }); }
     function schedule() {

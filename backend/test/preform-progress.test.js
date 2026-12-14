@@ -15,6 +15,9 @@ test('progress admits only fixed stages and real counters, never arbitrary worke
   assert.equal(packing.total, undefined);
   assert.equal(packing.percent, undefined);
   assert.equal(normalizePreformProgress({ stage: 'untrusted' }), null);
+  const reconnecting = normalizePreformProgress({ stage: 'reconnecting', message: 'private connection error' });
+  assert.equal(reconnecting.label, 'Reconnecting to the build worker');
+  assert.doesNotMatch(JSON.stringify(reconnecting), /private connection error/);
 });
 
 test('concurrent build contexts cannot report progress to each other and reporting failures do not fail packing', async () => {
