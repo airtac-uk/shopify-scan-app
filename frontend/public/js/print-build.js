@@ -19,7 +19,7 @@ let buildRecoverySequence = 0;
 const $ = (id) => document.getElementById(id);
 const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
 const percent = (value) => `${Math.round((Number(value) || 0) * 100)}%`;
-const isReturnedBuildProject = () => Boolean(savedProject?.returnedToQueueAt || savedProject?.returnedToQueue);
+const isReturnedBuildProject = () => Boolean(savedProject?.returnedToQueueAt || savedProject?.returnedToQueue || savedProject?.isRedundant);
 
 function clearReturnedBuildDownloads(projectId) {
   const key = 'printQueue.latestPreformDownloadActions';
@@ -40,7 +40,7 @@ function clearReturnedBuildDownloads(projectId) {
 
 function getSavedBuildReviewStatus() {
   if (isReturnedBuildProject()) return { level: 'warning', reviewOnly: true,
-    message: 'This saved layout was cancelled and its parts returned to Needs Printed. Do not print this file; prepare a new build from the queue.' };
+    message: 'This build is redundant: its parts were returned to Needs Printed. Do not print this file; prepare a new build from the queue.' };
   const supplied = savedProject?.reviewStatus;
   const recovery = buildRecovery?.projectId === savedProject?.id && buildRecovery.revision === savedProject?.revision ? buildRecovery : null;
   if (supplied?.level === 'error') return supplied;
@@ -65,12 +65,12 @@ function renderBuildReviewWarning() {
   if (banner) {
     banner.hidden = !savedProject || !warning;
     banner.dataset.reviewLevel = review.level;
-    banner.textContent = isReturnedBuildProject() ? `⚠ CANCELLED LAYOUT — ${review.message}`
+    banner.textContent = isReturnedBuildProject() ? '⚠ REDUNDANT BUILD — parts returned to queue. Do not print this file; prepare a new build from Needs Printed.'
       : warning ? `⚠ REVIEW ONLY — ${review.message} Downloads remain available for inspection; do not print until these issues are resolved and the layout checked.` : '';
   }
   const download = $('buildReviewDownload');
   if (download) {
-    download.textContent = isReturnedBuildProject() ? '⚠ Download cancelled layout (audit only)'
+    download.textContent = isReturnedBuildProject() ? '⚠ Download redundant build (reference only)'
       : warning ? review.level === 'error' ? '⚠ Download failed build for review (.form)' : '⚠ Download incomplete / review only (.form)' : 'Download for review (.form)';
     download.classList.toggle('print-queue-status-action--warning', warning);
     download.title = warning ? review.message : '';
@@ -419,6 +419,11 @@ function renderBuildProject() {
   renderBuildReviewWarning();
   if ($('buildTopUp')) $('buildTopUp').hidden = returned;
   if ($('buildReleaseActions')) $('buildReleaseActions').hidden = returned;
+  if (returned) {
+    const projects = [savedProject, ...savedProjectList.filter(project => project.id !== savedProject.id)];
+    $('buildProjectSelect').innerHTML = projects.map(project => `<option value="${escapeHtml(project.id)}">${escapeHtml(new Date(project.createdAt).toLocaleString('en-GB'))} · ${project.id === savedProject.id ? 'redundant — parts returned to queue' : `${project.builds.length} builds`}</option>`).join('');
+    $('buildProjectSelect').value = savedProject.id;
+  }
   $('buildReviewDownload').hidden = !savedProject?.reviewDownloadUrl;
   if (savedProject?.reviewDownloadUrl) $('buildReviewDownload').href = savedProject.reviewDownloadUrl;
   $('buildWorkspace').hidden = !build;
@@ -429,19 +434,19 @@ function renderBuildProject() {
   $('buildViewerHint').textContent = previewWarnings.length
     ? 'Use Download for review (.form) above to inspect the saved build in PreForm.'
     : 'Download the .form file above to review in PreForm, or load the optional 3D view here.';
-  $('buildSceneSelect').innerHTML = savedProject.builds.map((entry) => `<option value="${escapeHtml(entry.key)}">Build ${entry.index} · ${entry.releasedAt ? 'released' : entry.readiness.eligible ? 'ready for review' : 'open'} · ${percent(entry.readiness.heightRatio)} height / ${percent(entry.readiness.density)} density</option>`).join('');
+  $('buildSceneSelect').innerHTML = savedProject.builds.map((entry) => `<option value="${escapeHtml(entry.key)}">Build ${entry.index} · ${returned ? 'redundant' : entry.releasedAt ? 'released' : entry.readiness.eligible ? 'ready for review' : 'open'} · ${percent(entry.readiness.heightRatio)} height / ${percent(entry.readiness.density)} density</option>`).join('');
   $('buildSceneSelect').value = activeBuildKey;
   $('buildHeight').textContent = `${percent(build.readiness.heightRatio)} · ${Math.round(build.buildHeightMm || 0)} mm`;
   $('buildDensity').textContent = percent(build.readiness.density);
   $('buildPartCount').textContent = build.count;
   const overstock = (build.parts || []).filter((part) => part.purpose === 'overstock').reduce((sum, part) => sum + part.quantity, 0);
   $('buildPartSplit').textContent = `${build.count - overstock} queued · ${overstock} overstock`;
-  $('buildState').textContent = returned ? 'Returned to queue' : build.releasedAt ? 'Released' : build.readiness.eligible ? 'Ready for review' : 'Open — saved';
-  $('buildReadiness').textContent = returned ? 'Cancelled layout · prepare a new build from Needs Printed' : build.releasedAt ? 'Included in the print project'
+  $('buildState').textContent = returned ? 'Redundant' : build.releasedAt ? 'Released' : build.readiness.eligible ? 'Ready for review' : 'Open — saved';
+  $('buildReadiness').textContent = returned ? 'Parts returned to queue · prepare a new build from Needs Printed' : build.releasedAt ? 'Included in the print project'
     : build.readiness.eligible ? (build.readiness.density > 0.32 ? 'Above the 30% ideal'
       : build.readiness.density >= 0.3 ? 'Ideal density reached' : 'Minimum met · 30% density is ideal')
       : 'Needs 90% height and 20% density';
-  $('buildRelease').textContent = build.releasedAt ? 'Build released' : 'Release this build';
+  $('buildRelease').textContent = returned ? 'Redundant build' : build.releasedAt ? 'Build released' : 'Release this build';
   $('buildExport').hidden = returned || !savedProject.exportUrl;
   if (savedProject.exportUrl) $('buildExport').href = savedProject.exportUrl;
   renderBuildRecovery();
@@ -490,7 +495,6 @@ async function loadSavedBuild(projectId = null) {
     savedProject = data.project;
     if (isReturnedBuildProject()) {
       clearReturnedBuildDownloads(savedProject.id);
-      $('buildProjectSelect').innerHTML = `<option value="${escapeHtml(savedProject.id)}">${escapeHtml(new Date(savedProject.createdAt).toLocaleString('en-GB'))} · returned to queue</option>` + $('buildProjectSelect').innerHTML;
     }
     $('buildProjectSelect').value = id;
     if (!currentBuild()) activeBuildKey = savedProject.builds.find((build) => !build.releasedAt)?.key || savedProject.builds[0]?.key;
@@ -545,7 +549,7 @@ function renderStockCart() {
 let activeBuildOperation = '';
 async function returnBuildPartsToQueue() {
   if (buildBusy || !savedProject || isReturnedBuildProject() || savedProject.canReturnToQueue === false) return;
-  if (!window.confirm('Return every part in this saved project to Needs Printed? This cancels the saved layout across all its builds, including any released but unprinted builds. Quantities, sub-parts and instructions are kept.\n\nConfirm that none of these parts have been printed yet. You can then return other projects and prepare them all together.')) return;
+  if (!window.confirm('Return every part in this saved project to Needs Printed? This marks the old project and all its builds as redundant, including any released but unprinted builds. Quantities, sub-parts and instructions are kept.\n\nConfirm that none of these parts have been printed yet. You can then return other projects and prepare them all together.')) return;
   return actOnBuild('return_to_queue');
 }
 async function actOnBuild(operation, extra = {}) {
@@ -571,7 +575,7 @@ async function actOnBuild(operation, extra = {}) {
       stockCart = []; incomingQueue = []; selectedIncoming = new Set(); buildRecovery = null;
       buildRecoverySequence += 1;
       renderBuildProject();
-      setBuildStatus(`Returned ${data.returnedItemCount} ${data.returnedItemCount === 1 ? 'job' : 'jobs'} to Needs Printed. Quantities and instructions are unchanged. Return any other saved projects you want to combine, then choose Prepare SLS Builds to pack them together.`, 'success');
+      setBuildStatus(`Returned ${data.returnedItemCount} ${data.returnedItemCount === 1 ? 'job' : 'jobs'} to Needs Printed. The old project and all its builds are now redundant. Quantities and instructions are unchanged. Return any other saved projects you want to combine, then choose Prepare SLS Builds to pack them together.`, 'success');
       $('buildStatusActions').innerHTML = '<a class="print-queue-status-action" href="/print_queue.html">Go to Print Queue</a>';
       return;
     }

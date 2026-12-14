@@ -52,6 +52,8 @@ function summarizeProject(manifest) {
     count: build.importedCount,
   }));
   return { builds, returnedToQueueAt: manifest.returnedToQueueAt || null,
+    isRedundant: Boolean(manifest.returnedToQueueAt),
+    statusLabel: manifest.returnedToQueueAt ? 'Redundant — parts returned to queue' : null,
     hasIssues: Boolean(manifest.missingFiles?.length || manifest.skippedCustomItems?.length),
     reviewStatus: getPreformReviewStatus(manifest) };
 }

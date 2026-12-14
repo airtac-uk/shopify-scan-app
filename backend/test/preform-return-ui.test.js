@@ -56,6 +56,7 @@ test('queue return confirms the entire project and cancels without touching the 
   await f.run('returnSavedPreformProjectToQueue("project-1", 3)');
   assert.equal(f.state.calls.length, 0);
   assert.match(f.state.prompts[0], /all its builds.*released but unprinted/s);
+  assert.match(f.state.prompts[0], /as redundant/);
   assert.match(f.state.prompts[0], /none of these parts have been printed/);
 });
 
@@ -76,6 +77,7 @@ test('queue return posts once, holds the busy state, refreshes and removes only 
   assert.deepEqual(f.state.stored, [reviewLink('project-2')]);
   assert.doesNotMatch(f.element('printQueueStatusActions').innerHTML, /project-1/);
   assert.match(f.element('printQueueStatus').textContent, /Returned 2 jobs.*Prepare SLS Builds/);
+  assert.match(f.element('printQueueStatus').textContent, /old project and all its builds are now redundant/);
 });
 
 test('failed returns keep the saved project and report the API reason; FDM cannot return SLS builds', async () => {
@@ -104,9 +106,13 @@ test('review return archives the layout, clears stale downloads and blocks furth
   assert.equal(f.element('buildTopUp').hidden, true);
   assert.equal(f.element('buildReleaseActions').hidden, true);
   assert.equal(f.element('buildExport').hidden, true);
-  assert.equal(f.element('buildState').textContent, 'Returned to queue');
-  assert.match(f.element('buildReviewWarning').textContent, /CANCELLED LAYOUT.*Do not print/);
-  assert.match(f.element('buildReviewDownload').textContent, /cancelled layout \(audit only\)/);
+  assert.equal(f.element('buildState').textContent, 'Redundant');
+  assert.match(f.element('buildReviewWarning').textContent, /REDUNDANT BUILD — parts returned to queue.*Do not print/);
+  assert.match(f.element('buildReviewDownload').textContent, /redundant build \(reference only\)/);
+  assert.match(f.element('buildProjectSelect').innerHTML, /redundant — parts returned to queue/);
+  assert.match(f.element('buildSceneSelect').innerHTML, /Build 1 · redundant/);
+  assert.doesNotMatch(f.element('buildSceneSelect').innerHTML, /released|ready for review|open/);
+  assert.match(f.element('buildStatus').textContent, /old project and all its builds are now redundant/);
   assert.match(f.element('buildStatusActions').innerHTML, /Go to Print Queue/);
   assert.deepEqual(f.state.stored, [reviewLink('project-2')]);
   await f.run('actOnBuild("repack"); returnBuildPartsToQueue();');
@@ -121,7 +127,7 @@ test('returned layout stays read only when rendered again and recovery polling s
   assert.equal(f.element('buildIssues').hidden, true);
   assert.equal(f.element('buildRepack').disabled, true);
   assert.equal(f.element('buildStockSearch').disabled, true);
-  assert.match(f.element('buildReviewDownload').textContent, /audit only/);
+  assert.match(f.element('buildReviewDownload').textContent, /reference only/);
 });
 
 test('a refused review-page return reports the reason without claiming the saved layout failed packing', async () => {

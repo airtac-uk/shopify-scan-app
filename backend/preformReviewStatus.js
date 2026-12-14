@@ -1,7 +1,7 @@
 function getPreformReviewStatus(project, { recovery } = {}) {
   const manifest = project?.manifest || project || {};
   if (manifest.returnedToQueueAt) {
-    const message = 'These parts were returned to Needs Printed. This cancelled layout is for reference only; do not print it. Prepare a new build from the queue.';
+    const message = 'Redundant build — its parts were returned to Needs Printed. This old layout is for reference only; do not print it. Prepare a new build from the queue.';
     return { level: 'warning', reviewOnly: true, message,
       issues: [{ code: 'RETURNED_TO_QUEUE', message, level: 'warning' }] };
   }
@@ -64,6 +64,9 @@ function makePreformReviewError({ operation, error, revision }) {
 }
 
 function getPreformReviewFilename(filename, status) {
+  if (status?.issues?.some(issue => issue.code === 'RETURNED_TO_QUEUE')) {
+    return String(filename).replace(/(?:-WARNING-REVIEW-ONLY|-REDUNDANT-DO-NOT-PRINT)?(\.[^.]+)$/, '-REDUNDANT-DO-NOT-PRINT$1');
+  }
   if (!status?.reviewOnly || filename.includes('-WARNING-REVIEW-ONLY')) return filename;
   return String(filename).replace(/(\.[^.]+)$/, '-WARNING-REVIEW-ONLY$1');
 }

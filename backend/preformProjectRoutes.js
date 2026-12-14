@@ -2,7 +2,7 @@ const express = require('express');
 const fs = require('fs');
 const path = require('path');
 const { getBuildReadiness, projectError } = require('./preformProjects');
-const { getPreformReviewStatus } = require('./preformReviewStatus');
+const { getPreformReviewStatus, getPreformReviewFilename } = require('./preformReviewStatus');
 const { applySheetPackingFlags, canCageSheetRow, isPreformQueueItemEligible } = require('./printQueueService');
 
 function serializePreformProject(project, { recovery } = {}) {
@@ -10,6 +10,8 @@ function serializePreformProject(project, { recovery } = {}) {
   return {
     id: project.id, revision: project.revision, createdAt: project.createdAt, updatedAt: project.updatedAt,
     returnedToQueueAt: manifest.returnedToQueueAt || null,
+    isRedundant: Boolean(manifest.returnedToQueueAt),
+    statusLabel: manifest.returnedToQueueAt ? 'Redundant — parts returned to queue' : null,
     canReturnToQueue: !manifest.returnedToQueueAt,
     reviewUrl: `/print_build.html?project=${encodeURIComponent(project.id)}`,
     reviewDownloadUrl: manifest.preformFormFilePath ? `/api/preform-projects/${encodeURIComponent(project.id)}/review` : null,
@@ -146,12 +148,14 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatal
   function downloadInfo(project, kind) {
     const reviewStatus = getPreformReviewStatus(project);
     return { reviewStatus, filename: reviewStatus.level === 'ok'
-      ? `${project.id}-${kind}.form` : `${project.id}-WARNING-REVIEW-ONLY.form` };
+      ? `${project.id}-${kind}.form` : getPreformReviewFilename(`${project.id}.form`, reviewStatus) };
   }
   function setDownloadStatus(res, reviewStatus) {
     res.setHeader('X-PreForm-Review-Status', reviewStatus.level);
     if (reviewStatus.level !== 'ok') {
-      res.setHeader('X-PreForm-Review-Warning', 'Review only: this saved file has unresolved build warnings.');
+      res.setHeader('X-PreForm-Review-Warning', reviewStatus.issues.some(issue => issue.code === 'RETURNED_TO_QUEUE')
+        ? 'Redundant build: its parts were returned to the queue. Do not print this file.'
+        : 'Review only: this saved file has unresolved build warnings.');
     }
   }
   function fail(res, err, auth, projectId, projectRevision, project, recovery) {

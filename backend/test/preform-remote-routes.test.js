@@ -485,6 +485,8 @@ test('returning an invalid project frees its cards without contacting PreForm, D
   assert.equal(result.data.returnedQuantity, 1);
   assert.equal(result.data.project.canReturnToQueue, false);
   assert.ok(result.data.project.returnedToQueueAt);
+  assert.equal(result.data.project.isRedundant, true);
+  assert.equal(result.data.project.statusLabel, 'Redundant — parts returned to queue');
   assert.deepEqual(f.store.getPrintBuildReservations({ shop }), {});
   assert.equal(f.db.prepare('SELECT stageKey FROM print_queue_items WHERE id = 1').get().stageKey, 'needs_printed');
   assert.equal(f.store.listPreformProjects({ shop }).length, 0);
@@ -494,9 +496,9 @@ test('returning an invalid project frees its cards without contacting PreForm, D
   assert.equal(f.updates.length + f.sheetReads.length + f.recoveryCalls.length + f.orientationLookups.length, 0);
   const review = await f.call('GET', '/api/preform-projects/:id/review');
   assert.equal(review.headers['X-PreForm-Review-Status'], 'warning');
-  assert.match(review.downloaded.filename, /WARNING-REVIEW-ONLY/);
+  assert.match(review.downloaded.filename, /REDUNDANT-DO-NOT-PRINT/);
   assert.ok(fs.existsSync(review.downloaded.file));
-  assert.match(result.data.project.reviewStatus.message, /cancelled.*do not print/);
+  assert.match(result.data.project.reviewStatus.message, /Redundant build.*do not print/);
 });
 
 test('unprinted released cards can be returned, while cancelled exports and later mutations are refused', async t => {

@@ -2155,7 +2155,7 @@ async function returnSavedPreformProjectToQueue(projectId, revision) {
   if (printQueueLoading || !PRINT_QUEUE_CONFIG.supportsPreformBuild) return;
   const project = savedPreformProjects.find(project => project.id === projectId);
   if (!project || project.returnedToQueueAt || project.canReturnToQueue === false) return;
-  if (!window.confirm('Return every part in this saved project to Needs Printed? This cancels the saved layout across all its builds, including any released but unprinted builds. Quantities, sub-parts and instructions are kept.\n\nConfirm that none of these parts have been printed yet. You can then return other projects and prepare them all together.')) return;
+  if (!window.confirm('Return every part in this saved project to Needs Printed? This marks the old project and all its builds as redundant, including any released but unprinted builds. Quantities, sub-parts and instructions are kept.\n\nConfirm that none of these parts have been printed yet. You can then return other projects and prepare them all together.')) return;
   activePreformRepackId = projectId;
   activePreformOperation = 'return_to_queue';
   setLoading(true);
@@ -2171,7 +2171,7 @@ async function returnSavedPreformProjectToQueue(projectId, revision) {
     renderSavedPreformProjects();
     setLoading(false);
     await fetchPrintQueue({ silent: true, includeCatalog: false });
-    setStatus(`Returned ${data.returnedItemCount} ${data.returnedItemCount === 1 ? 'job' : 'jobs'} to Needs Printed. Quantities and instructions are unchanged. Return any other saved projects you want to combine, then choose Prepare SLS Builds to pack them together.`, 'success');
+    setStatus(`Returned ${data.returnedItemCount} ${data.returnedItemCount === 1 ? 'job' : 'jobs'} to Needs Printed. The old project and all its builds are now redundant. Quantities and instructions are unchanged. Return any other saved projects you want to combine, then choose Prepare SLS Builds to pack them together.`, 'success');
   } catch (err) {
     setStatus(`Could not return the parts: ${err.message}`, 'error');
   } finally {
