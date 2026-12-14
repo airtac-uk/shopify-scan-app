@@ -3533,6 +3533,7 @@ function renderLocationCell(rowLocation) {
 }
 
 function getHypArVariantKey(item) {
+  if (item?.hypGripSource) return `GRIP:${encodeURIComponent(item.orderLineId)}`;
   if (!item?.isHypArReceiver) return '';
   const variantId = String(item.variantId || '').trim();
   if (variantId) return `ID:${variantId}`;
@@ -3646,6 +3647,7 @@ function findLineSummariesForOrderItem(orderItem = {}) {
   if (!sku && !bundleGroupId && !orderProductName && !orderTitleKey) return [];
 
   return (lastRenderedLineItems || []).filter((line) => {
+    if (line.hypGripSource) return false;
     if (wholesaleModeEnabled && orderItem.id && line.orderLineId) {
       return String(orderItem.id) === String(line.orderLineId);
     }
@@ -3794,8 +3796,16 @@ function hasBuilderRackedPickRow(row) {
 }
 
 function getBuilderOrderItems(orderItems = []) {
-  return orderItems.flatMap((item) => {
-    const lines = findLineSummariesForOrderItem(item);
+  const gripItems = (lastRenderedLineItems || []).filter((line) => line.hypGripSource && orderItems.some((item) => (
+    line.hypGripSource.orderLineId
+      ? String(item.id) === line.hypGripSource.orderLineId
+      : normalizeDisplaySku(item.sku) === normalizeDisplaySku(line.hypGripSource.sku)
+  ))).map((line) => ({
+    id: line.orderLineId, sku: line.sku, title: line.title, quantity: line.quantity,
+    isHypArReceiver: false, priceAmount: 0, hypGripPickLine: line,
+  }));
+  return [...orderItems, ...gripItems].flatMap((item) => {
+    const lines = item.hypGripPickLine ? [item.hypGripPickLine] : findLineSummariesForOrderItem(item);
     return lines.flatMap((line) => {
       const rows = getPickRowsFromLineSummary(line).filter(isBuilderEligiblePickRow);
       const ownRow = rows.find((row) => normalizeDisplaySku(row.sku) === normalizeDisplaySku(line.sku));
@@ -4878,11 +4888,16 @@ function renderLineCards(lineItems) {
     subtitle.textContent = `${line.title || ''}${line.variantTitle ? ` - ${line.variantTitle}` : ''}`;
     header.appendChild(title);
     header.appendChild(subtitle);
+    if (line.hypGripSource) {
+      const source = document.createElement('p');
+      source.textContent = `Grip for ${line.hypGripSource.sku}${line.hypGripSource.variantTitle ? ` — ${line.hypGripSource.variantTitle}` : ''}`;
+      header.appendChild(source);
+    }
     if (line.selectedGrip && line.selectedGrip.status !== 'none') {
       const grip = document.createElement('p');
       const selection = line.selectedGrip;
       if (selection.status === 'matched') {
-        grip.textContent = `Grip: ${selection.value} → ${selection.sku} x${line.quantity} (parts listed below)`;
+        grip.textContent = `Grip: ${selection.value} → ${selection.sku} x${line.quantity} (separate pick list)`;
       } else {
         grip.className = 'pick-variant-progress-note';
         grip.setAttribute('role', 'alert');

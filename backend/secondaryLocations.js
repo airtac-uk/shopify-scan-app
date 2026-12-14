@@ -75,10 +75,11 @@ function createSecondaryLocationStore(db) {
         if (!current.location) throw locationError('This part no longer has a secondary location.', 409);
         if (!['found', 'not_found'].includes(args.outcome)) throw locationError('Choose whether the parts were found.');
         if (args.clear && !current.isOverstock) throw locationError('Permanent secondary locations are kept after a stock check.');
-        const result = args.clear ? save({ ...args, location: '' }) : current;
+        const clear = current.isOverstock && (args.clear || args.outcome === 'not_found');
+        const result = clear ? save({ ...args, location: '' }) : current;
         db.prepare(`INSERT INTO part_secondary_location_checks (shop,sku,location,outcome,cleared,orderNumber,staff,createdAt)
           VALUES (?,?,?,?,?,?,?,?)`).run(args.shop, skuKey(args.sku), current.location, args.outcome,
-          args.clear ? 1 : 0, String(args.orderNumber || '').slice(0, 100), args.staff || null, new Date().toISOString());
+          clear ? 1 : 0, String(args.orderNumber || '').slice(0, 100), args.staff || null, new Date().toISOString());
         return result;
       })();
     },

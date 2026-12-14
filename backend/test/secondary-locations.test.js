@@ -46,6 +46,14 @@ test('not finding parts can clear confirmed empty overstock but never clears a p
   assert.equal(f.state('F').location, 'SHELF 2');
 });
 
+test('requesting missing parts automatically clears overstock without an explicit clear flag', (t) => {
+  const f = fixture(t);
+  assert.equal(f.check('A', 'not_found', false).location, '');
+  assert.equal(f.state('A').location, '');
+  assert.equal(f.db.prepare('SELECT cleared FROM part_secondary_location_checks').get().cleared, 1);
+  assert.equal(f.check('F', 'not_found', false).location, 'SHELF 2');
+});
+
 test('an old prompt cannot clear a location updated by another operator', (t) => {
   const f = fixture(t); const token = f.state().token;
   f.save('A', 'R-07-A');

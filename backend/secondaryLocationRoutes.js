@@ -1,7 +1,7 @@
 const express = require('express');
 const { locationError } = require('./secondaryLocations');
 
-function createSecondaryLocationRouter({ store, resolveAuth, fetchSheet, syncToSheet = false, sync = async () => {} }) {
+function createSecondaryLocationRouter({ store, resolveAuth, fetchSheet, syncToSheet = false, sync = async () => {}, notify = async () => false }) {
   const router = express.Router();
   const argsFor = async (auth, sku) => {
     const sheet = await fetchSheet();
@@ -15,17 +15,26 @@ function createSecondaryLocationRouter({ store, resolveAuth, fetchSheet, syncToS
       const auth = resolveAuth(req, res, { requireUser: operation !== 'read' });
       if (!auth) return;
       const args = await argsFor(auth, req.params.sku);
+      const before = operation === 'read' ? null : store.getSecondaryLocation(args);
       let result;
       if (operation === 'read') result = store.getSecondaryLocation(args);
       else if (operation === 'check') result = store.recordSecondaryLocationCheck({ ...args, expectedToken: req.body?.token,
         outcome: req.body?.outcome, clear: req.body?.clear === true, orderNumber: req.body?.orderNumber });
       else result = store.setSecondaryLocation({ ...args, expectedToken: req.body?.token, location: req.body?.location });
+      let notificationSent = false;
+      let notificationError = null;
+      if (operation !== 'read') {
+        try {
+          notificationSent = Boolean(await notify({ operation, before, after: result, staff: auth.userId,
+            outcome: req.body?.outcome, orderNumber: operation === 'check' ? req.body?.orderNumber : '' }));
+        } catch (error) { notificationError = error.message || 'Could not send the overstock Google Chat message.'; }
+      }
       if (operation !== 'read' && syncToSheet) {
         await sync();
         const fresh = await argsFor(auth, req.params.sku);
         result = store.getSecondaryLocation(fresh);
       }
-      return res.json({ success: true, secondaryLocation: result });
+      return res.json({ success: true, secondaryLocation: result, notificationSent, notificationError });
     } catch (error) { return res.status(error.status || 500).json({ success: false, error: error.message || 'Could not update secondary location.' }); }
   };
   router.post('/api/secondary-locations/check-required', async (req, res) => {

@@ -71,6 +71,17 @@ test('clearing exhausted overstock empties its sheet cell without changing its m
   assert.deepEqual(f.state.writes[0].requests[0].updateCells.rows, [{ values: [{}] }]);
 });
 
+test('requesting missing parts clears overstock in the app and the Google Sheet without a clear checkbox', async (t) => {
+  const f = fixture(t);
+  const args = f.args('A');
+  f.store.recordSecondaryLocationCheck({ ...args, expectedToken: f.store.getSecondaryLocation(args).token,
+    outcome: 'not_found', clear: false, orderNumber: '#AT12345', staff: 'operator' });
+  assert.equal(f.store.getSecondaryLocation(args).location, '');
+  await f.syncer.sync();
+  assert.equal(f.rows[0].location, '');
+  assert.equal(f.store.getPendingSecondaryLocationSyncs().length, 0);
+});
+
 test('temporary sync failures remain durable and are retried', async (t) => {
   const f = fixture(t); f.save('A', 'R-08-A'); f.state.failWrite = true;
   await f.syncer.sync();

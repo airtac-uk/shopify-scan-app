@@ -461,8 +461,8 @@ function getSheetComponentItems(row) {
     : (row?.components || []).map((sku) => ({ sku, quantityMultiplier: 1, note: '' }));
 }
 
-function expandSkuRecursively({ skuMap, sku, quantity, outCounts, stackSet, includeHidden = false, note = null }) {
-  if (!sku || quantity <= 0) return;
+function expandSkuRecursively({ skuMap, sku, quantity, outCounts, stackSet, includeHidden = false, note = null, excludeSku = '' }) {
+  if (!sku || quantity <= 0 || sku === excludeSku) return;
 
   const row = skuMap.get(sku);
   if (includeHidden || !row?.hideOwnPickRow) {
@@ -490,6 +490,7 @@ function expandSkuRecursively({ skuMap, sku, quantity, outCounts, stackSet, incl
       outCounts,
       stackSet,
       includeHidden,
+      excludeSku,
       // An absent note here means no parent-row note, not a fallback to the
       // component's own sheet row or another occurrence elsewhere in the sheet.
       note: component.note || '',
@@ -581,9 +582,27 @@ function buildPickListForOrder({ skuMap, lineItems }) {
   const lineSummaries = [];
   const totalCounts = new Map();
   const groupMeta = new Map();
+  const pickingItems = lineItems.flatMap((item, index) => {
+    const selectedGrip = resolveHypGrip({ item, skuMap });
+    const receiver = { ...item, selectedGrip };
+    if (!selectedGrip?.sku) return [receiver];
+    return [receiver, {
+      id: `${item.id || `ORDER_LINE_${index}`}::HYP_GRIP`,
+      sku: selectedGrip.sku,
+      title: skuMap.get(selectedGrip.sku)?.title || selectedGrip.value,
+      variantTitle: '',
+      quantity: item.quantity,
+      selectedGrip: null,
+      hypGripSource: {
+        orderLineId: String(item.id || '').trim(),
+        sku: item.sku || item.title || '',
+        variantTitle: item.variantTitle || '',
+      },
+    }];
+  });
 
-  for (let lineIndex = 0; lineIndex < lineItems.length; lineIndex += 1) {
-    const item = lineItems[lineIndex];
+  for (let lineIndex = 0; lineIndex < pickingItems.length; lineIndex += 1) {
+    const item = pickingItems[lineIndex];
     const resolvedSku = resolveLineItemSku({ skuMap, item });
     const sku = resolvedSku.sku;
     const quantity = Number(item.quantity) || 0;
@@ -597,6 +616,7 @@ function buildPickListForOrder({ skuMap, lineItems }) {
       quantity,
       outCounts: lineCounts,
       stackSet: new Set(),
+      excludeSku: item.selectedGrip?.sku || '',
     });
 
     const builderCounts = new Map();
@@ -607,19 +627,8 @@ function buildPickListForOrder({ skuMap, lineItems }) {
       outCounts: builderCounts,
       stackSet: new Set(),
       includeHidden: true,
+      excludeSku: item.selectedGrip?.sku || '',
     });
-    const selectedGrip = resolveHypGrip({ item, skuMap });
-    // A grip already in the receiver BOM includes its descendants, even when hidden.
-    const gripAlreadyIncluded = selectedGrip?.sku
-      && [...builderCounts.values()].some((entry) => entry.sku === selectedGrip.sku);
-    if (selectedGrip?.sku && !gripAlreadyIncluded) {
-      for (const [counts, includeHidden] of [[lineCounts, false], [builderCounts, true]]) {
-        expandSkuRecursively({
-          skuMap, sku: selectedGrip.sku, quantity, outCounts: counts,
-          stackSet: new Set(), includeHidden,
-        });
-      }
-    }
     for (const [key, entry] of lineCounts.entries()) {
       const existing = totalCounts.get(key);
       totalCounts.set(key, { ...entry, quantity: (existing?.quantity || 0) + entry.quantity });
@@ -662,8 +671,9 @@ function buildPickListForOrder({ skuMap, lineItems }) {
     lineSummaries.push({
       orderLineId: String(item.id || '').trim(),
       variantId: String(item.variantId || '').trim(),
-      isHypArReceiver: isHypArLineItem(item),
-      selectedGrip,
+      isHypArReceiver: !item.hypGripSource && isHypArLineItem(item),
+      selectedGrip: item.selectedGrip,
+      hypGripSource: item.hypGripSource || null,
       title: item.title,
       variantTitle: item.variantTitle,
       sku,
@@ -727,6 +737,7 @@ function buildPickListForOrder({ skuMap, lineItems }) {
     variantId: line.variantId,
     isHypArReceiver: line.isHypArReceiver,
     selectedGrip: line.selectedGrip,
+    hypGripSource: line.hypGripSource,
     title: line.title,
     variantTitle: line.variantTitle,
     sku: line.sku,

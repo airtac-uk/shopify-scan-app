@@ -600,16 +600,38 @@ function renderScannedItems() {
     secondary.className = 'put-away-note';
     secondary.textContent = item.secondaryLocation || 'Not set';
     const editSecondary = document.createElement('button');
+    let clearSecondary = null;
     editSecondary.type = 'button';
     editSecondary.textContent = item.secondaryLocation ? 'Edit secondary location' : 'Add secondary location';
     editSecondary.addEventListener('click', async () => {
       editSecondary.disabled = true;
+      if (clearSecondary) clearSecondary.disabled = true;
       try {
         await window.SecondaryLocations.edit(item.sku);
       } catch (err) { setStatus(err.message, 'error'); }
-      finally { editSecondary.disabled = false; }
+      finally { editSecondary.disabled = false; if (clearSecondary) clearSecondary.disabled = false; }
     });
     locationPanel.append(secondaryTitle, secondary, editSecondary);
+    if (item.secondaryLocation && /\b(?:ADAPTER|SLS)\b/i.test(String(item.type || ''))) {
+      clearSecondary = document.createElement('button');
+      clearSecondary.type = 'button';
+      clearSecondary.textContent = 'Clear overstock';
+      clearSecondary.addEventListener('click', async () => {
+        editSecondary.disabled = true;
+        clearSecondary.disabled = true;
+        clearSecondary.textContent = 'Clearing overstock…';
+        try {
+          await window.SecondaryLocations.clearOverstock(item.sku, item.secondaryLocation);
+          setStatus(`Overstock location cleared for ${item.sku}.`, 'success');
+        } catch (err) { setStatus(err.message, 'error'); }
+        finally {
+          editSecondary.disabled = false;
+          clearSecondary.disabled = false;
+          clearSecondary.textContent = 'Clear overstock';
+        }
+      });
+      locationPanel.appendChild(clearSecondary);
+    }
 
     const notePanel = document.createElement('section');
     notePanel.className = 'put-away-panel put-away-panel--note';

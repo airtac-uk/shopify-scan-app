@@ -33,8 +33,9 @@ test('main-stock put-away and clearing old overstock are not reported as new ove
   assert.equal(format({ item, matches, staff: 'Alex', secondaryLocations: [{ sku: 'CHILD', location: '' }] }), original);
 });
 
-function routeFixture({ failCommit = false } = {}) {
+function routeFixture({ failCommit = false, alreadyPutAway = false, location = 'Rack 9' } = {}) {
   let handler, payload;
+  let refreshed = false;
   const sent = [];
   const context = vm.createContext({
     normalizeSku, formatPrintPutAwayAwaitingPartsChat: format,
@@ -44,7 +45,7 @@ function routeFixture({ failCommit = false } = {}) {
     collectPrintQueueSkus: () => ['PARENT', 'CHILD'],
     fetchSecondaryLocationSheet: async () => ({ skuMap: new Map([['CHILD', { type: 'SLS' }]]) }),
     isOverstockType: () => true, secondaryLocationSyncToSheet: true,
-    secondaryLocationSheetSync: { sync: async () => {} },
+    secondaryLocationSheetSync: { sync: async () => { refreshed = true; } },
     summarizeAwaitingPartsMatches: () => matches,
     sendGoogleChatMessage: async (url, message) => { sent.push(message); },
     sessionsStore: {
@@ -52,17 +53,18 @@ function routeFixture({ failCommit = false } = {}) {
       putAwayPrintQueueItem: () => ({ item: { ...item, putAwayAt: '2026-12-14T12:00:00.000Z' }, reason: null }),
       commitSecondaryLocationUpdates(updates, action) {
         if (failCommit) throw Object.assign(new Error('Location changed; refresh first'), { status: 409 });
+        if (alreadyPutAway) return { result: { item, reason: null, alreadyPutAway: true }, locations: [] };
         return { result: action(), locations: updates.map(({ sku, location }) => ({ sku, location: location.trim() })) };
       },
       // A later sheet refresh must not rewrite where this batch was actually put.
-      getSecondaryLocation: () => ({ sku: 'CHILD', location: 'Subsequent sheet edit' }),
+      getSecondaryLocation: () => ({ sku: 'CHILD', location: refreshed ? 'Subsequent sheet edit' : 'Rack 4' }),
       getOpenAwaitingPartsItemsForSkus: () => [],
     },
   });
   vm.runInContext(source.slice(source.indexOf("router.post('/api/print-queue/:id/put-away'"), source.indexOf("router.post('/api/qc-fail'")), context);
   return {
     sent, response: () => payload,
-    run: () => handler({ params: { id: '1' }, body: { secondaryLocations: [{ sku: 'CHILD', location: 'Rack 9', token: 'fixture' }] } }, {
+    run: () => handler({ params: { id: '1' }, body: { secondaryLocations: [{ sku: 'CHILD', location, token: 'fixture' }] } }, {
       status() { return this; }, json(value) { payload = value; return value; },
     }),
   };
@@ -82,5 +84,19 @@ test('failed put-away or location save sends no overstock announcement', async (
   const fixture = routeFixture({ failCommit: true });
   await fixture.run();
   assert.equal(fixture.response().success, false);
+  assert.equal(fixture.sent.length, 0);
+});
+
+test('print put-away reports empty overstock being cleared', async () => {
+  const fixture = routeFixture({ location: '' });
+  await fixture.run();
+  assert.match(fixture.sent[0], /Overstock locations confirmed empty and cleared:\n- CHILD: Rack 4/);
+  assert.doesNotMatch(fixture.sent[0], /Put into overstock:/);
+});
+
+test('retrying a completed put-away does not announce the same action again', async () => {
+  const fixture = routeFixture({ alreadyPutAway: true });
+  await fixture.run();
+  assert.equal(fixture.response().success, true);
   assert.equal(fixture.sent.length, 0);
 });

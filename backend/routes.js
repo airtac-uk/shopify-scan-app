@@ -106,6 +106,7 @@ const {
 
 router.use(cookieParser());
 const { createSecondaryLocationRouter } = require('./secondaryLocationRoutes');
+const { formatOverstockAction } = require('./overstockNotifications');
 const { isOverstockType } = require('./secondaryLocations');
 const { createSecondaryLocationSheetSync } = require('./secondaryLocationSheetSync');
 const secondaryLocationSyncToSheet = true;
@@ -117,7 +118,16 @@ async function fetchSecondaryLocationSheet({ force = true } = {}) {
     { ...row, secondaryLocation: locations.get(sku) || '' }])) };
 }
 router.use(createSecondaryLocationRouter({ store: sessionsStore, resolveAuth: resolveAuthenticatedRequest,
-  fetchSheet: fetchSecondaryLocationSheet, syncToSheet: secondaryLocationSyncToSheet, sync: secondaryLocationSheetSync.sync }));
+  fetchSheet: fetchSecondaryLocationSheet, syncToSheet: secondaryLocationSyncToSheet, sync: secondaryLocationSheetSync.sync,
+  notify: async (event) => {
+    const text = formatOverstockAction(event);
+    if (!text) return false;
+    const webhookUrl = String(process.env.GCHAT_WEBHOOK_URL || '').trim();
+    if (!webhookUrl) throw new Error('GCHAT_WEBHOOK_URL is not configured.');
+    await sendGoogleChatMessage(webhookUrl, text);
+    return true;
+  },
+}));
 const secondaryLocationSyncTimer = setInterval(() => { secondaryLocationSheetSync.sync().catch(() => {}); }, 30000);
 secondaryLocationSyncTimer.unref();
 
@@ -2862,8 +2872,15 @@ function formatPrintPutAwayAwaitingPartsChat({ item, matches, staff, secondaryLo
   if (overstock.length) {
     lines.push('', '📦 Put into overstock:');
     overstock.forEach((part) => {
-      lines.push(`- ${normalizeSku(part.sku)} → ${String(part.location).trim()}`);
+      const previous = part.previousLocation && part.previousLocation !== part.location
+        ? ` (previous overstock: ${part.previousLocation})` : '';
+      lines.push(`- ${normalizeSku(part.sku)} → ${String(part.location).trim()}${previous}`);
     });
+  }
+  const cleared = secondaryLocations.filter((part) => !String(part.location || '').trim() && part.previousLocation);
+  if (cleared.length) {
+    lines.push('', '📦 Overstock locations confirmed empty and cleared:');
+    cleared.forEach((part) => lines.push(`- ${normalizeSku(part.sku)}: ${part.previousLocation}`));
   }
 
   if (!Array.isArray(matches) || matches.length === 0) {
@@ -6579,6 +6596,7 @@ router.post('/api/print-queue/:id/put-away', async (req, res) => {
       return { shop: auth.shop, sku, row, location: entry.location, expectedToken: entry.token,
         staff: auth.userId, syncToSheet: secondaryLocationSyncToSheet };
     });
+    const previousLocations = new Map(updates.map((update) => [update.sku, sessionsStore.getSecondaryLocation(update).location]));
     const committed = sessionsStore.commitSecondaryLocationUpdates(updates, () => {
       const latest = sessionsStore.getPrintQueueItem({ shop: auth.shop, id });
       return latest?.putAwayAt ? { item: latest, reason: null, alreadyPutAway: true }
@@ -6587,7 +6605,7 @@ router.post('/api/print-queue/:id/put-away', async (req, res) => {
     const result = committed.result;
     // Report where this batch was put, even if a later sheet refresh changes
     // the part's current secondary location.
-    const putAwayLocations = committed.locations.map(({ sku, location }) => ({ sku, location }));
+    const putAwayLocations = committed.locations.map(({ sku, location }) => ({ sku, location, previousLocation: previousLocations.get(sku) || '' }));
     if (committed.locations.length) {
       await secondaryLocationSheetSync.sync();
       const updatedSheet = await fetchSecondaryLocationSheet();
@@ -6620,7 +6638,7 @@ router.post('/api/print-queue/:id/put-away', async (req, res) => {
     let awaitingPartsChatError = null;
 
     const webhookUrl = String(process.env.GCHAT_WEBHOOK_URL || '').trim();
-    if (webhookUrl) {
+    if (webhookUrl && !result.alreadyPutAway) {
       try {
         await sendGoogleChatMessage(
           webhookUrl,
@@ -6636,7 +6654,7 @@ router.post('/api/print-queue/:id/put-away', async (req, res) => {
         awaitingPartsChatError = chatErr.message || 'Failed to send Google Chat message';
         console.error('Google Chat print put-away notification failed:', chatErr);
       }
-    } else {
+    } else if (!webhookUrl) {
       awaitingPartsChatError = 'GCHAT_WEBHOOK_URL is not configured';
     }
 
