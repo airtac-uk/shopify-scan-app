@@ -107,6 +107,10 @@ Verified on 14 December 2026: the complete Linux/amd64 image built successfully 
 - Replaying an already completed job after restart reused its saved result and created no extra job. Unauthenticated access returned 401 and another shop could not read the test job (404).
 - Memory observed after these small operations ranged from approximately 730 MiB for STL packing to 1.11 GiB for the CAD-based FORM trial. This is not a peak-memory measurement or a representative production packing benchmark.
 
-The final image contained neither the local database directory, local `.env`, nor local uploads. Temporary test containers and credential files were removed. Visual texture fidelity, overflow into multiple scenes and a representative large build still need checking before production cutover; these small trials do not establish the required production instance size.
+The final image contained neither the local database directory, local `.env`, nor local uploads. Temporary test containers and credential files were removed.
+
+The private Render worker also passed a cloud trial on 14 December 2026. Forty-eight STL instances packed into two scenes in 32.3 seconds, with both scenes exported in one FORM file; reopening and repacking took 31.2 seconds. Each scene held 24 instances at 95.8% build height and 23.6% mass packing density. A separate trial verified saved-build top-up and native CAD-based FORM input without a saved orientation. All trial builds used a separate test tenant and left the production queue database untouched.
+
+During the 48-instance trial, the largest available 30-second samples were 1.07 GiB memory and 1.59 CPU cores on the 8 GiB / 4 CPU worker. These are sampled observations, not instantaneous peaks or a guarantee for every model mixture. Check resource use with larger production batches, and review texture appearance in PreForm when needed.
 
 Sources: [Formlabs Docker guide](https://developer.formlabs.com/guides/preform-server-docker/), [PreForm CLI options](https://developer.formlabs.com/resources/preform-server-cli/), [Render Docker support](https://render.com/docs/docker), [Render persistent disks](https://render.com/docs/disks), [Render private networking](https://render.com/docs/private-network), [Render Blueprint reference](https://render.com/docs/blueprint-spec).
