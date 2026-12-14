@@ -15,8 +15,15 @@ function fixture(t, { remote = true, failUpdate = false, failCommit = false, art
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'preform-route-'));
   const db = new Database(':memory:');
   t.after(() => { db.close(); fs.rmSync(directory, { recursive: true, force: true }); });
-  db.exec('CREATE TABLE print_queue_items (shop TEXT,id INTEGER,stageKey TEXT,removedAt TEXT,updatedAt TEXT,completedAt TEXT,sku TEXT,quantity INTEGER,childItemsJson TEXT)');
-  db.prepare('INSERT INTO print_queue_items VALUES (?,1,?,NULL,NULL,NULL,?,1,?)').run(shop, 'needs_printed', 'A', '[]');
+  db.exec(`CREATE TABLE print_queue_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, shop TEXT, queueKey TEXT DEFAULT 'sls', sourceType TEXT DEFAULT 'catalog',
+    sku TEXT, rootSku TEXT, parentSku TEXT, title TEXT, typeRaw TEXT, location TEXT, quantity INTEGER, rsq INTEGER,
+    stageKey TEXT, childItemsJson TEXT, customFileName TEXT, customFileUrl TEXT, notes TEXT, createdBy TEXT,
+    createdAt TEXT, updatedAt TEXT, completedAt TEXT, putAwayAt TEXT, removedAt TEXT, removedBy TEXT,
+    isRework INTEGER NOT NULL DEFAULT 0
+  )`);
+  db.prepare(`INSERT INTO print_queue_items (shop, id, stageKey, sku, quantity, childItemsJson)
+    VALUES (?,1,?,?,1,?)`).run(shop, 'needs_printed', 'A', '[]');
   const root = remote ? `preform-worker://${crypto.createHash('sha256').update(shop).digest('hex')}/sls-build-route` : directory;
   const files = { review: `${root}/all-scenes.form`, ready: `${root}/ready-scenes.form`, queued: `${root}/queued.stl`, overstock: `${root}/overstock.stl` };
   if (!remote) for (const file of Object.values(files)) fs.writeFileSync(file, 'saved model bytes');
@@ -192,7 +199,8 @@ test('worker download failures become controlled errors without changing project
 
 test('recovered preparation reserves its original queue snapshot when new jobs have arrived', async t => {
   const f = fixture(t);
-  f.db.prepare('INSERT INTO print_queue_items VALUES (?,2,?,NULL,NULL,NULL,?,1,?)').run(shop, 'needs_printed', 'B', '[]');
+  f.db.prepare(`INSERT INTO print_queue_items (shop, id, stageKey, sku, quantity, childItemsJson)
+    VALUES (?,2,?,?,1,?)`).run(shop, 'needs_printed', 'B', '[]');
   const original = [{ id: 2, sku: 'B', quantity: 1, childItems: [], stageKey: 'needs_printed' }];
   const result = { manifest: clone(f.project().manifest), preform: { formFilePath: f.files.review } };
   result.manifest.buildId = 'sls-build-recovered';
@@ -263,9 +271,12 @@ test('remote preparation recovery never reuses another shop project with the sam
   const f = fixture(t);
   const otherShop = 'shop-b.myshopify.com';
   const original = clone(f.project());
-  f.db.prepare('INSERT INTO print_queue_items VALUES (?,1,?,NULL,NULL,NULL,?,1,?)').run(otherShop, 'needs_printed', 'A', '[]');
+  f.db.prepare(`INSERT INTO print_queue_items (shop, id, stageKey, sku, quantity, childItemsJson)
+    VALUES (?,99,?,?,1,?)`).run(otherShop, 'needs_printed', 'A', '[]');
   const otherRoot = `preform-worker://${crypto.createHash('sha256').update(otherShop).digest('hex')}/sls-build-route`;
   const otherManifest = JSON.parse(JSON.stringify(original.manifest).split(original.manifest.buildDir).join(otherRoot));
+  otherManifest.sourceQueueItems[0].id = 99;
+  otherManifest.preformBuilds[0].parts[0].queueItemIds = [99];
   const result = { manifest: otherManifest, preform: { formFilePath: otherManifest.preformFormFilePath } };
   const created = savePreparedPreformProject({ store: f.store, shop: otherShop, userId: 'operator',
     items: otherManifest.sourceQueueItems, buildResult: result });

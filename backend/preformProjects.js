@@ -1,6 +1,7 @@
 const FULL_HEIGHT_RATIO = 0.9;
 const MIN_PACKING_DENSITY = 0.2;
 const IDEAL_PACKING_DENSITY = 0.3;
+const { syncPreformOverstockQueue } = require('./preformOverstockQueue');
 
 function getBuildReadiness(build) {
   const heightRatio = Number(build.heightRatio) || 0;
@@ -123,7 +124,6 @@ function createPreformProjectStore(db) {
         const previouslyReleased = new Set(existing ? [
           ...(existing.manifest.releasedQueueItemIds || []), ...getReleasedQueueItemIds(existing.manifest),
         ] : []);
-        const releasedNow = getReleasedQueueItemIds(manifest);
         for (const item of sourceItems) {
           const row = db.prepare('SELECT stageKey, removedAt, sku, quantity, childItemsJson FROM print_queue_items WHERE shop = ? AND id = ?').get(shop, Number(item.id));
           const reservation = getReservation({ shop, id: item.id });
@@ -142,6 +142,9 @@ function createPreformProjectStore(db) {
           }
           if (!wasReleased) db.prepare('INSERT OR IGNORE INTO preform_project_items (shop, queueItemId, projectId) VALUES (?, ?, ?)').run(shop, Number(item.id), id);
         }
+        syncPreformOverstockQueue({ db, shop, projectId: id, manifest, previousManifest: existing?.manifest,
+          previouslyReleased, now, createdBy: createdBy || existing?.createdBy || null });
+        const releasedNow = getReleasedQueueItemIds(manifest);
         // Repacking resets scene approvals, while source queue cards that were
         // already released stay in their current production stage. Keep this
         // history across subsequent reviews, top-ups and repacks.

@@ -17,9 +17,20 @@ function fixture(t, { capacity = 3, builds = [['A']], queueItems = [card(1)], fa
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'saved-preform-test-'));
   const db = new Database(':memory:');
   t.after(() => { db.close(); fs.rmSync(dir, { recursive: true, force: true }); });
-  db.exec('CREATE TABLE print_queue_items (shop TEXT, id INTEGER, stageKey TEXT, removedAt TEXT, updatedAt TEXT, completedAt TEXT, sku TEXT, quantity INTEGER, childItemsJson TEXT)');
-  const insertCard = (item) => db.prepare('INSERT INTO print_queue_items VALUES (?, ?, ?, NULL, NULL, NULL, ?, ?, ?)').run('shop-a', item.id, item.stageKey, item.sku, item.quantity, JSON.stringify(item.childItems || []));
+  db.exec(`CREATE TABLE print_queue_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, shop TEXT, queueKey TEXT DEFAULT 'sls', sourceType TEXT DEFAULT 'catalog',
+    sku TEXT, rootSku TEXT, parentSku TEXT, title TEXT, typeRaw TEXT, location TEXT, quantity INTEGER, rsq INTEGER,
+    stageKey TEXT, childItemsJson TEXT, customFileName TEXT, customFileUrl TEXT, notes TEXT, createdBy TEXT,
+    createdAt TEXT, updatedAt TEXT, completedAt TEXT, putAwayAt TEXT, removedAt TEXT, removedBy TEXT,
+    isRework INTEGER NOT NULL DEFAULT 0
+  )`);
+  const insertCard = (item) => db.prepare(`INSERT INTO print_queue_items
+    (shop, id, stageKey, sku, quantity, childItemsJson) VALUES (?, ?, ?, ?, ?, ?)`)
+    .run('shop-a', item.id, item.stageKey, item.sku, item.quantity, JSON.stringify(item.childItems || []));
   queueItems.forEach(insertCard);
+  // Keep generated overstock IDs separate from the explicit incoming-card IDs
+  // used later in these preparation scenarios.
+  db.prepare("UPDATE sqlite_sequence SET seq = 1000 WHERE name = 'print_queue_items'").run();
   const store = createPreformProjectStore(db);
   const calls = [];
   const scenes = new Map();
@@ -198,6 +209,8 @@ test('overstock fills available space while existing parts stay fixed, and non-f
   assert.ok(result.manifest.preformBuilds[0].previews.queued);
   assert.ok(result.manifest.preformBuilds[0].previews.overstock);
   assert.equal(f.scenes.size, 0);
+  const stockCard = f.db.prepare("SELECT quantity, childItemsJson, sourceType FROM print_queue_items WHERE sku = 'B'").get();
+  assert.deepEqual(stockCard, { quantity: 2, childItemsJson: '[]', sourceType: 'catalog' });
 });
 
 test('top-ups pack all additions together while leaving existing parts fixed', async (t) => {
@@ -425,7 +438,8 @@ test('repacking keeps previously added overstock and its quantities', async (t) 
   assert.deepEqual(clone(result.manifest.parts).map((part) => [part.sku, part.purpose, part.quantity]), [
     ['A', 'queued', 1], ['B', 'overstock', 2],
   ]);
-  assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM print_queue_items').get().count, 1);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM print_queue_items').get().count, 2);
+  assert.equal(f.db.prepare("SELECT quantity FROM print_queue_items WHERE sku = 'B'").get().quantity, 2);
 });
 
 test('repacking includes released scenes, resets layout approvals and keeps production stages unchanged', async (t) => {
@@ -453,7 +467,7 @@ test('repacking includes released scenes, resets layout approvals and keeps prod
   const nextKey = f.project.manifest.preformBuilds[1].buildId;
   await f.act('overstock', { sceneKey: nextKey, parts: [{ sku: 'SMALL', quantity: 2 }] });
   await f.act('release', { sceneKey: nextKey });
-  assert.deepEqual(f.db.prepare('SELECT stageKey FROM print_queue_items ORDER BY id').all().map((row) => row.stageKey), ['in_build', 'in_build']);
+  assert.deepEqual(f.db.prepare('SELECT stageKey FROM print_queue_items ORDER BY id').all().map((row) => row.stageKey), ['in_build', 'in_build', 'in_build']);
   assert.deepEqual(f.store.getPrintBuildReservations({ shop: 'shop-a' }), {});
   assert.equal(f.scenes.size, 0);
 });
@@ -524,7 +538,7 @@ test('new queued jobs with missing components do not block available work or com
   assert.deepEqual(clone(filled.unavailableParts[0].queueItemIds), [2]);
   await f.act('overstock', { parts: [{ sku: 'SMALL', quantity: 1 }] });
   await f.act('release');
-  assert.deepEqual(f.db.prepare('SELECT stageKey FROM print_queue_items ORDER BY id').all().map((row) => row.stageKey), ['in_build', 'needs_printed']);
+  assert.deepEqual(f.db.prepare('SELECT stageKey FROM print_queue_items ORDER BY id').all().map((row) => row.stageKey), ['in_build', 'needs_printed', 'in_build']);
   assert.deepEqual(Object.keys(f.store.getPrintBuildReservations({ shop: 'shop-a' })), ['2']);
 });
 
@@ -612,7 +626,8 @@ test('a missing-file project can be topped up and rebuilt without losing saved o
   assert.equal(retained[0].sku, 'B');
   assert.equal(retained[0].localPath, stock.localPath);
   assert.deepEqual(clone(retained[0].orientation), clone(stock.orientation));
-  assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM print_queue_items').get().count, 1);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM print_queue_items').get().count, 2);
+  assert.equal(f.db.prepare("SELECT quantity FROM print_queue_items WHERE sku = 'B'").get().quantity, 1);
   assert.ok(fs.existsSync(result.manifest.preformFormFilePath));
   assert.equal(f.store.getPreformProjectForArtifact({ shop: 'shop-a', buildId: result.manifest.buildId }).id, f.project.id);
   assert.equal(f.db.prepare('SELECT stageKey FROM print_queue_items').get().stageKey, 'needs_printed');

@@ -220,7 +220,8 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatal
           const item = catalog.get(sku);
           if (!item || !Number.isInteger(quantity) || quantity < 1 || quantity > 1000) throw projectError('Choose an SLS catalog part and a valid quantity.', 400);
           return { sku, quantity, ...(fillRemaining ? { fillRemaining: true } : {}), title: item.title || sku,
-            typeRaw: item.typeRaw, requiresCage: item.requiresCage === true };
+            typeRaw: item.typeRaw, location: item.location || '', notes: item.note || '',
+            requiresCage: item.requiresCage === true };
         });
         if (parts.filter((part) => part.fillRemaining).length > 1) throw projectError('Choose one overstock part to fill the remaining space.', 400);
         if (parts.filter((part) => !part.fillRemaining).reduce((sum, item) => sum + item.quantity, 0) > 1000) throw projectError('Add at most 1000 overstock parts in one packing attempt.', 400);
@@ -241,7 +242,8 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatal
       ]);
       settings.partOrientations = store.getPrintPartOrientationsForSkus({ shop: auth.shop, skus: [...skus] });
       const result = await service.updateSavedPreformProject({ shop: auth.shop, project, sceneKey: String(req.body.sceneKey || ''), operation, parts, queueItems, settings });
-      const updated = store.savePreformProjectRecord({ shop: auth.shop, id: project.id, manifest: result.manifest, expectedRevision: project.revision });
+      const updated = store.savePreformProjectRecord({ shop: auth.shop, id: project.id, manifest: result.manifest,
+        expectedRevision: project.revision, createdBy: String(auth.userId || '') });
       service.completePreformWorkerRequest?.(result);
       return res.json({ success: true, project: serializePreformProject(updated), repackedBuildCount: result.repackedBuildCount || 0, addedCount: result.addedCount || 0,
         notFitCount: result.notFitCount || 0, createdBuildCount: result.createdBuildCount || 0,

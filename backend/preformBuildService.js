@@ -1120,6 +1120,7 @@ function summarizeBuildJobs(jobs) {
         sku: job.sku,
         title: job.title,
         notes: job.notes || '',
+        location: job.location || '',
         typeRaw: job.typeRaw,
         quantity: 0,
         queueItemIds: [],
