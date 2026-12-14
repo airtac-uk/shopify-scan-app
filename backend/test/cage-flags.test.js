@@ -25,6 +25,8 @@ function sheetFixture() {
     const parsed = new URL(url); let data;
     assert.equal(options.headers.Authorization, 'Bearer fixture-token');
     if (parsed.pathname.endsWith(':batchUpdate')) {
+      if (state.protected) return { ok: false, status: 400,
+        json: async () => ({ error: { message: 'Invalid requests[0].appendDimension: You are trying to edit a protected cell or object.' } }) };
       if (state.failWrite) return { ok: false, status: 503, json: async () => ({}) };
       const body = JSON.parse(options.body); state.writes.push(body);
       for (const request of body.requests) {
@@ -146,6 +148,23 @@ test('CAGE rejects unknown SKUs, non-boolean requests and ambiguous duplicate co
   await assert.rejects(f.service.read({ sku: 'A' }), /more than one CAGE/);
   assert.equal(f.state.writes.length, 0);
 });
+
+for (const creatingHeader of [false, true]) {
+  test(`protected ${creatingHeader ? 'headers' : 'CAGE cells'} return an actionable permission error without changing the Sheet`, async () => {
+    const f = sheetFixture(); f.state.protected = true;
+    if (creatingHeader) f.state.headers[3] = '';
+    const before = clone(f.state.rows);
+    await assert.rejects(creatingHeader ? f.service.ensureColumn() : f.save('A', true), error => {
+      assert.equal(error.status, 403);
+      assert.match(error.message, /sheet owner/i);
+      assert.match(error.message, /CAGE header/i);
+      assert.doesNotMatch(error.message, /Invalid requests/);
+      return true;
+    });
+    assert.equal(f.state.writes.length, 0);
+    assert.deepEqual(f.state.rows, before);
+  });
+}
 
 function pickListWithFetch(fetchImpl, globals = {}) {
   const localRequire = createRequire(path.join(__dirname, '../pickListService.js'));

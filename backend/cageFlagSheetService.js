@@ -32,7 +32,12 @@ function createCageFlagSheetService({ getConfig = getPickListSheetConfig,
       ...(body ? { body: JSON.stringify(body) } : {}),
     });
     const data = await response.json();
-    if (!response.ok) throw cageFlagError(`Google Sheets could not ${body ? 'save' : 'read'} CAGE (HTTP ${response.status}).`, 502);
+    if (!response.ok) {
+      if (/protected (?:cell|object)|edit a protected/i.test(String(data.error?.message || ''))) {
+        throw cageFlagError('Google Sheet protection prevents changing CAGE. Ask the sheet owner to add the CAGE header or allow the app to edit its cells.', 403);
+      }
+      throw cageFlagError(`Google Sheets could not ${body ? 'save' : 'read'} CAGE (HTTP ${response.status}).`, 502);
+    }
     return data;
   }
   async function metadata() {
