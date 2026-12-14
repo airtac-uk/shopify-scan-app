@@ -10,7 +10,8 @@ const { createPreformProjectRouter, savePreparedPreformProject } = require('../p
 
 const shop = 'shop-a.myshopify.com';
 const clone = value => JSON.parse(JSON.stringify(value));
-function fixture(t, { remote = true, failUpdate = false, failCommit = false, artifactError = false, released = false } = {}) {
+function fixture(t, { remote = true, failUpdate = false, failCommit = false, artifactError = false, released = false,
+  sheetRows = [], catalogItems = [], configureManifest = () => {} } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'preform-route-'));
   const db = new Database(':memory:');
   t.after(() => { db.close(); fs.rmSync(directory, { recursive: true, force: true }); });
@@ -26,7 +27,8 @@ function fixture(t, { remote = true, failUpdate = false, failCommit = false, art
     preformBuilds: [{ buildId: 'scene-1', importedCount: 1, heightRatio: 0.95, massPackingDensity: 0.3,
       parts: [{ sku: 'A', quantity: 1, queueItemIds: [1] }], previews: { queued: files.queued, overstock: files.overstock } }],
   };
-  const store = createPreformProjectStore(db), sent = [], updates = [], flags = [], acknowledgments = [];
+  configureManifest(manifest);
+  const store = createPreformProjectStore(db), sent = [], updates = [], flags = [], acknowledgments = [], sheetReads = [];
   let project = store.savePreformProjectRecord({ shop, id: manifest.buildId, manifest });
   const service = {
     isRemotePreformManifest: value => value.execution?.mode === 'remote',
@@ -64,7 +66,7 @@ function fixture(t, { remote = true, failUpdate = false, failCommit = false, art
       if (req.method === 'POST') assert.equal(options.requireUser, true);
       return req.auth;
     },
-    fetchSheet: async () => ({ skuMap: new Map() }), buildCatalog: () => [], service,
+    fetchSheet: async () => { sheetReads.push(true); return { skuMap: new Map(sheetRows) }; }, buildCatalog: () => catalogItems, service,
   });
   async function call(method, endpoint, { auth = { shop, userId: 'operator' }, params = {}, query = {}, body = {} } = {}) {
     const layer = router.stack.find(entry => entry.route?.path === endpoint && entry.route.methods[method.toLowerCase()]);
@@ -84,7 +86,7 @@ function fixture(t, { remote = true, failUpdate = false, failCommit = false, art
     project = store.getPreformProject({ shop, id: project.id });
     return response;
   }
-  return { db, store, files, sent, updates, flags, acknowledgments, service, call, project: () => project };
+  return { db, store, files, sent, updates, flags, acknowledgments, sheetReads, service, call, project: () => project };
 }
 
 test('remote review and released exports dispatch authenticated tenant artifact handles without touching local files', async t => {
@@ -272,4 +274,58 @@ test('remote preparation recovery never reuses another shop project with the sam
   assert.deepEqual(f.store.getPreformProject({ shop, id: original.id }), original);
   assert.deepEqual(f.store.getPreformProject({ shop: otherShop, id: created.id }), created);
   assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM preform_projects').get().count, 2);
+});
+
+for (const operation of ['repack', 'rebuild']) {
+  test(`${operation} uses current Sheet CAGE flags and preserves choices for missing SKU rows`, async t => {
+    const f = fixture(t, { failUpdate: true,
+      sheetRows: [['A', { cage: 'Yes' }], ['B', { cage: 'No' }]],
+      configureManifest(manifest) {
+        manifest.preformBuilds[0].jobs = [
+          { sku: 'A', requiresCage: false }, { sku: 'B', requiresCage: true }, { sku: 'REMOVED', requiresCage: true },
+        ];
+        manifest.sourceQueueItems[0].requiresCage = false;
+      },
+    });
+    const before = clone(f.project());
+    const result = await f.call('POST', '/api/preform-projects/:id/actions', { body: { operation } });
+    assert.equal(result.status, 503);
+    assert.deepEqual(f.updates[0].settings.cageFlags, { A: true, B: false });
+    assert.equal(f.updates[0].project.manifest.sourceQueueItems[0].requiresCage, true);
+    assert.equal(f.updates[0].project.manifest.preformBuilds[0].jobs[2].requiresCage, true);
+    assert.deepEqual(f.project(), before, 'failed planning must not persist refreshed flags or geometry');
+    assert.equal(f.sheetReads.length, 1);
+  });
+}
+
+test('overstock caging comes from the catalog sheet flag rather than request input', async t => {
+  const f = fixture(t, { catalogItems: [{ sku: 'A', title: 'Small A', typeRaw: 'SLS', requiresCage: true }] });
+  const result = await f.call('POST', '/api/preform-projects/:id/actions', {
+    body: { operation: 'overstock', sceneKey: 'scene-1', parts: [{ sku: 'A', quantity: 3, requiresCage: false }] },
+  });
+  assert.equal(result.status, 200);
+  assert.equal(f.updates[0].parts[0].requiresCage, true);
+  assert.equal(f.updates[0].settings.cageFlags, undefined, 'top-up must keep the existing reviewed geometry');
+});
+
+test('release keeps saved cage choices even when the Sheet flag changed', async t => {
+  const f = fixture(t, { sheetRows: [['A', { cage: 'No' }]], configureManifest(manifest) {
+    manifest.sourceQueueItems[0].requiresCage = true;
+    manifest.preformBuilds[0].jobs = [{ sku: 'A', requiresCage: true }];
+  } });
+  const result = await f.call('POST', '/api/preform-projects/:id/actions', { body: { operation: 'release', sceneKey: 'scene-1' } });
+  assert.equal(result.status, 200);
+  assert.equal(f.sheetReads.length, 0);
+  assert.equal(f.updates[0].settings.cageFlags, undefined);
+  assert.equal(f.project().manifest.preformBuilds[0].jobs[0].requiresCage, true);
+  assert.equal(f.db.prepare('SELECT stageKey FROM print_queue_items').get().stageKey, 'in_build');
+});
+
+test('review serialization includes cage metadata and a separate cage count', async t => {
+  const cage = { label: 'Small parts', partCount: 12, partSpacingMm: 1.5, holeSizeMm: 2.4, dimensions: { x: 40, y: 30, z: 20 } };
+  const f = fixture(t, { configureManifest(manifest) { manifest.preformBuilds[0].cages = [cage]; } });
+  const response = await f.call('GET', '/api/preform-projects/:id');
+  assert.equal(response.data.project.builds[0].count, 1);
+  assert.equal(response.data.project.builds[0].cageCount, 1);
+  assert.deepEqual(response.data.project.builds[0].cages, [cage]);
 });

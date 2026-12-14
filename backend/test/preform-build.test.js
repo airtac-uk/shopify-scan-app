@@ -187,6 +187,8 @@ function fixture(t, { files = [file('A'), file('B')], capacity = 2, mutatePack, 
       if (name === './pickListService') return { normalizeSku: (value) => String(value || '').trim().toUpperCase() };
       if (name === './printQueueService') return require('../printQueueService');
       if (name === './preformProjects') return require('../preformProjects');
+      if (name === './preformCaging') return require('../preformCaging');
+      if (name === './preformCagePolicy') return require('../preformCagePolicy');
       return require(name);
     },
   });

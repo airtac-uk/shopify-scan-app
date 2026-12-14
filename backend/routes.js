@@ -105,11 +105,15 @@ const {
 
 router.use(cookieParser());
 const { createSecondaryLocationRouter } = require('./secondaryLocationRoutes');
+const { createCageFlagRouter } = require('./cageFlagRoutes');
+const { createCageFlagSheetService } = require('./cageFlagSheetService');
 const { formatOverstockAction } = require('./overstockNotifications');
 const { isOverstockType } = require('./secondaryLocations');
 const { createSecondaryLocationSheetSync } = require('./secondaryLocationSheetSync');
 const secondaryLocationSyncToSheet = true;
 const secondaryLocationSheetSync = createSecondaryLocationSheetSync({ store: sessionsStore });
+const cageFlagSheetService = createCageFlagSheetService();
+router.use(createCageFlagRouter({ resolveAuth: resolveAuthenticatedRequest, service: cageFlagSheetService }));
 async function fetchSecondaryLocationSheet({ force = true } = {}) {
   const sheet = await fetchPickListSheet({ force });
   const locations = await secondaryLocationSheetSync.readSecondaryLocations({ force });

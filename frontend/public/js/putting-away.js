@@ -9,6 +9,7 @@ let hidBuffer = '';
 let hidLastKeyAt = 0;
 let hidBufferTimeoutId = null;
 let scannedItems = new Map();
+const pendingCageFlags = new Map();
 
 function normalizeSku(value) {
   return String(value || '').trim().toUpperCase();
@@ -473,6 +474,7 @@ function renderPartExplorerCatalog() {
                 ${childCount > 0 ? `<span>${escapeHtml(childCount)} child${childCount === 1 ? '' : 'ren'}</span>` : ''}
                 ${item.location ? `<span>${escapeHtml(item.location)}</span>` : ''}
                 ${item.secondaryLocation ? `<span>Secondary: ${escapeHtml(item.secondaryLocation)}</span>` : ''}
+                ${item.requiresCage ? '<span>CAGE</span>' : ''}
                 ${showPickLabel}
               </span>
               ${item.note ? `<span class="print-catalog-result__note">${escapeHtml(item.note)}</span>` : ''}
@@ -518,6 +520,7 @@ function renderComponentList(components) {
     if (component.pickType) {
       meta.appendChild(createMetaPill(component.pickType));
     }
+    if (component.requiresCage) meta.appendChild(createMetaPill('CAGE'));
     if (component.note) {
       meta.appendChild(createMetaPill(component.note, 'note'));
     }
@@ -579,6 +582,7 @@ function renderScannedItems() {
     if (item.hideOwnPickRow) {
       meta.appendChild(createMetaPill('Show-pick: No', 'warn'));
     }
+    if (item.requiresCage) meta.appendChild(createMetaPill('CAGE · 1.5 mm spacing'));
     heading.appendChild(meta);
 
     header.appendChild(heading);
@@ -646,6 +650,7 @@ function renderScannedItems() {
 
     body.appendChild(locationPanel);
     body.appendChild(notePanel);
+    body.appendChild(createCageFlagControl(item));
 
     card.appendChild(header);
     card.appendChild(body);
@@ -655,6 +660,80 @@ function renderScannedItems() {
 
   updateSummary();
   setLoading(false);
+}
+
+function applyCageFlagState(state) {
+  const sku = normalizeSku(state.sku);
+  for (const entry of scannedItems.values()) {
+    for (const item of [entry.item, ...(entry.item.components || [])]) {
+      if (normalizeSku(item.sku) === sku) item.requiresCage = state.requiresCage === true;
+    }
+  }
+  for (const item of partExplorerCatalogItems) {
+    if (normalizeSku(item.sku) === sku) item.requiresCage = state.requiresCage === true;
+  }
+}
+
+async function readCageFlag(sku) {
+  const response = await fetch(`/api/parts/${encodeURIComponent(sku)}/cage`, { headers: { Accept: 'application/json' } });
+  return (await readJsonResponse(response, 'Could not read CAGE from the Google Sheet')).cage;
+}
+
+async function changeCageFlag(item, requiresCage) {
+  const sku = normalizeSku(item.sku);
+  if (pendingCageFlags.has(sku)) return;
+  const previous = item.requiresCage === true;
+  pendingCageFlags.set(sku, requiresCage);
+  renderScannedItems();
+  setStatus(`Saving CAGE for ${sku}…`, 'info');
+  try {
+    const current = await readCageFlag(sku);
+    if (current.requiresCage !== previous) {
+      applyCageFlagState(current);
+      setStatus('CAGE changed in the Google Sheet. The current value has been refreshed; try again to change it.', 'info');
+      return;
+    }
+    const response = await fetch(`/api/parts/${encodeURIComponent(sku)}/cage`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ requiresCage, token: current.token }),
+    });
+    const data = await readJsonResponse(response, 'Could not save CAGE to the Google Sheet');
+    applyCageFlagState(data.cage);
+    setStatus(`CAGE ${data.cage.requiresCage ? 'enabled' : 'disabled'} for ${sku} in the Google Sheet. Repack saved builds to apply this change.`, 'success');
+  } catch (error) {
+    // A failed response may follow an accepted Sheet write. Read the source
+    // before restoring the control rather than guessing whether it was saved.
+    try { applyCageFlagState(await readCageFlag(sku)); } catch (_) {}
+    setStatus(error.message || 'Could not update CAGE.', 'error');
+  } finally {
+    pendingCageFlags.delete(sku);
+    renderScannedItems();
+    renderPartExplorerCatalog();
+  }
+}
+
+function createCageFlagControl(item) {
+  const panel = document.createElement('section');
+  panel.className = 'put-away-panel';
+  const heading = document.createElement('p');
+  heading.className = 'put-away-panel__label';
+  heading.textContent = 'Small-part caging';
+  const label = document.createElement('label');
+  label.className = 'pick-list-toggle-label';
+  const input = document.createElement('input');
+  const sku = normalizeSku(item.sku);
+  const saving = pendingCageFlags.has(sku);
+  input.type = 'checkbox';
+  input.checked = saving ? pendingCageFlags.get(sku) : item.requiresCage === true;
+  input.disabled = saving || loading;
+  input.setAttribute('aria-label', `Cage small parts for ${sku}`);
+  input.addEventListener('change', () => { changeCageFlag(item, input.checked); });
+  label.append(input, document.createTextNode(saving ? ' Saving CAGE…' : ' Cage small parts'));
+  const note = document.createElement('p');
+  note.className = 'print-catalog-result__note';
+  note.textContent = 'Use a protective cage with 1.5 mm spacing between parts. Saved to CAGE in the pick-list sheet.';
+  panel.append(heading, label, note);
+  return panel;
 }
 
 window.addEventListener('secondary-location-updated', (event) => {

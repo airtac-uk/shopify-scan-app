@@ -50,6 +50,8 @@ function fixture(t, { capacity = 3, builds = [['A']], queueItems = [card(1)], fa
     Buffer, URL, __dirname: path.join(__dirname, '..'), module: { exports: {} }, console: { info() {}, warn() {} },
     process: { env: { PREFORM_SERVER_URL: 'http://preform.fixture', GOOGLE_API_KEY: 'fixture', PREFORM_VERBOSE_LOGS: '0', PREFORM_LOG_FULL_RESPONSES: '0', PRINT_STL_DOWNLOAD_DIR: dir } },
     require: (name) => {
+      if (name === './preformCaging') return require('../preformCaging');
+      if (name === './preformCagePolicy') return require('../preformCagePolicy');
       if (name === './pickListService') return { normalizeSku: (sku) => String(sku || '').toUpperCase() };
       if (name === './printQueueService') return require('../printQueueService');
       if (name === './preformProjects') return require('../preformProjects');

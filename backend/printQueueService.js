@@ -202,6 +202,7 @@ function serializeSheetRow({ skuMap, sku, parentSku = '', rootSku = '', queueKey
     title: String(row?.title || '').trim(),
     typeRaw: typeRaw || 'UNKNOWN',
     isRework: canReworkSheetRow(row),
+    requiresCage: canCageSheetRow(row),
     pickType: String(row?.pickType || '').trim().toUpperCase(),
     location: String(row?.location || '').trim(),
     note,
@@ -314,6 +315,7 @@ function buildPrintQueueItemsForCatalogSku({ skuMap, sku, quantity = null, queue
     title: rootRow.title || rootRow.sku,
     typeRaw: rootRow.typeRaw,
     isRework: rootRow.isRework,
+    requiresCage: rootRow.requiresCage,
     location: rootRow.location,
     quantity: rootRow.printQuantity,
     rsq: rootRow.rsq || null,
@@ -324,6 +326,7 @@ function buildPrintQueueItemsForCatalogSku({ skuMap, sku, quantity = null, queue
       title: row.title || row.sku,
       typeRaw: row.typeRaw,
       isRework: row.isRework,
+      requiresCage: row.requiresCage,
       location: row.location,
       quantity: row.printQuantity,
       rsq: row.rsq || null,
@@ -339,6 +342,10 @@ function canReworkSheetRow(row) {
   return /^yes$/i.test(value);
 }
 
+function canCageSheetRow(row) {
+  return /^(?:yes|true)$/i.test(String(row?.cage ?? '').trim());
+}
+
 function isPreformQueueItemEligible(item) {
   return !isManualCadQueueItem(item) && (!item?.isRework || (item.childItems || []).some((child) => !child.isRework));
 }
@@ -350,7 +357,8 @@ function isManualCadQueueItem(item) {
 function applySheetReworkFlags({ items, skuMap }) {
   const flagPart = (part) => {
     const row = skuMap.get(normalizeSku(part.sku));
-    return { ...part, isRework: row ? canReworkSheetRow(row) : Boolean(part.isRework) };
+    return { ...part, isRework: row ? canReworkSheetRow(row) : Boolean(part.isRework),
+      requiresCage: row ? canCageSheetRow(row) : part.requiresCage === true };
   };
   return items.map((item) => ({ ...flagPart(item), childItems: (item.childItems || []).map(flagPart) }));
 }
@@ -371,8 +379,10 @@ module.exports = {
   buildPrintCatalogFromSheet,
   buildPrintQueueItemsForCatalogSku,
   canReworkSheetRow,
+  canCageSheetRow,
   isPreformQueueItemEligible,
   isManualCadQueueItem,
   applySheetReworkFlags,
+  applySheetPackingFlags: applySheetReworkFlags,
   parsePositiveInteger,
 };

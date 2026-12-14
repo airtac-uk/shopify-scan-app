@@ -68,6 +68,18 @@ The main app saves remote request receipts beside its `SESSION_DB` database by d
 
 For local development, leave `PREFORM_EXECUTION_MODE` unset or set it to `local`, and keep `PREFORM_SERVER_URL=http://127.0.0.1:3010`. Local mode does not need a worker, Docker, remote job polling, or worker credentials. To disable remote mode in production, retain the saved remote build files and configure a reachable local PreForm endpoint before expecting local build preparation to work.
 
+## Small-part cages
+
+The pick list's `CAGE` column accepts Yes/No (or checkboxes). Part Explorer's CAGE toggle writes this column back to the sheet. The sheet remains authoritative; ordinary queue requests and overstock suggestions use the current flag. Explicitly repack a saved project after changing its flags. Releasing a reviewed build does not silently change its geometry.
+
+Flagged parts still require their saved orientation; native FORM inputs use their embedded orientation as before. Copies of each part and purpose are arranged on a grid with 1.5 mm gaps in X, Y and Z before native cage generation. PreForm's own spacing control specifies a minimum and may leave wider gaps, so setting it to 1.5 mm alone does not guarantee this arrangement. Cages have 1.5 mm bars and 1.5 mm part-to-cage clearance. Each cage has a physical label identifying its SKU and quantity.
+
+Hole size is estimated from the oriented bounding box: 35% of its middle dimension, rounded down to 0.1 mm and capped at 3 mm. This supports thin shims without making nearly closed walls from their thickness alone; it is a heuristic, not a containment proof for every irregular shape. An estimated opening below 0.5 mm requires review rather than automatically widening the holes. Batches normally stay below 80 mm per side and 128 parts per cage; large batches split, and native fit failures split further. A single part and its label must fit the build volume or preparation fails with its name.
+
+Only whole cage roots and uncaged parts enter final packing, with the usual 4 mm spacing and 5 mm wall margin. Cages retain X/Y rotation locks while Z rotation remains free. Quantities count the contained parts, not cage frames. Native FORM output retains every cage across scenes, reopening, repacking and top-ups. Browser STL previews omit cage bars; the review page lists cage labels and settings and explains that the complete frames are in the FORM file.
+
+Quantity-free overstock fill also creates cages and reduces batch sizes to fit the remaining space. It stops at 1,000 added parts per attempt and tells the operator if that limit is reached. Removing caged overstock removes its frame as well.
+
 ## Verification
 
 The process supervisor can be checked independently of Formlabs and Drive:

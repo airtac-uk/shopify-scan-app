@@ -15,6 +15,8 @@ const COMBINED_WAITING_PARTS_TYPE = 'GROUP ADAPTER / SLS';
 
 let cachedSheet = null;
 let cacheExpiresAt = 0;
+let forceNextSheetFetch = false;
+let sheetInvalidationVersion = 0;
 
 function normalizeSku(value) {
   return String(value || '').trim().toUpperCase();
@@ -216,6 +218,7 @@ function buildRowsFromTable(table) {
   const showPickIdx = headers.findIndex((h) => h === 'SHOWPICK');
   const rsqIdx = headers.findIndex((h) => h === 'RSQ');
   const reworkIdx = headers.findIndex((h) => h === 'REWORK');
+  const cageIdx = headers.includes('CAGE') ? headers.indexOf('CAGE') : headers.indexOf('REQUIRESCAGE');
   const titleIdx = headers.findIndex((h) => (
     h === 'TITLE'
     || h === 'NAME'
@@ -260,6 +263,7 @@ function buildRowsFromTable(table) {
       secondaryLocation: secondaryLocationIdx >= 0 ? getCellValue(rowCells[secondaryLocationIdx]) : '',
       rsq,
       rework: reworkIdx >= 0 ? getCellValue(rowCells[reworkIdx]) : '',
+      cage: cageIdx >= 0 ? getCellValue(rowCells[cageIdx]) : '',
       hideOwnPickRow: showPick.toUpperCase() === 'NO',
       components: [],
       componentItems: [],
@@ -312,7 +316,9 @@ async function fetchRowNotes({ sheetId, sheetName, apiKey }) {
 
 async function fetchPickListSheet({ force = false } = {}) {
   const now = Date.now();
-  if (!force && cachedSheet && now < cacheExpiresAt) {
+  const refreshSource = force || forceNextSheetFetch;
+  const fetchVersion = sheetInvalidationVersion;
+  if (!refreshSource && cachedSheet && now < cacheExpiresAt) {
     return cachedSheet;
   }
 
@@ -335,7 +341,7 @@ async function fetchPickListSheet({ force = false } = {}) {
 
   for (const url of fetchUrls) {
     try {
-      const response = await fetch(force ? `${url}&_=${now}` : url);
+      const response = await fetch(refreshSource ? `${url}&_=${now}-${fetchVersion}` : url);
       if (!response.ok) {
         throw new Error(`Failed to fetch Google Sheet (${response.status})`);
       }
@@ -384,16 +390,22 @@ async function fetchPickListSheet({ force = false } = {}) {
     }
   }
 
-  cachedSheet = {
+  const sheet = {
     ...built,
     fetchedAt: new Date().toISOString(),
     notesEnabled,
     notesLoaded,
     notesError,
   };
-  cacheExpiresAt = now + CACHE_TTL_MS;
+  // An invalidation during this request belongs to a newer Sheet change.
+  // Keep its refresh pending rather than caching this older response over it.
+  if (fetchVersion === sheetInvalidationVersion) {
+    cachedSheet = sheet;
+    cacheExpiresAt = now + CACHE_TTL_MS;
+    forceNextSheetFetch = false;
+  }
 
-  return cachedSheet;
+  return sheet;
 }
 
 function classifyComponent(skuMap, sku) {
@@ -407,6 +419,7 @@ function classifyComponent(skuMap, sku) {
       note: '',
       rsq: 0,
       rework: '',
+      cage: '',
       secondaryLocation: '',
       classification: 'review',
     };
@@ -423,6 +436,7 @@ function classifyComponent(skuMap, sku) {
       note: sheetRow.note || '',
       rsq: sheetRow.rsq || 0,
       rework: sheetRow.rework || '',
+      cage: sheetRow.cage || '',
       secondaryLocation: sheetRow.secondaryLocation || '',
       classification: 'desk',
     };
@@ -437,6 +451,7 @@ function classifyComponent(skuMap, sku) {
       note: sheetRow.note || '',
       rsq: sheetRow.rsq || 0,
       rework: sheetRow.rework || '',
+      cage: sheetRow.cage || '',
       secondaryLocation: sheetRow.secondaryLocation || '',
       classification: 'pick',
     };
@@ -450,6 +465,7 @@ function classifyComponent(skuMap, sku) {
     note: sheetRow.note || '',
     rsq: sheetRow.rsq || 0,
     rework: sheetRow.rework || '',
+    cage: sheetRow.cage || '',
     secondaryLocation: sheetRow.secondaryLocation || '',
     classification: 'review',
   };
@@ -513,6 +529,8 @@ function mapCountsToDisplayRows({ skuMap, counts }) {
       note,
       rsq: meta.rsq || 0,
       rework: meta.rework || '',
+      cage: meta.cage || '',
+      requiresCage: /^(?:yes|true)$/i.test(String(meta.cage || '').trim()),
       secondaryLocation: meta.secondaryLocation || '',
       classification: meta.classification,
     };
@@ -658,6 +676,8 @@ function buildPickListForOrder({ skuMap, lineItems }) {
       note: lineMeta.note || '',
       rsq: lineMeta.rsq || 0,
       rework: lineMeta.rework || '',
+      cage: lineMeta.cage || '',
+      requiresCage: /^(?:yes|true)$/i.test(String(lineMeta.cage || '').trim()),
       secondaryLocation: lineMeta.secondaryLocation || '',
       classification: lineMeta.classification,
       hiddenByShowPick: Boolean(sheetRow?.hideOwnPickRow),
@@ -785,6 +805,7 @@ function buildPutAwaySkuLookup({ skuMap, sku }) {
       title: componentRow?.title || '',
       location: componentRow?.location || componentMeta.location || '',
       secondaryLocation: componentRow?.secondaryLocation || '',
+      requiresCage: /^(?:yes|true)$/i.test(String(componentRow?.cage || '').trim()),
       rsq: componentRow?.rsq || 0,
       note: component.note || '',
       classification: componentMeta.classification,
@@ -818,6 +839,7 @@ function buildPutAwaySkuLookup({ skuMap, sku }) {
     title: row.title || '',
     location: row.location || meta.location || '',
     secondaryLocation: row.secondaryLocation || '',
+    requiresCage: /^(?:yes|true)$/i.test(String(row.cage || '').trim()),
     rsq: row.rsq || 0,
     note: row.note || meta.note || '',
     classification: meta.classification,
@@ -866,6 +888,7 @@ function buildPartExplorerCatalogFromSheet({ skuMap }) {
         pickType,
         location: String(row?.location || '').trim(),
         secondaryLocation: String(row?.secondaryLocation || '').trim(),
+        requiresCage: /^(?:yes|true)$/i.test(String(row?.cage || '').trim()),
         note: String(row?.note || '').trim(),
         rsq: Math.max(0, Math.floor(Number(row?.rsq) || 0)),
         hideOwnPickRow: Boolean(row?.hideOwnPickRow),
@@ -884,7 +907,7 @@ function buildPartExplorerCatalogFromSheet({ skuMap }) {
 module.exports = {
   getPickListSheetConfig: () => ({ sheetId: process.env.PICKLIST_SHEET_ID || DEFAULT_SHEET_ID,
     sheetName: process.env.PICKLIST_SHEET_NAME || DEFAULT_SHEET_NAME, gid: process.env.PICKLIST_SHEET_GID || DEFAULT_GID }),
-  invalidatePickListSheetCache: () => { cacheExpiresAt = 0; },
+  invalidatePickListSheetCache: () => { cacheExpiresAt = 0; forceNextSheetFetch = true; sheetInvalidationVersion++; },
   fetchPickListSheet,
   buildPickListForOrder,
   buildPutAwaySkuLookup,

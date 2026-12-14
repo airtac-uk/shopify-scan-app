@@ -5,6 +5,8 @@ const fetch = require('node-fetch');
 const { normalizeSku } = require('./pickListService');
 const { isPreformQueueItemEligible, isManualCadQueueItem } = require('./printQueueService');
 const { getBuildReadiness, projectError } = require('./preformProjects');
+const { createPreformCaging, cleanCageJob } = require('./preformCaging');
+const { CAGE_POLICY } = require('./preformCagePolicy');
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 const DRIVE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
@@ -25,6 +27,7 @@ const PREFORM_PACKING_POLICY = {
   packingMode: 'PACK_HEIGHT',
   savedTiltLocked: true,
   zRotationUnlocked: true,
+  caging: { sheetFlag: 'CAGE', ...CAGE_POLICY, savedTiltLocked: true, zRotationUnlocked: true },
 };
 const PREFORM_LOG_PREFIX = '[PreForm]';
 
@@ -809,6 +812,7 @@ function expandQueueItemToBuildParts(item) {
       sku: normalizeSku(item.sku),
       title: String(item.title || item.sku).trim(),
       typeRaw: String(item.typeRaw || '').trim(),
+      requiresCage: item.requiresCage === true,
       quantity: Math.max(1, Number(item.quantity) || 1),
       queueItemIds: Number.isFinite(queueItemId) ? [queueItemId] : [],
     });
@@ -822,6 +826,7 @@ function expandQueueItemToBuildParts(item) {
       sku,
       title: String(childItem.title || sku).trim(),
       typeRaw: String(childItem.typeRaw || '').trim(),
+      requiresCage: childItem.requiresCage === true,
       quantity: Math.max(1, Number(childItem.quantity) || 1),
       queueItemIds: Number.isFinite(queueItemId) ? [queueItemId] : [],
     });
@@ -833,6 +838,7 @@ function expandQueueItemToBuildParts(item) {
       sku: '',
       title: String(item.title || item.customFileName || `Custom ${queueItemId || ''}`).trim(),
       typeRaw: 'CUSTOM',
+      requiresCage: item.requiresCage === true,
       notes: String(item.notes || '').trim(),
       quantity: Math.max(1, Number(item.quantity) || 1),
       customFileUrl: String(item.customFileUrl || '').trim(),
@@ -870,6 +876,7 @@ function mergeBuildParts(parts) {
     }
 
     const existing = merged.get(key);
+    existing.requiresCage = existing.requiresCage === true || part.requiresCage === true;
     existing.quantity += Math.max(1, Number(part.quantity) || 1);
     (part.queueItemIds || []).forEach((id) => {
       if (!existing.queueItemIds.includes(id)) existing.queueItemIds.push(id);
@@ -1120,6 +1127,7 @@ function summarizeBuildJobs(jobs) {
         driveFileName: job.driveFileName,
         driveWebViewLink: job.driveWebViewLink,
         localPath: job.localPath,
+        requiresCage: job.requiresCage === true,
       });
     }
 
@@ -1635,10 +1643,18 @@ function partitionPreformPackResult(result, jobs) {
   return { buildJobs, overflowJobs };
 }
 
+const preformCaging = createPreformCaging({
+  request: (...args) => preformRequest(...args), getScene: getPreformScene,
+  importModel: importPreformModel, deleteModel: deletePreformModel,
+  partitionPackResult: partitionPreformPackResult, partKey: getBuildPartKey,
+  partLabel: getPreformJobLabel, lockMode: PREFORM_ROTATION_LOCK,
+});
+
 async function packPreformJobs({ sceneId, jobs, packingConfig }) {
+  if (jobs.some(job => job.requiresCage)) return preformCaging.pack({ sceneId, jobs, packingConfig });
   const imported = [];
   const formTemplates = new Map();
-  for (const job of jobs) imported.push(await importPreformModel(sceneId, job, formTemplates));
+  for (const job of jobs) imported.push(await importPreformModel(sceneId, cleanCageJob(job), formTemplates));
   if (!imported.length) return { buildJobs: [], overflowJobs: [] };
   // Give the packer every requested model together. There are no SKU/family
   // batches or whole-batch deferrals; existing saved parts remain fixed only
@@ -1663,6 +1679,11 @@ async function exportPreformPreview(sceneId, buildId, buildDir, jobs) {
   for (const purpose of ['queued', 'overstock']) {
     const selected = jobs.filter((job) => (job.purpose || 'queued') === purpose);
     if (!selected.length) continue;
+    if (selected.some(job => job.cageModelId)) previewWarnings.push({
+      purpose, code: 'CAGE_FRAME_PREVIEW_UNAVAILABLE',
+      skus: [...new Set(selected.filter(job => job.cageModelId).map(job => job.sku || job.title))],
+      message: 'Cage frames are retained in the FORM download. The browser preview shows their contained parts.',
+    });
     try {
       fs.mkdirSync(directory, { recursive: true });
       const result = await preformRequest('/v1/scene/model/export/', {
@@ -1770,9 +1791,13 @@ async function fillPreformRemainingSpace({ sceneId, job, packingConfig }) {
 
 async function capturePreformBuildScene({ buildId, buildDir, sceneId, buildJobs, overflowJobs = [], packingConfig = getPreformPackingConfig() }) {
   const scene = await getPreformScene(sceneId);
+  const cages = preformCaging.describeCages(scene, buildJobs);
   const dimensions = scene?.build_volume?.dimensions_mm || { x: 165, y: 165, z: 300 };
   const heights = (scene?.models || []).map((model) => Number(model?.bounding_box?.max_corner?.z)).filter(Number.isFinite);
-  const buildHeightMm = heights.length ? Math.max(0, ...heights) : getSceneLayerCount(scene) * (Number(scene?.scene_settings?.layer_thickness_mm) || 0);
+  const partHeightMm = heights.length ? Math.max(0, ...heights) : 0;
+  const layerHeightMm = getSceneLayerCount(scene) * (Number(scene?.scene_settings?.layer_thickness_mm) || 0);
+  // Cage bars are virtual group geometry and do not appear in model bounds.
+  const buildHeightMm = cages.length ? Math.max(partHeightMm, layerHeightMm) : (heights.length ? partHeightMm : layerHeightMm);
   const metrics = { buildHeightMm, buildDimensions: dimensions, heightRatio: dimensions.z > 0 ? buildHeightMm / dimensions.z : 0 };
   const expectedIds = new Set(buildJobs.map((job) => job.modelId));
   if (!Array.isArray(scene?.models) || scene.models.length !== expectedIds.size
@@ -1782,7 +1807,7 @@ async function capturePreformBuildScene({ buildId, buildDir, sceneId, buildJobs,
   }
   const { previews, previewWarnings } = await exportPreformPreview(sceneId, buildId, buildDir, buildJobs);
   const materialVolumeMl = getSceneMaterialVolumeMl(scene);
-  const modelInstanceCount = getSceneModelCount(scene) || buildJobs.length;
+  const modelInstanceCount = cages.length ? buildJobs.length : (getSceneModelCount(scene) || buildJobs.length);
   const layerCount = getSceneLayerCount(scene);
   const volumePackingDensity = Number(scene?.material_usage?.volume_packing_density);
   const massPackingDensity = Number(scene?.material_usage?.mass_packing_density);
@@ -1811,7 +1836,9 @@ async function capturePreformBuildScene({ buildId, buildDir, sceneId, buildJobs,
     massPackingDensity: Number.isFinite(massPackingDensity) ? massPackingDensity : null,
     buildVolumeMl: packingConfig.buildVolumeMl,
     overflowJobs,
-    jobs: buildJobs.map(({ modelId, ...job }) => job),
+    jobs: buildJobs.map(({ modelId, cageModelId, ...job }) => job),
+    cages,
+    cageCount: cages.length,
     ...metrics,
     previews,
     previewWarnings,
@@ -2217,6 +2244,14 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
   const repacking = operation === 'repack';
   const rebuilding = operation === 'rebuild';
   const planning = repacking || rebuilding;
+  if (planning && settings.cageFlags && typeof settings.cageFlags === 'object') {
+    for (const build of builds) for (const job of build.jobs || []) {
+      const sku = normalizeSku(job.sku);
+      if (sku && Object.prototype.hasOwnProperty.call(settings.cageFlags, sku)) {
+        job.requiresCage = settings.cageFlags[sku] === true;
+      }
+    }
+  }
   const targetIndex = planning ? (builds.length ? 0 : -1) : builds.findIndex((build) => build.buildId === sceneKey);
   const hasIssues = Boolean(manifest.missingFiles?.length || manifest.skippedCustomItems?.length);
   if (rebuilding && !hasIssues) throw projectError('There are no missing model files to retry.');
@@ -2292,7 +2327,9 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
     const targetId = sceneIds[targetIndex];
     const scene = await getPreformScene(targetId);
     const modelNames = new Map((scene.models || []).map((model) => [model.name, model.id]));
-    const originalJobs = (builds[targetIndex].jobs || []).map((job) => ({ ...job, modelId: modelNames.get(job.instanceName) }));
+    const groupsByModel = new Map((scene.models || []).map(model => [model.id, model.group_id]));
+    const originalJobs = (builds[targetIndex].jobs || []).map((job) => ({ ...job, modelId: modelNames.get(job.instanceName),
+      ...(groupsByModel.get(modelNames.get(job.instanceName)) ? { cageModelId: groupsByModel.get(modelNames.get(job.instanceName)) } : {}) }));
     if (scene.models.length !== originalJobs.length || modelNames.size !== originalJobs.length || originalJobs.some((job) => !job.modelId)) {
       throw projectError('The saved parts could not be matched to the build contents. No changes were saved.', 502);
     }
@@ -2301,6 +2338,7 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
     let acceptedParts = [];
     let notFitParts = [];
     let repackedBuildCount = 0;
+    let cageFillLimitReached = false;
     const originalBuildCount = builds.length;
     if (planning) {
       const selected = builds.filter((build) => repacking || !build.releasedAt);
@@ -2351,6 +2389,13 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
       const removeSkus = new Set(parts.map((part) => normalizeSku(part.sku)));
       const removed = originalJobs.filter((job) => job.purpose === 'overstock' && removeSkus.has(job.sku));
       if (!removed.length) throw projectError('No matching overstock parts were found in this build.', 400);
+      const removedIds = new Set(removed.map(job => job.modelId));
+      for (const group of scene.groups || []) if (group.type === 'CAGE' && group.model_ids.some(id => removedIds.has(id))) {
+        if (!group.model_ids.every(id => removedIds.has(id))) {
+          throw projectError('This cage contains other parts. Repack the build before removing its overstock.');
+        }
+        await deletePreformModel(targetId, group.id);
+      }
       for (const job of removed) await deletePreformModel(targetId, job.modelId);
       builds[targetIndex] = await capturePreformBuildScene({
         buildId: sceneKey, buildDir: directory, sceneId: targetId,
@@ -2363,10 +2408,17 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
       });
       let unfilled = [];
       if (fillAddition) {
-        const seed = await packPreformJobs({ sceneId: targetId, jobs: [fillAddition], packingConfig });
-        if (seed.buildJobs.length) {
-          partition.buildJobs.push(...await fillPreformRemainingSpace({ sceneId: targetId, job: seed.buildJobs[0], packingConfig }));
-        } else unfilled = summarizeBuildJobs(seed.overflowJobs).map((part) => ({ ...part, fillRemaining: true }));
+        if (fillAddition.requiresCage) {
+          const filled = await preformCaging.fillRemaining({ sceneId: targetId, job: fillAddition, packingConfig });
+          partition.buildJobs.push(...filled.buildJobs);
+          cageFillLimitReached = filled.fillLimitReached;
+          if (!filled.buildJobs.length) unfilled = [{ ...fillAddition, fillRemaining: true }];
+        } else {
+          const seed = await packPreformJobs({ sceneId: targetId, jobs: [fillAddition], packingConfig });
+          if (seed.buildJobs.length) {
+            partition.buildJobs.push(...await fillPreformRemainingSpace({ sceneId: targetId, job: seed.buildJobs[0], packingConfig }));
+          } else unfilled = summarizeBuildJobs(seed.overflowJobs).map((part) => ({ ...part, fillRemaining: true }));
+        }
       }
       if (!partition.buildJobs.length) throw projectError('None of the suggested parts fit. The saved build is unchanged; try different parts or quantities.');
       addedCount = partition.buildJobs.length;
@@ -2411,7 +2463,7 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
     }
     fs.writeFileSync(path.join(directory, 'manifest.json'), JSON.stringify(manifest, null, 2));
     return { manifest, addedCount, notFitCount, acceptedParts, notFitParts, unavailableParts, recoveredParts, repackedBuildCount,
-      createdBuildCount: Math.max(0, builds.length - originalBuildCount) };
+      createdBuildCount: Math.max(0, builds.length - originalBuildCount), cageFillLimitReached };
   } finally {
     for (const sceneId of createdSceneIds) {
       try { await preformRequest('/v1/scene/delete/', { scene_id: sceneId }, 'DELETE'); }

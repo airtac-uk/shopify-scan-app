@@ -260,6 +260,8 @@ function renderBuildContentsTable() {
   if (!build) return;
   const all = buildContentsScope === 'all';
   const rows = summarizeBuildContents(all ? savedProject.builds : [build]);
+  const cages = (all ? savedProject.builds : [build]).flatMap(entry => (entry.cages || [])
+    .map(cage => ({ ...cage, buildIndex: entry.index })));
   const total = savedProject.builds.reduce((sum, entry) => sum + entry.count, 0);
   $('buildPartsTitle').textContent = all ? 'Parts across all builds' : `Parts in Build ${build.index}`;
   $('buildPartsThis').textContent = `This build · ${build.count}`;
@@ -271,8 +273,8 @@ function renderBuildContentsTable() {
     : savedProject.builds.length > 1
       ? `Showing ${build.count} parts in Build ${build.index}. All builds shows every SKU, including parts packed into the other ${savedProject.builds.length - 1} builds.`
       : `${build.count} parts in this build.`;
-  $('buildParts').innerHTML = `<table class="print-build-parts"><thead><tr><th>Part</th><th>Purpose</th><th>Qty</th><th>${all ? 'Builds' : ''}</th></tr></thead><tbody>${rows.map((part) => `
-    <tr><td><strong>${escapeHtml(part.sku || part.title)}</strong>${part.title && part.title !== part.sku ? `<small>${escapeHtml(part.title)}</small>` : ''}${part.notes ? `<small>Instructions: ${escapeHtml(part.notes)}</small>` : ''}</td>
+  $('buildParts').innerHTML = `${cages.length ? `<p class="muted">Labelled cages: ${cages.map(cage => `${all ? `Build ${cage.buildIndex}: ` : ''}<strong>${escapeHtml(cage.label || cage.name)}</strong> · ${Number(cage.modelSpacingMm)} mm inside · ${Number(cage.holeSizeMm)} mm openings`).join('; ')}.</p>` : ''}<table class="print-build-parts"><thead><tr><th>Part</th><th>Purpose</th><th>Qty</th><th>${all ? 'Builds' : ''}</th></tr></thead><tbody>${rows.map((part) => `
+    <tr><td><strong>${escapeHtml(part.sku || part.title)}</strong>${part.title && part.title !== part.sku ? `<small>${escapeHtml(part.title)}</small>` : ''}${part.requiresCage ? '<small>Caged · 1.5 mm internal spacing</small>' : ''}${part.notes ? `<small>Instructions: ${escapeHtml(part.notes)}</small>` : ''}</td>
     <td>${part.purpose === 'overstock' ? 'Overstock' : 'Queued'}</td><td>${part.quantity}</td><td>${all
       ? `<div class="print-build-part-locations">${part.locations.map((location) => `<button type="button" data-build-contents-key="${escapeHtml(location.key)}" aria-label="View Build ${location.index}, containing ${location.quantity} of ${escapeHtml(part.sku || part.title)}">Build ${location.index} × ${location.quantity}</button>`).join('')}</div>`
       : part.purpose === 'overstock' && !build.releasedAt
@@ -487,7 +489,7 @@ async function actOnBuild(operation, extra = {}) {
     await showBuildContents();
     const partsLabel = (parts) => parts.map((part) => `${part.sku || part.title} × ${part.quantity}`).join(', ');
     setBuildStatus(operation === 'overstock'
-      ? `Saved. Added ${partsLabel(data.acceptedParts || []) || data.addedCount}.${data.notFitParts?.length ? ` Did not fit and were left out: ${data.notFitParts.map((part) => part.fillRemaining ? `${part.sku} (no space remaining)` : partsLabel([part])).join(', ')}.` : ''}`
+      ? `Saved. Added ${partsLabel(data.acceptedParts || []) || data.addedCount}.${data.notFitParts?.length ? ` Did not fit and were left out: ${data.notFitParts.map((part) => part.fillRemaining ? `${part.sku} (no space remaining)` : partsLabel([part])).join(', ')}.` : ''}${data.cageFillLimitReached ? ' Added the limit of 1,000 caged parts in one attempt; use Fill again if you want to add more.' : ''}`
       : operation === 'fill_queue' ? `Saved. ${data.addedCount} parts added here.${data.createdBuildCount ? ` ${data.createdBuildCount} further builds saved for the remaining work.` : ''}${data.unavailableParts?.length ? ` Missing files were skipped: ${partsLabel(data.unavailableParts)}.` : ''}`
         : operation === 'repack' ? `All saved builds repacked, including released builds. Download the updated .form file for review. Queue stages are unchanged.${savedProject.hasIssues ? ' Missing model files remain listed below.' : ''}`
           : operation === 'rebuild' ? `Builds regenerated with the recovered models. Download the updated .form file. Released builds were kept.${savedProject.hasIssues ? ' Remaining missing models are listed above.' : ''}`

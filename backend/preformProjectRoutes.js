@@ -2,7 +2,7 @@ const express = require('express');
 const fs = require('fs');
 const path = require('path');
 const { getBuildReadiness, projectError } = require('./preformProjects');
-const { applySheetReworkFlags, isPreformQueueItemEligible } = require('./printQueueService');
+const { applySheetPackingFlags, canCageSheetRow, isPreformQueueItemEligible } = require('./printQueueService');
 
 function serializePreformProject(project) {
   const manifest = project.manifest;
@@ -17,6 +17,8 @@ function serializePreformProject(project) {
       key: build.buildId, index: index + 1, releasedAt: build.releasedAt || null,
       readiness: getBuildReadiness(build), parts: build.parts,
       count: build.importedCount, buildHeightMm: build.buildHeightMm, dimensions: build.buildDimensions,
+      cageCount: Array.isArray(build.cages) ? build.cages.length : 0,
+      cages: Array.isArray(build.cages) ? build.cages : [],
       hasNativeFormParts: (build.jobs || []).some((job) => job.nativeForm || /\.form$/i.test(job.localPath || '')),
       previewWarnings: build.previewWarnings || [],
       previews: Object.fromEntries(Object.keys(build.previews || {}).map((purpose) => [purpose,
@@ -180,13 +182,30 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatal
     try {
       auth = resolveAuth(req, res, { requireUser: true });
       if (!auth) return;
-      const project = load(auth.shop, req.params.id);
+      let project = load(auth.shop, req.params.id);
       if (Number(req.body?.revision) !== project.revision) throw projectError('This build changed in another session. Refresh it before trying again.');
       lock = `${auth.shop}:${project.id}`;
       if (updating.has(lock)) { lock = null; throw projectError('This build is already being updated. Wait for it to finish.'); }
       updating.add(lock);
       const operation = String(req.body?.operation || '');
       const settings = store.getPrintQueueSettings({ shop: auth.shop });
+      if (['repack', 'rebuild'].includes(operation)) {
+        const sheet = await fetchSheet();
+        const manifest = project.manifest;
+        const savedParts = [
+          ...(manifest.parts || []), ...(manifest.missingFiles || []),
+          ...(manifest.preformBuilds || []).flatMap(build => [...(build.jobs || []), ...(build.parts || [])]),
+          ...(manifest.sourceQueueItems || []).flatMap(item => [item, ...(item.childItems || [])]),
+        ];
+        const keys = [...new Set(savedParts.map(part => String(part.sku || '').trim().toUpperCase()).filter(Boolean))];
+        // Missing sheet rows retain their saved packing choice. Explicitly
+        // repacking/rebuilding adopts current flags for rows still in the sheet.
+        settings.cageFlags = Object.fromEntries(keys.filter(sku => sheet.skuMap.has(sku))
+          .map(sku => [sku, canCageSheetRow(sheet.skuMap.get(sku))]));
+        project = { ...project, manifest: { ...manifest,
+          sourceQueueItems: applySheetPackingFlags({ items: manifest.sourceQueueItems || [], skuMap: sheet.skuMap }),
+        } };
+      }
       let parts = [];
       let queueItems = [];
       if (operation === 'overstock') {
@@ -200,7 +219,8 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatal
           const quantity = fillRemaining ? 1 : Number(entry.quantity);
           const item = catalog.get(sku);
           if (!item || !Number.isInteger(quantity) || quantity < 1 || quantity > 1000) throw projectError('Choose an SLS catalog part and a valid quantity.', 400);
-          return { sku, quantity, ...(fillRemaining ? { fillRemaining: true } : {}), title: item.title || sku, typeRaw: item.typeRaw };
+          return { sku, quantity, ...(fillRemaining ? { fillRemaining: true } : {}), title: item.title || sku,
+            typeRaw: item.typeRaw, requiresCage: item.requiresCage === true };
         });
         if (parts.filter((part) => part.fillRemaining).length > 1) throw projectError('Choose one overstock part to fill the remaining space.', 400);
         if (parts.filter((part) => !part.fillRemaining).reduce((sum, item) => sum + item.quantity, 0) > 1000) throw projectError('Add at most 1000 overstock parts in one packing attempt.', 400);
@@ -210,7 +230,7 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatal
         const reservations = store.getPrintBuildReservations({ shop: auth.shop });
         const requestedIds = Array.isArray(req.body.queueItemIds) ? new Set(req.body.queueItemIds.map(Number)) : null;
         const sheet = await fetchSheet();
-        queueItems = applySheetReworkFlags({ items: store.getActivePrintQueueItems({ shop: auth.shop, queueKey: 'sls' }), skuMap: sheet.skuMap })
+        queueItems = applySheetPackingFlags({ items: store.getActivePrintQueueItems({ shop: auth.shop, queueKey: 'sls' }), skuMap: sheet.skuMap })
           .filter((item) => isPreformQueueItemEligible(item) && item.stageKey === 'needs_printed' && !reservations[item.id] && (!requestedIds || requestedIds.has(Number(item.id))));
         if (!queueItems.length) throw projectError('There are no unallocated queued jobs to add to this build.', 400);
       } else if (!['release', 'rebuild', 'repack'].includes(operation)) throw projectError('Unknown build operation.', 400);
@@ -225,6 +245,7 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatal
       service.completePreformWorkerRequest?.(result);
       return res.json({ success: true, project: serializePreformProject(updated), repackedBuildCount: result.repackedBuildCount || 0, addedCount: result.addedCount || 0,
         notFitCount: result.notFitCount || 0, createdBuildCount: result.createdBuildCount || 0,
+        cageFillLimitReached: result.cageFillLimitReached === true,
         acceptedParts: result.acceptedParts || [], notFitParts: result.notFitParts || [],
         unavailableParts: result.unavailableParts || [], recoveredParts: result.recoveredParts || [] });
     } catch (err) { return fail(res, err, auth); }
