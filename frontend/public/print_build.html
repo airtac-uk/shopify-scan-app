@@ -27,6 +27,7 @@
     <div class="print-queue-actions">
       <a id="buildReviewDownload" class="print-queue-status-action" hidden>Download for review (.form)</a>
       <button id="buildRepack" type="button" disabled>Repack all builds</button>
+      <button id="buildReturnToQueue" type="button" disabled>Return parts to queue</button>
       <button id="buildRefresh" type="button">Refresh</button>
     </div>
     <p id="buildReviewWarning" class="print-project-review-warning print-project-review-banner" role="alert" hidden></p>
@@ -53,7 +54,7 @@
         <div class="print-queue-panel__head"><div><h2>Build contents</h2><p id="buildViewerHint">Download the .form file above to review in PreForm, or load the optional 3D view here.</p></div><button id="buildLoadView" type="button">Load 3D view</button><button id="buildResetView" type="button" hidden>Reset view</button></div>
         <p id="buildPreviewNotice" class="print-queue-status" data-type="info" role="status" hidden></p>
         <div id="buildViewerContainer" class="print-build-viewer" hidden><canvas id="buildCanvas" aria-label="Interactive 3D view of the packed build"></canvas><p id="buildViewerStatus" role="status"></p></div>
-        <div class="print-build-release-actions">
+        <div id="buildReleaseActions" class="print-build-release-actions">
           <a class="print-queue-status-action" href="/print_queue.html">Leave saved for later</a>
           <button id="buildRelease" type="button" disabled>Release this build</button>
           <a id="buildExport" class="print-queue-status-action" hidden>Download released builds (.form)</a>
@@ -67,7 +68,7 @@
         <p id="buildPartsSummary" class="print-queue-muted" role="status"></p>
         <div id="buildParts"></div>
       </section>
-      <section class="print-queue-panel print-build-topup">
+      <section id="buildTopUp" class="print-queue-panel print-build-topup">
         <h2>Top up with overstock</h2>
         <p>Choose SLS parts and quantities, or tick Fill remaining space for one part to let PreForm choose the quantity. Other selected quantities are packed first. Existing parts stay in place.</p>
         <label for="buildStockSearch">Find a part</label>
@@ -86,6 +87,6 @@
 </main>
 <script src="/js/auth-guard.js"></script>
 <script src="/js/employee-shell.js"></script>
-<script src="/js/print-build.js?v=review-warnings-20261214"></script>
+<script src="/js/print-build.js?v=return-builds-20261214"></script>
 </body>
 </html>

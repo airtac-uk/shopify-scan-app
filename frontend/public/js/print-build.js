@@ -19,8 +19,28 @@ let buildRecoverySequence = 0;
 const $ = (id) => document.getElementById(id);
 const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
 const percent = (value) => `${Math.round((Number(value) || 0) * 100)}%`;
+const isReturnedBuildProject = () => Boolean(savedProject?.returnedToQueueAt || savedProject?.returnedToQueue);
+
+function clearReturnedBuildDownloads(projectId) {
+  const key = 'printQueue.latestPreformDownloadActions';
+  try {
+    const stored = JSON.parse(window.localStorage?.getItem(key) || '[]');
+    if (!Array.isArray(stored)) return;
+    const kept = stored.filter(action => {
+      try {
+        const url = new URL(action.href, window.location.origin);
+        const match = url.pathname.match(/^\/api\/(?:preform-projects|print-queue\/preform-builds)\/([^/]+)(?:\/|$)/);
+        return match ? decodeURIComponent(match[1]) !== projectId
+          : !(url.pathname === '/print_build.html' && url.searchParams.get('project') === projectId);
+      } catch (_) { return true; }
+    });
+    window.localStorage?.setItem(key, JSON.stringify(kept));
+  } catch (_) { /* Returning parts still succeeds if browser storage is unavailable. */ }
+}
 
 function getSavedBuildReviewStatus() {
+  if (isReturnedBuildProject()) return { level: 'warning', reviewOnly: true,
+    message: 'This saved layout was cancelled and its parts returned to Needs Printed. Do not print this file; prepare a new build from the queue.' };
   const supplied = savedProject?.reviewStatus;
   const recovery = buildRecovery?.projectId === savedProject?.id && buildRecovery.revision === savedProject?.revision ? buildRecovery : null;
   if (supplied?.level === 'error') return supplied;
@@ -45,11 +65,13 @@ function renderBuildReviewWarning() {
   if (banner) {
     banner.hidden = !savedProject || !warning;
     banner.dataset.reviewLevel = review.level;
-    banner.textContent = warning ? `⚠ REVIEW ONLY — ${review.message} Downloads remain available for inspection; do not print until these issues are resolved and the layout checked.` : '';
+    banner.textContent = isReturnedBuildProject() ? `⚠ CANCELLED LAYOUT — ${review.message}`
+      : warning ? `⚠ REVIEW ONLY — ${review.message} Downloads remain available for inspection; do not print until these issues are resolved and the layout checked.` : '';
   }
   const download = $('buildReviewDownload');
   if (download) {
-    download.textContent = warning ? review.level === 'error' ? '⚠ Download failed build for review (.form)' : '⚠ Download incomplete / review only (.form)' : 'Download for review (.form)';
+    download.textContent = isReturnedBuildProject() ? '⚠ Download cancelled layout (audit only)'
+      : warning ? review.level === 'error' ? '⚠ Download failed build for review (.form)' : '⚠ Download incomplete / review only (.form)' : 'Download for review (.form)';
     download.classList.toggle('print-queue-status-action--warning', warning);
     download.title = warning ? review.message : '';
   }
@@ -317,14 +339,14 @@ function renderBuildContentsTable() {
     <tr><td><strong>${escapeHtml(part.sku || part.title)}</strong>${part.title && part.title !== part.sku ? `<small>${escapeHtml(part.title)}</small>` : ''}${part.requiresCage ? '<small>Caged · 1.5 mm internal spacing</small>' : ''}${part.notes ? `<small>Instructions: ${escapeHtml(part.notes)}</small>` : ''}</td>
     <td>${part.purpose === 'overstock' ? 'Overstock' : 'Queued'}</td><td>${part.quantity}</td><td>${all
       ? `<div class="print-build-part-locations">${part.locations.map((location) => `<button type="button" data-build-contents-key="${escapeHtml(location.key)}" aria-label="View Build ${location.index}, containing ${location.quantity} of ${escapeHtml(part.sku || part.title)}">Build ${location.index} × ${location.quantity}</button>`).join('')}</div>`
-      : part.purpose === 'overstock' && !build.releasedAt
+      : part.purpose === 'overstock' && !build.releasedAt && !isReturnedBuildProject()
         ? `<button type="button" data-overstock-remove="${escapeHtml(part.sku)}">Remove</button>` : ''}</td></tr>`).join('')}</tbody></table>`;
 }
 
 function renderBuildRecovery() {
   if (!savedProject) return;
-  $('buildIssues').hidden = !savedProject.hasIssues;
-  if (!savedProject.hasIssues) return;
+  $('buildIssues').hidden = !savedProject.hasIssues || isReturnedBuildProject();
+  if (!savedProject.hasIssues || isReturnedBuildProject()) return;
   const recovery = buildRecovery?.projectId === savedProject.id && buildRecovery.revision === savedProject.revision ? buildRecovery : null;
   const ready = recovery?.readyCount || 0;
   const orientation = recovery?.orientationRequiredCount || 0;
@@ -345,7 +367,7 @@ function renderBuildRecovery() {
 }
 
 async function refreshBuildRecovery(force = false) {
-  if (!savedProject?.hasIssues) { buildRecovery = null; renderBuildRecovery(); renderBuildReviewWarning(); return; }
+  if (!savedProject?.hasIssues || isReturnedBuildProject()) { buildRecovery = null; renderBuildRecovery(); renderBuildReviewWarning(); return; }
   const projectId = savedProject.id;
   const revision = savedProject.revision;
   const sequence = ++buildRecoverySequence;
@@ -369,7 +391,8 @@ function setBuildBusy(value) {
 }
 function renderBuildControls() {
   const build = currentBuild();
-  const editable = !!build && !build.releasedAt && !buildBusy;
+  const returned = isReturnedBuildProject();
+  const editable = !!build && !build.releasedAt && !buildBusy && !returned;
   const packingInvalid = savedProject?.reviewStatus?.issues?.some(issue => issue.code === 'PACKING_INVALID');
   $('buildRelease').disabled = !editable || !build.readiness.eligible || packingInvalid;
   $('buildPackStock').disabled = !editable || !stockCart.length;
@@ -379,14 +402,23 @@ function renderBuildControls() {
     el.disabled = !editable || (el.hasAttribute('data-stock-quantity') && stockCart.some((part) => part.sku === el.dataset.stockQuantity && part.fillRemaining));
   }
   $('buildPackStock').textContent = stockCart.some((part) => part.fillRemaining) ? 'Fill remaining space' : 'Try packing selected overstock';
-  $('buildRetry').disabled = buildBusy;
+  $('buildRetry').disabled = buildBusy || returned;
   $('buildLoadView').disabled = buildBusy || buildViewLoading;
-  $('buildRepack').disabled = buildBusy || !savedProject?.builds.length;
+  $('buildRepack').disabled = buildBusy || returned || !savedProject?.builds.length;
+  const returnButton = $('buildReturnToQueue');
+  if (returnButton) {
+    returnButton.hidden = !savedProject || returned || savedProject.canReturnToQueue === false;
+    returnButton.disabled = buildBusy;
+    returnButton.textContent = buildBusy && activeBuildOperation === 'return_to_queue' ? 'Returning parts…' : 'Return parts to queue';
+  }
   for (const el of document.querySelectorAll('[data-build-contents-scope], [data-build-contents-key]')) el.disabled = buildBusy;
 }
 function renderBuildProject() {
   const build = currentBuild();
+  const returned = isReturnedBuildProject();
   renderBuildReviewWarning();
+  if ($('buildTopUp')) $('buildTopUp').hidden = returned;
+  if ($('buildReleaseActions')) $('buildReleaseActions').hidden = returned;
   $('buildReviewDownload').hidden = !savedProject?.reviewDownloadUrl;
   if (savedProject?.reviewDownloadUrl) $('buildReviewDownload').href = savedProject.reviewDownloadUrl;
   $('buildWorkspace').hidden = !build;
@@ -404,13 +436,13 @@ function renderBuildProject() {
   $('buildPartCount').textContent = build.count;
   const overstock = (build.parts || []).filter((part) => part.purpose === 'overstock').reduce((sum, part) => sum + part.quantity, 0);
   $('buildPartSplit').textContent = `${build.count - overstock} queued · ${overstock} overstock`;
-  $('buildState').textContent = build.releasedAt ? 'Released' : build.readiness.eligible ? 'Ready for review' : 'Open — saved';
-  $('buildReadiness').textContent = build.releasedAt ? 'Included in the print project'
+  $('buildState').textContent = returned ? 'Returned to queue' : build.releasedAt ? 'Released' : build.readiness.eligible ? 'Ready for review' : 'Open — saved';
+  $('buildReadiness').textContent = returned ? 'Cancelled layout · prepare a new build from Needs Printed' : build.releasedAt ? 'Included in the print project'
     : build.readiness.eligible ? (build.readiness.density > 0.32 ? 'Above the 30% ideal'
       : build.readiness.density >= 0.3 ? 'Ideal density reached' : 'Minimum met · 30% density is ideal')
       : 'Needs 90% height and 20% density';
   $('buildRelease').textContent = build.releasedAt ? 'Build released' : 'Release this build';
-  $('buildExport').hidden = !savedProject.exportUrl;
+  $('buildExport').hidden = returned || !savedProject.exportUrl;
   if (savedProject.exportUrl) $('buildExport').href = savedProject.exportUrl;
   renderBuildRecovery();
   renderBuildContentsTable();
@@ -456,6 +488,10 @@ async function loadSavedBuild(projectId = null) {
     if (!id) { setBuildStatus('No saved SLS builds yet. Prepare a build from Print Queue.'); return; }
     const data = await readBuildResponse(await fetch(`/api/preform-projects/${encodeURIComponent(id)}`, { headers: { Accept: 'application/json' } }));
     savedProject = data.project;
+    if (isReturnedBuildProject()) {
+      clearReturnedBuildDownloads(savedProject.id);
+      $('buildProjectSelect').innerHTML = `<option value="${escapeHtml(savedProject.id)}">${escapeHtml(new Date(savedProject.createdAt).toLocaleString('en-GB'))} · returned to queue</option>` + $('buildProjectSelect').innerHTML;
+    }
     $('buildProjectSelect').value = id;
     if (!currentBuild()) activeBuildKey = savedProject.builds.find((build) => !build.releasedAt)?.key || savedProject.builds[0]?.key;
     const url = new URL(window.location.href);
@@ -489,7 +525,7 @@ function renderStockSearch() {
     <strong>${escapeHtml(item.sku)}</strong><span>${escapeHtml(item.title || '')}</span><small>${escapeHtml(item.typeRaw)}${item.location ? ` · ${escapeHtml(item.location)}` : ''}${item.rsq ? ` · RSQ ${item.rsq}` : ''}</small></button>`).join('') || (query ? '<p>No matching SLS parts.</p>' : '');
 }
 function addStockSuggestion(sku) {
-  if (buildBusy || !currentBuild() || currentBuild().releasedAt) return;
+  if (buildBusy || isReturnedBuildProject() || !currentBuild() || currentBuild().releasedAt) return;
   const item = stockCatalog.find((part) => part.sku === sku);
   if (!item) return;
   const existing = stockCart.find((part) => part.sku === sku);
@@ -506,12 +542,20 @@ function renderStockCart() {
     <label class="print-build-fill-choice"><input type="checkbox" data-stock-fill="${escapeHtml(part.sku)}" ${part.fillRemaining ? 'checked' : ''} /> Fill remaining space</label></div>`).join('');
   renderBuildControls();
 }
+let activeBuildOperation = '';
+async function returnBuildPartsToQueue() {
+  if (buildBusy || !savedProject || isReturnedBuildProject() || savedProject.canReturnToQueue === false) return;
+  if (!window.confirm('Return every part in this saved project to Needs Printed? This cancels the saved layout across all its builds, including any released but unprinted builds. Quantities, sub-parts and instructions are kept.\n\nConfirm that none of these parts have been printed yet. You can then return other projects and prepare them all together.')) return;
+  return actOnBuild('return_to_queue');
+}
 async function actOnBuild(operation, extra = {}) {
-  if (buildBusy || !savedProject) return;
+  if (buildBusy || !savedProject || isReturnedBuildProject()) return;
   const selectedKey = activeBuildKey;
+  activeBuildOperation = operation;
   setBuildBusy(true);
   $('buildStatusActions').innerHTML = '';
-  setBuildStatus(operation === 'release' ? 'Saving the released builds in one print project…'
+  setBuildStatus(operation === 'return_to_queue' ? 'Returning this project’s parts to Needs Printed…'
+    : operation === 'release' ? 'Saving the released builds in one print project…'
     : operation === 'repack' ? 'Repacking all builds, including released builds, for fresh review. Queue stages stay unchanged. This can take several minutes…'
       : extra.parts?.some((part) => part.fillRemaining) ? 'Filling the remaining space with overstock. PreForm will determine how many copies fit. This can take several minutes…'
         : 'Updating the saved build. Packing can take several minutes…');
@@ -521,6 +565,16 @@ async function actOnBuild(operation, extra = {}) {
       body: JSON.stringify({ operation, sceneKey: activeBuildKey, revision: savedProject.revision, ...extra }),
     }));
     savedProject = data.project;
+    if (operation === 'return_to_queue') {
+      clearReturnedBuildDownloads(savedProject.id);
+      savedProjectList = savedProjectList.filter(project => project.id !== savedProject.id);
+      stockCart = []; incomingQueue = []; selectedIncoming = new Set(); buildRecovery = null;
+      buildRecoverySequence += 1;
+      renderBuildProject();
+      setBuildStatus(`Returned ${data.returnedItemCount} ${data.returnedItemCount === 1 ? 'job' : 'jobs'} to Needs Printed. Quantities and instructions are unchanged. Return any other saved projects you want to combine, then choose Prepare SLS Builds to pack them together.`, 'success');
+      $('buildStatusActions').innerHTML = '<a class="print-queue-status-action" href="/print_queue.html">Go to Print Queue</a>';
+      return;
+    }
     activeBuildKey = operation !== 'rebuild' && savedProject.builds.some((build) => build.key === selectedKey) ? selectedKey
       : savedProject.builds.find((build) => !build.releasedAt)?.key || savedProject.builds[0]?.key;
     if (operation === 'overstock') stockCart = (data.notFitParts || [])
@@ -544,12 +598,12 @@ async function actOnBuild(operation, extra = {}) {
           : 'Saved build updated.', review.level !== 'ok' ? review.level : data.notFitCount ? 'info' : 'success');
   } catch (err) {
     if (err.data?.project?.id === savedProject.id) savedProject = err.data.project;
-    else savedProject = { ...savedProject, reviewStatus: { level: 'error', reviewOnly: true,
+    else if (operation !== 'return_to_queue') savedProject = { ...savedProject, reviewStatus: { level: 'error', reviewOnly: true,
       message: `The last build update failed: ${err.message}` } };
     renderBuildProject();
     setBuildStatus(err.message, 'error');
     if (err.data?.code === 'PRINT_ORIENTATION_REQUIRED') $('buildStatusActions').innerHTML = '<a class="print-queue-status-action" href="/print_config.html?walkthrough=urgent" target="_blank" rel="noopener">Orient flagged files, then retry</a>';
-  } finally { setBuildBusy(false); }
+  } finally { activeBuildOperation = ''; setBuildBusy(false); }
 }
 
 async function showBuildContents() {
@@ -687,6 +741,7 @@ document.addEventListener('DOMContentLoaded', () => {
   $('buildLoadView').addEventListener('click', () => { buildViewRequested = true; showBuildContents(); });
   $('buildRetry').addEventListener('click', () => actOnBuild('rebuild'));
   $('buildRepack').addEventListener('click', () => actOnBuild('repack'));
+  $('buildReturnToQueue')?.addEventListener('click', returnBuildPartsToQueue);
   $('buildRelease').addEventListener('click', () => actOnBuild('release'));
   $('buildStockSearch').addEventListener('input', () => { stockMatchIndex = 0; renderStockSearch(); });
   $('buildStockSearch').addEventListener('keydown', (event) => {

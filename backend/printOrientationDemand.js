@@ -17,7 +17,7 @@ function getPrintOrientationDemand({ db, shop, getQueueOrientationKeys, getPendi
   getQueueOrientationKeys(queued).forEach(sku => skus.add(sku));
 
   for (const project of db.prepare(`
-    SELECT id, revision, manifestJson FROM preform_projects WHERE shop = ? AND status != 'released'
+    SELECT id, revision, manifestJson FROM preform_projects WHERE shop = ? AND status NOT IN ('released', 'returned')
   `).all(normalizedShop)) {
     projectIds.add(String(project.id));
     projectRevisions.set(String(project.id), Number(project.revision));

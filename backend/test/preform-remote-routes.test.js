@@ -6,7 +6,7 @@ const path = require('node:path');
 const test = require('node:test');
 const Database = require('better-sqlite3');
 const { createPreformProjectStore } = require('../preformProjects');
-const { createPreformProjectRouter, savePreparedPreformProject } = require('../preformProjectRoutes');
+const { createPreformProjectRouter, savePreparedPreformProject, prepareAndSavePreformProject } = require('../preformProjectRoutes');
 
 const shop = 'shop-a.myshopify.com';
 const clone = value => JSON.parse(JSON.stringify(value));
@@ -472,4 +472,102 @@ test('stale requests and invalid operations cannot mark a healthy saved project 
   assert.equal((await f.call('POST', '/api/preform-projects/:id/actions', { body: { operation: 'repack', revision: 0 } })).status, 409);
   assert.equal((await f.call('POST', '/api/preform-projects/:id/actions', { body: { operation: 'unknown' } })).status, 400);
   assert.equal(f.project().reviewError, null);
+});
+
+test('returning an invalid project frees its cards without contacting PreForm, Drive or the sheet', async t => {
+  const f = fixture(t, { remote: false, failUpdate: true, configureManifest(manifest) {
+    manifest.missingFiles = [{ sku: 'MISSING', quantity: 1 }];
+    manifest.preformBuilds[0].packingValidation = { valid: false };
+  } });
+  const result = await f.call('POST', '/api/preform-projects/:id/actions', { body: { operation: 'return_to_queue' } });
+  assert.equal(result.status, 200);
+  assert.equal(result.data.returnedItemCount, 1);
+  assert.equal(result.data.returnedQuantity, 1);
+  assert.equal(result.data.project.canReturnToQueue, false);
+  assert.ok(result.data.project.returnedToQueueAt);
+  assert.deepEqual(f.store.getPrintBuildReservations({ shop }), {});
+  assert.equal(f.db.prepare('SELECT stageKey FROM print_queue_items WHERE id = 1').get().stageKey, 'needs_printed');
+  assert.equal(f.store.listPreformProjects({ shop }).length, 0);
+  const recovery = await f.call('GET', '/api/preform-projects/:id/recovery');
+  assert.equal(recovery.data.recovery.canRegenerate, false);
+  assert.deepEqual(recovery.data.orientationRequired, []);
+  assert.equal(f.updates.length + f.sheetReads.length + f.recoveryCalls.length + f.orientationLookups.length, 0);
+  const review = await f.call('GET', '/api/preform-projects/:id/review');
+  assert.equal(review.headers['X-PreForm-Review-Status'], 'warning');
+  assert.match(review.downloaded.filename, /WARNING-REVIEW-ONLY/);
+  assert.ok(fs.existsSync(review.downloaded.file));
+  assert.match(result.data.project.reviewStatus.message, /cancelled.*do not print/);
+});
+
+test('unprinted released cards can be returned, while cancelled exports and later mutations are refused', async t => {
+  const f = fixture(t);
+  await f.call('POST', '/api/preform-projects/:id/actions', { body: { operation: 'release', sceneKey: 'scene-1' } });
+  assert.equal(f.db.prepare('SELECT stageKey FROM print_queue_items WHERE id = 1').get().stageKey, 'in_build');
+  const returned = await f.call('POST', '/api/preform-projects/:id/actions', { body: { operation: 'return_to_queue' } });
+  assert.equal(returned.status, 200);
+  assert.equal(returned.data.project.exportUrl, null);
+  assert.equal(f.db.prepare('SELECT stageKey FROM print_queue_items WHERE id = 1').get().stageKey, 'needs_printed');
+  assert.equal((await f.call('GET', '/api/preform-projects/:id/export')).status, 409);
+  for (const operation of ['release', 'repack', 'rebuild', 'overstock', 'return_to_queue']) {
+    assert.equal((await f.call('POST', '/api/preform-projects/:id/actions', { body: { operation } })).status, 409);
+  }
+  assert.equal(f.updates.length, 1);
+});
+
+test('return requests require the current revision, tenant and authenticated operator', async t => {
+  const f = fixture(t);
+  for (const options of [
+    { auth: null }, { auth: { shop: 'other-shop', userId: 'operator' } }, { body: { revision: 0 } },
+  ]) {
+    const result = await f.call('POST', '/api/preform-projects/:id/actions', {
+      ...options, body: { operation: 'return_to_queue', ...options.body },
+    });
+    assert.ok([401, 404, 409].includes(result.status));
+  }
+  assert.equal(f.project().revision, 1);
+  assert.equal(f.store.getPrintBuildReservations({ shop })[1].projectId, f.project().id);
+});
+
+test('a stale remote prepare receipt is retired and the combined current queue is prepared once', async t => {
+  const f = fixture(t);
+  const oldManifest = clone(f.project().manifest);
+  f.store.returnPreformProjectToQueue({ shop, id: f.project().id, expectedRevision: 1, userId: 'operator' });
+  f.db.prepare(`INSERT INTO print_queue_items (shop, id, stageKey, sku, quantity, childItemsJson)
+    VALUES (?, 2, 'needs_printed', 'B', 3, '[]')`).run(shop);
+  const items = [...oldManifest.sourceQueueItems, { id: 2, sku: 'B', quantity: 3, childItems: [] }];
+  const fresh = { ...clone(oldManifest), buildId: 'sls-build-combined', sourceQueueItems: items };
+  const results = [oldManifest, fresh].map((manifest, index) => ({ manifest,
+    preform: { formFilePath: manifest.preformFormFilePath }, workerRequest: { jobId: `job-${index}` } }));
+  const attempts = [], acknowledged = [];
+  const service = {
+    preparePreformBuildFromQueueItems: async (requested, settings, auth) => {
+      attempts.push({ requested: clone(requested), settings, auth });
+      return results[attempts.length - 1];
+    },
+    completePreformWorkerRequest: result => acknowledged.push(result.workerRequest.jobId),
+  };
+  const saved = await prepareAndSavePreformProject({ store: f.store, shop, userId: 'operator', items,
+    settings: { driveFolderIds: ['fixture'] }, service });
+  assert.equal(saved.project.id, 'sls-build-combined');
+  assert.equal(attempts.length, 2);
+  assert.deepEqual(attempts.map(attempt => attempt.requested), [items, items]);
+  assert.deepEqual(acknowledged, ['job-0', 'job-1']);
+  assert.ok(f.store.getPreformProject({ shop, id: oldManifest.buildId }).manifest.returnedToQueueAt);
+  assert.deepEqual(Object.keys(f.store.getPrintBuildReservations({ shop })).sort(), ['1', '2']);
+});
+
+test('a receipt that cannot be cleared cannot repeatedly resurrect a returned project', async t => {
+  const f = fixture(t);
+  const manifest = clone(f.project().manifest);
+  f.store.returnPreformProjectToQueue({ shop, id: f.project().id, expectedRevision: 1, userId: 'operator' });
+  let attempts = 0;
+  await assert.rejects(prepareAndSavePreformProject({ store: f.store, shop, items: manifest.sourceQueueItems, settings: {},
+    service: {
+      preparePreformBuildFromQueueItems: async () => { attempts += 1; return { manifest,
+        preform: { formFilePath: manifest.preformFormFilePath }, workerRequest: { jobId: 'stuck' } }; },
+      completePreformWorkerRequest() {},
+    },
+  }), error => error.code === 'PREFORM_PROJECT_RETURNED' && error.status === 409);
+  assert.equal(attempts, 2);
+  assert.equal(f.store.listPreformProjects({ shop }).length, 0);
 });

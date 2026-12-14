@@ -305,3 +305,17 @@ test('a failed orientation cleanup rolls the queue deletion back with its flag',
   assert.equal(f.store.getPrintQueueItem({ shop, id: item.id }).sku, 'A');
   assert.deepEqual(f.rawFlags(), ['A']);
 });
+
+test('returned projects stop demanding abandoned stock orientations while restored queue cards keep theirs', t => {
+  const f = fixture(t);
+  const card = f.add('QUEUED');
+  const project = f.saveProject('returned-project', { sourceQueueItems: [card],
+    missingFiles: [{ sku: 'UNFITTED-STOCK', purpose: 'overstock', quantity: 2, reason: 'No model available' }],
+  });
+  f.flag(['QUEUED', 'UNFITTED-STOCK'], { projectId: project.id });
+  assert.deepEqual(f.list(), ['QUEUED', 'UNFITTED-STOCK']);
+  f.store.returnPreformProjectToQueue({ shop, id: project.id, expectedRevision: project.revision, userId: 'Alex' });
+  assert.deepEqual(f.list(), ['QUEUED']);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM print_orientation_request_projects WHERE projectId = ?')
+    .get(project.id).count, 0);
+});

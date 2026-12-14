@@ -1,5 +1,10 @@
 function getPreformReviewStatus(project, { recovery } = {}) {
   const manifest = project?.manifest || project || {};
+  if (manifest.returnedToQueueAt) {
+    const message = 'These parts were returned to Needs Printed. This cancelled layout is for reference only; do not print it. Prepare a new build from the queue.';
+    return { level: 'warning', reviewOnly: true, message,
+      issues: [{ code: 'RETURNED_TO_QUEUE', message, level: 'warning' }] };
+  }
   const issues = [];
   const add = (code, message, level = 'warning') => {
     if (!issues.some(issue => issue.code === code)) issues.push({ code, message, level });

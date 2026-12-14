@@ -159,6 +159,20 @@ function saveLatestPreformBuildDownloadActions(actions) {
   }
 }
 
+function removeReturnedProjectDownloadActions(projectId) {
+  const matches = (action) => {
+    try {
+      const url = new URL(action.href, window.location.origin);
+      const match = url.pathname.match(/^\/api\/(?:preform-projects|print-queue\/preform-builds)\/([^/]+)(?:\/|$)/);
+      return match ? decodeURIComponent(match[1]) === projectId
+        : url.pathname === '/print_build.html' && url.searchParams.get('project') === projectId;
+    } catch (_) { return false; }
+  };
+  saveLatestPreformBuildDownloadActions(latestPreformBuildDownloadActions.filter(action => !matches(action)));
+  currentPrintStatusActions = currentPrintStatusActions.filter(action => !matches(action));
+  renderQueueStatusActions();
+}
+
 function escapeHtml(value) {
   return String(value || '')
     .replace(/&/g, '&amp;')
@@ -304,6 +318,10 @@ function setLoading(isLoading) {
   document.querySelectorAll('[data-preform-rebuild-id]').forEach((button) => {
     button.disabled = printQueueLoading;
     button.textContent = button.dataset.preformRebuildId === activePreformRepackId && activePreformOperation === 'rebuild' ? 'Regenerating…' : 'Regenerate builds';
+  });
+  document.querySelectorAll('[data-preform-return-id]').forEach((button) => {
+    button.disabled = printQueueLoading;
+    button.textContent = button.dataset.preformReturnId === activePreformRepackId && activePreformOperation === 'return_to_queue' ? 'Returning parts…' : 'Return parts to queue';
   });
 }
 
@@ -2133,6 +2151,36 @@ async function repackSavedPreformProject(projectId, revision, operation = 'repac
   }
 }
 
+async function returnSavedPreformProjectToQueue(projectId, revision) {
+  if (printQueueLoading || !PRINT_QUEUE_CONFIG.supportsPreformBuild) return;
+  const project = savedPreformProjects.find(project => project.id === projectId);
+  if (!project || project.returnedToQueueAt || project.canReturnToQueue === false) return;
+  if (!window.confirm('Return every part in this saved project to Needs Printed? This cancels the saved layout across all its builds, including any released but unprinted builds. Quantities, sub-parts and instructions are kept.\n\nConfirm that none of these parts have been printed yet. You can then return other projects and prepare them all together.')) return;
+  activePreformRepackId = projectId;
+  activePreformOperation = 'return_to_queue';
+  setLoading(true);
+  setStatus('Returning this project’s parts to Needs Printed…', 'info');
+  try {
+    const response = await fetch(`/api/preform-projects/${encodeURIComponent(projectId)}/actions`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ operation: 'return_to_queue', revision: Number(revision) }),
+    });
+    const data = await readJsonResponse(response, 'Could not return the saved parts to the queue');
+    savedPreformProjects = savedPreformProjects.filter(project => project.id !== projectId);
+    removeReturnedProjectDownloadActions(projectId);
+    renderSavedPreformProjects();
+    setLoading(false);
+    await fetchPrintQueue({ silent: true, includeCatalog: false });
+    setStatus(`Returned ${data.returnedItemCount} ${data.returnedItemCount === 1 ? 'job' : 'jobs'} to Needs Printed. Quantities and instructions are unchanged. Return any other saved projects you want to combine, then choose Prepare SLS Builds to pack them together.`, 'success');
+  } catch (err) {
+    setStatus(`Could not return the parts: ${err.message}`, 'error');
+  } finally {
+    activePreformRepackId = '';
+    activePreformOperation = '';
+    setLoading(false);
+  }
+}
+
 function clearPrintQueueDiscoPressTimer() {
   if (printQueueDiscoPressTimerId) {
     window.clearTimeout(printQueueDiscoPressTimerId);
@@ -2384,6 +2432,8 @@ document.addEventListener('DOMContentLoaded', () => {
     buildBtn.addEventListener('click', preparePreformBuild);
   }
   document.getElementById('printQueueSavedBuildList')?.addEventListener('click', (event) => {
+    const returnButton = event.target instanceof Element ? event.target.closest('[data-preform-return-id]') : null;
+    if (returnButton) { returnSavedPreformProjectToQueue(returnButton.dataset.preformReturnId, returnButton.dataset.preformReturnRevision); return; }
     const rebuild = event.target instanceof Element ? event.target.closest('[data-preform-rebuild-id]') : null;
     if (rebuild) { repackSavedPreformProject(rebuild.dataset.preformRebuildId, rebuild.dataset.preformRebuildRevision, 'rebuild'); return; }
     const button = event.target instanceof Element ? event.target.closest('[data-preform-repack-id]') : null;
@@ -2448,6 +2498,10 @@ document.addEventListener('DOMContentLoaded', () => {
   }, PRINT_QUEUE_POLL_MS);
   window.addEventListener('focus', () => { if (!printQueueLoading && PRINT_QUEUE_CONFIG.supportsPreformBuild) fetchSavedPreformProjects(); });
   window.addEventListener('storage', (event) => {
+    if (event.key === PREFORM_DOWNLOAD_ACTIONS_STORAGE_KEY) {
+      latestPreformBuildDownloadActions = loadLatestPreformBuildDownloadActions();
+      renderQueueStatusActions();
+    }
     if (event.key === 'printModelOrientationUpdatedAt' && !printQueueLoading && PRINT_QUEUE_CONFIG.supportsPreformBuild) fetchSavedPreformProjects();
   });
 });
@@ -2456,7 +2510,7 @@ async function fetchSavedPreformProjects() {
   try {
     const response = await fetch('/api/preform-projects', { headers: { Accept: 'application/json' } });
     const data = await readJsonResponse(response, 'Could not load saved builds');
-    const projects = Array.isArray(data.projects) ? data.projects : [];
+    const projects = (Array.isArray(data.projects) ? data.projects : []).filter(project => !project.returnedToQueueAt);
     savedPreformProjects = projects.map((project) => ({ ...project,
       recovery: savedPreformProjects.find((previous) => previous.id === project.id && previous.revision === project.revision)?.recovery,
     }));
@@ -2503,6 +2557,7 @@ function renderSavedPreformProjects() {
         ${orientationEntries.map(entry => `<a class="print-queue-status-action" href="/print_config.html?orient=${encodeURIComponent(entry.orientationKey)}">Orient ${escapeHtml(entry.sku || entry.title || entry.orientationKey)}</a>`).join('')}
         ${recovery?.canRegenerate ? `<button type="button" class="print-queue-status-action" data-preform-rebuild-id="${escapeHtmlAttribute(project.id)}" data-preform-rebuild-revision="${project.revision}" ${printQueueLoading ? 'disabled' : ''}>${activePreformRepackId === project.id && activePreformOperation === 'rebuild' ? 'Regenerating…' : 'Regenerate builds'}</button>` : ''}
         ${builds.length ? `<button type="button" class="print-queue-status-action" data-preform-repack-id="${escapeHtmlAttribute(project.id)}" data-preform-repack-revision="${project.revision}" ${printQueueLoading ? 'disabled' : ''}>${activePreformRepackId === project.id && activePreformOperation === 'repack' ? 'Repacking…' : 'Repack all builds'}</button>` : ''}
+        ${project.canReturnToQueue !== false && !project.returnedToQueueAt ? `<button type="button" class="print-queue-status-action" data-preform-return-id="${escapeHtmlAttribute(project.id)}" data-preform-return-revision="${project.revision}" ${printQueueLoading ? 'disabled' : ''}>${activePreformRepackId === project.id && activePreformOperation === 'return_to_queue' ? 'Returning parts…' : 'Return parts to queue'}</button>` : ''}
       </div>
     </article>`;
   }).join('');

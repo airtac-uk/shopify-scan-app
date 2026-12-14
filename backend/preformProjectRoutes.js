@@ -9,6 +9,8 @@ function serializePreformProject(project, { recovery } = {}) {
   const manifest = project.manifest;
   return {
     id: project.id, revision: project.revision, createdAt: project.createdAt, updatedAt: project.updatedAt,
+    returnedToQueueAt: manifest.returnedToQueueAt || null,
+    canReturnToQueue: !manifest.returnedToQueueAt,
     reviewUrl: `/print_build.html?project=${encodeURIComponent(project.id)}`,
     reviewDownloadUrl: manifest.preformFormFilePath ? `/api/preform-projects/${encodeURIComponent(project.id)}/review` : null,
     exportUrl: manifest.exportFilePath ? `/api/preform-projects/${encodeURIComponent(project.id)}/export` : null,
@@ -36,6 +38,11 @@ function savePreparedPreformProject({ store, shop, userId, items, buildResult })
     // Recover that committed project without replacing any later operator edits.
     const existing = store.getPreformProject({ shop, id: buildResult.manifest.buildId });
     if (existing) {
+      if (existing.manifest.returnedToQueueAt) {
+        const error = projectError('This saved project was returned to the queue. Prepare the current queued work again.');
+        error.code = 'PREFORM_PROJECT_RETURNED';
+        throw error;
+      }
       buildResult.manifest = existing.manifest;
       if (existing.manifest.preformFormFilePath) buildResult.preform.formFilePath = existing.manifest.preformFormFilePath;
       if (Array.isArray(existing.manifest.preformBuilds)) buildResult.preform.builds = existing.manifest.preformBuilds;
@@ -54,6 +61,25 @@ function savePreparedPreformProject({ store, shop, userId, items, buildResult })
   return store.savePreformProjectRecord({
     shop, id: buildResult.manifest.buildId, manifest: buildResult.manifest, createdBy: String(userId || ''),
   });
+}
+
+async function prepareAndSavePreformProject({ store, shop, userId, items, settings, service }) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const buildResult = await service.preparePreformBuildFromQueueItems(items, settings, { shop });
+    let project;
+    try {
+      project = savePreparedPreformProject({ store, shop, userId, items, buildResult });
+    } catch (error) {
+      if (error.code !== 'PREFORM_PROJECT_RETURNED' || !buildResult.workerRequest) throw error;
+      // A completed remote request can outlive its old project if receipt
+      // cleanup failed. Retire it, then prepare the current queue once.
+      service.completePreformWorkerRequest(buildResult);
+      if (attempt === 0) continue;
+      throw error;
+    }
+    service.completePreformWorkerRequest(buildResult);
+    return { buildResult, project };
+  }
 }
 
 function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatalog, service }) {
@@ -170,6 +196,11 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatal
       const auth = resolveAuth(req, res);
       if (!auth) return;
       const project = load(auth.shop, req.params.id);
+      if (project.manifest.returnedToQueueAt) {
+        return res.json({ success: true, revision: project.revision,
+          recovery: { entries: [], readyCount: 0, orientationRequiredCount: 0, canRegenerate: false },
+          orientationRequired: [], reviewStatus: getPreformReviewStatus(project) });
+      }
       const recovery = await checkRecovery(auth.shop, project, req.query.refresh === '1');
       const orientationRequired = syncRecoveryOrientations(auth, recovery);
       res.setHeader('Cache-Control', 'private, no-store');
@@ -230,11 +261,21 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatal
       auth = resolveAuth(req, res, { requireUser: true });
       if (!auth) return;
       let project = load(auth.shop, req.params.id);
+      if (project.manifest.returnedToQueueAt) throw projectError('These parts were returned to the queue. Prepare a new build from Needs Printed.');
       if (Number(req.body?.revision) !== project.revision) throw projectError('This build changed in another session. Refresh it before trying again.');
       lock = `${auth.shop}:${project.id}`;
       if (updating.has(lock)) { lock = null; throw projectError('This build is already being updated. Wait for it to finish.'); }
       updating.add(lock);
       const operation = String(req.body?.operation || '');
+      if (operation === 'return_to_queue') {
+        const result = store.returnPreformProjectToQueue({ shop: auth.shop, id: project.id,
+          expectedRevision: project.revision, userId: auth.userId });
+        recoveryChecks.delete(JSON.stringify([auth.shop, project.id]));
+        try { store.prunePrintOrientationRequests?.({ shop: auth.shop }); }
+        catch (_) { console.warn('Orientation flags will be checked on the next queue refresh.'); }
+        return res.json({ success: true, project: serializePreformProject(result.project),
+          returnedItemCount: result.returnedItemCount, returnedQuantity: result.returnedQuantity });
+      }
       const settings = store.getPrintQueueSettings({ shop: auth.shop });
       let pendingOrientationItems = [];
       if (['repack', 'rebuild'].includes(operation)) {
@@ -340,4 +381,4 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatal
   return router;
 }
 
-module.exports = { createPreformProjectRouter, serializePreformProject, savePreparedPreformProject };
+module.exports = { createPreformProjectRouter, serializePreformProject, savePreparedPreformProject, prepareAndSavePreformProject };

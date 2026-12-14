@@ -855,7 +855,7 @@ function route(f, items, settings = f.settings) {
     preparePreformBuildFromQueueItems: f.service.preparePreformBuildFromQueueItems,
     completePreformWorkerRequest: () => {},
     getPreformBuildDownloads: () => ({}),
-    savePreparedPreformProject: require('../preformProjectRoutes').savePreparedPreformProject,
+    prepareAndSavePreformProject: require('../preformProjectRoutes').prepareAndSavePreformProject,
     serializePreformProject: require('../preformProjectRoutes').serializePreformProject,
   });
   vm.runInContext(routesSource.slice(routesSource.indexOf('async function findPrintQueueOrientationRequirements('), routesSource.indexOf('function getExistingPreformBuildArtifacts(')), context);

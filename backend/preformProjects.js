@@ -47,11 +47,12 @@ function summarizeProject(manifest) {
   const builds = (manifest.preformBuilds || []).map((build, index) => ({
     key: build.buildId,
     index: index + 1,
-    state: build.releasedAt ? 'released' : (getBuildReadiness(build).eligible ? 'ready' : 'open'),
+    state: manifest.returnedToQueueAt ? 'returned' : build.releasedAt ? 'released' : (getBuildReadiness(build).eligible ? 'ready' : 'open'),
     readiness: getBuildReadiness(build),
     count: build.importedCount,
   }));
-  return { builds, hasIssues: Boolean(manifest.missingFiles?.length || manifest.skippedCustomItems?.length),
+  return { builds, returnedToQueueAt: manifest.returnedToQueueAt || null,
+    hasIssues: Boolean(manifest.missingFiles?.length || manifest.skippedCustomItems?.length),
     reviewStatus: getPreformReviewStatus(manifest) };
 }
 
@@ -59,6 +60,18 @@ function projectError(message, status = 409) {
   const error = new Error(message);
   error.status = status;
   return error;
+}
+
+function getProjectQueueItemIds(manifest) {
+  const array = value => Array.isArray(value) ? value : [];
+  const parts = [...array(manifest.parts), ...array(manifest.preformBuilds)
+    .flatMap(build => [...array(build.parts), ...array(build.jobs)])];
+  return [...new Set([
+    ...array(manifest.sourceQueueItems).map(item => item.id),
+    ...array(manifest.overstockQueueItems).map(item => item.id),
+    ...array(manifest.queueItemIds), ...array(manifest.releasedQueueItemIds),
+    ...parts.flatMap(part => array(part.queueItemIds)),
+  ].map(Number).filter(value => Number.isSafeInteger(value) && value > 0))];
 }
 
 function createPreformProjectStore(db) {
@@ -107,13 +120,69 @@ function createPreformProjectStore(db) {
     },
     listPreformProjects({ shop }) {
       return db.prepare(`SELECT id, revision, createdAt, updatedAt, summaryJson, manifestJson, reviewErrorJson FROM preform_projects
-        WHERE shop = ? AND (status != 'released' OR id IN (
+        WHERE shop = ? AND status != 'returned' AND (status != 'released' OR id IN (
           SELECT id FROM preform_projects WHERE shop = ? AND status = 'released' ORDER BY updatedAt DESC LIMIT 25
         )) ORDER BY status = 'released', updatedAt DESC`).all(shop, shop).map((row) => ({
           id: row.id, revision: row.revision, createdAt: row.createdAt, updatedAt: row.updatedAt, ...JSON.parse(row.summaryJson),
           reviewStatus: getPreformReviewStatus({ manifest: JSON.parse(row.manifestJson),
             reviewError: row.reviewErrorJson ? JSON.parse(row.reviewErrorJson) : null }),
         }));
+    },
+    returnPreformProjectToQueue({ shop, id, expectedRevision, userId }) {
+      return db.transaction(() => {
+        const project = read(shop, id);
+        if (!project) throw projectError('Saved build project not found.', 404);
+        if (project.revision !== Number(expectedRevision)) {
+          throw projectError('This saved build changed in another session. Refresh it before trying again.');
+        }
+        if (project.manifest.returnedToQueueAt) {
+          throw projectError('These parts have already been returned to Needs Printed. Prepare a new build from the queue.');
+        }
+        const ids = new Set([
+          ...getProjectQueueItemIds(project.manifest),
+          ...db.prepare('SELECT queueItemId FROM preform_project_items WHERE shop = ? AND projectId = ?')
+            .all(shop, id).map(row => row.queueItemId),
+        ].filter(value => Number.isSafeInteger(value) && value > 0));
+        const cards = [...ids].map(queueItemId => db.prepare('SELECT * FROM print_queue_items WHERE shop = ? AND id = ?')
+          .get(shop, queueItemId)).filter(row => row && !row.removedAt);
+        for (const card of cards) {
+          if (!['needs_printed', 'in_build'].includes(card.stageKey) || card.putAwayAt || card.completedAt) {
+            throw projectError('Some parts from this project have already progressed past In Build. Return only projects that have not been printed.');
+          }
+          const reservation = getReservation({ shop, id: card.id });
+          if (reservation && reservation.projectId !== id) {
+            throw projectError('Some parts are now saved in another build. Return them from that project instead.');
+          }
+        }
+        // Released cards no longer have reservations. A newer saved project
+        // can have reused one after a manual stage change; its ownership wins
+        // over this older manifest's historical source snapshot.
+        const rowId = db.prepare('SELECT rowid FROM preform_projects WHERE shop = ? AND id = ?').get(shop, id).rowid;
+        const cardIds = new Set(cards.map(card => card.id));
+        const newerProjects = db.prepare(`SELECT manifestJson FROM preform_projects
+          WHERE shop = ? AND id != ? AND status != 'returned' AND rowid > ?`).all(shop, id, rowId);
+        if (newerProjects.some(row => {
+          const manifest = JSON.parse(row.manifestJson);
+          return getProjectQueueItemIds(manifest).some(queueItemId => cardIds.has(queueItemId));
+        })) {
+          throw projectError('Some parts are now linked to a newer build. Return them from that project instead.');
+        }
+        const now = new Date().toISOString();
+        for (const card of cards) {
+          db.prepare(`UPDATE print_queue_items SET stageKey = 'needs_printed', updatedAt = ?, completedAt = NULL
+            WHERE shop = ? AND id = ?`).run(now, shop, card.id);
+        }
+        const manifest = { ...project.manifest, returnedToQueueAt: now,
+          returnedToQueueBy: userId == null ? null : String(userId),
+          returnedQueueItemIds: cards.map(card => card.id), exportFilePath: null };
+        const summary = { ...summarizeProject(manifest), reviewStatus: getPreformReviewStatus({ manifest, reviewError: project.reviewError }) };
+        db.prepare(`UPDATE preform_projects SET revision = revision + 1, manifestJson = ?, summaryJson = ?,
+          status = 'returned', updatedAt = ? WHERE shop = ? AND id = ?`)
+          .run(JSON.stringify(manifest), JSON.stringify(summary), now, shop, id);
+        db.prepare('DELETE FROM preform_project_items WHERE shop = ? AND projectId = ?').run(shop, id);
+        return { project: read(shop, id), returnedItemCount: cards.length,
+          returnedQuantity: cards.reduce((sum, card) => sum + Number(card.quantity), 0) };
+      })();
     },
     recordPreformProjectFailure({ shop, id, expectedRevision, operation, error }) {
       return db.transaction(() => {
@@ -135,6 +204,9 @@ function createPreformProjectStore(db) {
         const existing = read(shop, id);
         if (expectedRevision == null ? Boolean(existing) : !existing || existing.revision !== expectedRevision) {
           throw projectError('This saved build changed in another session. Refresh it before trying again.');
+        }
+        if (existing?.manifest.returnedToQueueAt) {
+          throw projectError('These parts were returned to Needs Printed. Prepare a new build from the queue.');
         }
         const now = new Date().toISOString();
         const revision = (existing?.revision || 0) + 1;

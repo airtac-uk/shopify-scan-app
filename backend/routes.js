@@ -63,7 +63,7 @@ const {
 } = require('./preformBuildService');
 const { preparePreformBuildFromQueueItems, updateSavedPreformProject, openDriveModelFileStreamForSku,
   sendPreformArtifact, isRemotePreformManifest, completePreformWorkerRequest } = require('./preformExecutionService');
-const { createPreformProjectRouter, serializePreformProject, savePreparedPreformProject } = require('./preformProjectRoutes');
+const { createPreformProjectRouter, serializePreformProject, prepareAndSavePreformProject } = require('./preformProjectRoutes');
 const { createPrintUploadRouter } = require('./printUploadRoutes');
 const {
   getShipmentRatesDetailed,
@@ -6405,11 +6405,10 @@ router.post('/api/print-queue/preform-build', async (req, res) => {
       shop: auth.shop,
       skus: orientationSkus,
     });
-    const buildResult = await preparePreformBuildFromQueueItems(needsPrintedItems, printQueueSettings, { shop: auth.shop });
-    const project = savePreparedPreformProject({
-      store: sessionsStore, shop: auth.shop, userId: auth.userId, items: needsPrintedItems, buildResult,
+    const { buildResult, project } = await prepareAndSavePreformProject({
+      store: sessionsStore, shop: auth.shop, userId: auth.userId, items: needsPrintedItems,
+      settings: printQueueSettings, service: { preparePreformBuildFromQueueItems, completePreformWorkerRequest },
     });
-    completePreformWorkerRequest(buildResult);
     buildResult.savedProject = project;
     const movedItemIds = [];
     const hasBuildIssues = Boolean(buildResult.hasBuildIssues)
