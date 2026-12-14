@@ -3,6 +3,8 @@ node_modules
 sessions.sqlite
 *.sqlite
 *.sqlite-*
+backend/db/*.db
+backend/db/*.db-*
 backend/tmp/
 backend/uploads/
 .DS_Store
