@@ -69,13 +69,15 @@ test('absent or unknown sync results ask for manual checking instead of claiming
   }
 });
 
-function routeFixture({ failSheet = false, failChat = false } = {}) {
+function routeFixture({ failSheet = false, failChat = false, syncFdm } = {}) {
   const source = fs.readFileSync(path.join(__dirname, '../routes.js'), 'utf8');
   const skuMap = new Map([
     ['A', { sku: 'A', type: 'SLS', rsq: 30 }],
     ['REWORK', { sku: 'REWORK', type: 'CNC', rework: 'Yes', rsq: 5 }],
+    ['FDM-PART', { sku: 'FDM-PART', type: 'FDM', title: 'FDM part', rsq: 50, location: 'F-1-2' }],
+    ['FDM-REWORK', { sku: 'FDM-REWORK', type: 'FDM', rework: 'Yes', rsq: 30 }],
   ]);
-  const created = [], sent = [], savedAwaiting = [];
+  const created = [], sent = [], savedAwaiting = [], fdmRequests = [];
   let handler;
   const normalizeSku = (value) => String(value || '').trim().toUpperCase();
   const context = vm.createContext({
@@ -115,6 +117,11 @@ function routeFixture({ failSheet = false, failChat = false } = {}) {
         created.push(...saved);
         return saved;
       },
+      syncFdmAwaitingPartsRequest: (args) => {
+        fdmRequests.push(args);
+        return syncFdm ? syncFdm(args) : { addedSkus: [], alreadyQueuedSkus: [], existingOrderSkus: [],
+          createdCount: 0, createdPartCount: 0 };
+      },
       upsertAwaitingPartsItems: (value) => { savedAwaiting.push(value); },
       getOrderTrackerByOrderId: () => null,
       saveOrderTrackerSnapshot() {},
@@ -124,7 +131,7 @@ function routeFixture({ failSheet = false, failChat = false } = {}) {
   vm.runInContext(source.slice(source.indexOf('function syncAwaitingPartsToPrintQueue('), source.indexOf('function normalizeTrackerOrderId(')), context);
   vm.runInContext(source.slice(source.indexOf("router.post('/api/awaiting-parts',"), source.indexOf("router.post('/api/awaiting-parts/mark-fulfilled',")), context);
   return {
-    created, sent, savedAwaiting,
+    created, sent, savedAwaiting, fdmRequests,
     async run(items) {
       let payload, status = 200;
       await handler({ body: { orderId: 'AT123', items }, cookies: { shop: 'shop-a', userId: 'Alex' } }, {
@@ -199,4 +206,57 @@ test('Chat failure does not undo the successful awaiting-parts or queue operatio
   assert.equal(response.payload.success, true);
   assert.equal(fixture.created.length, 1);
   assert.equal(fixture.savedAwaiting.length, 1);
+});
+
+test('FDM awaiting requests use the resolved order and exact flat quantities instead of catalog RSQ batches', async () => {
+  const fixture = routeFixture({ syncFdm: () => ({ addedSkus: ['FDM-PART', 'FDM-REWORK'],
+    alreadyQueuedSkus: [], existingOrderSkus: [], createdCount: 2, createdPartCount: 2 }) });
+  const response = await fixture.run([{ sku: 'FDM-PART', quantity: 3 }, { sku: 'FDM-REWORK', quantity: 2 }]);
+  assert.equal(response.status, 200);
+  assert.equal(fixture.created.length, 0, 'FDM bypasses the old SKU-global RSQ path');
+  assert.equal(fixture.fdmRequests.length, 1);
+  const request = fixture.fdmRequests[0];
+  assert.equal(request.shop, 'shop-a');
+  assert.equal(request.orderId, 'gid://shopify/Order/123');
+  assert.equal(request.orderNumber, 'AT123');
+  assert.equal(request.createdBy, 'Alex');
+  assert.deepEqual(JSON.parse(JSON.stringify(request.items)), [
+    { sku: 'FDM-PART', title: 'FDM part', quantity: 3, location: 'F-1-2', isRework: false },
+    { sku: 'FDM-REWORK', title: 'FDM-REWORK', quantity: 2, location: '', isRework: true },
+  ]);
+  assert.equal(response.payload.printQueueUpdate.createdCount, 2);
+  assert.match(fixture.sent[0].message, /FDM-PART x3 — Added to print list \(Needs Printed\) \(FDM\)/);
+});
+
+test('same-order lookahead coverage is reported as already requested when Awaiting Parts takes over', async () => {
+  const fixture = routeFixture({ syncFdm: () => ({ addedSkus: [], alreadyQueuedSkus: ['FDM-PART'],
+    existingOrderSkus: ['FDM-PART'], createdCount: 0, createdPartCount: 0 }) });
+  const response = await fixture.run([{ sku: 'FDM-PART', quantity: 3 }]);
+  assert.equal(response.payload.printQueueUpdate.createdCount, 0);
+  assert.equal(fixture.created.length, 0);
+  assert.match(fixture.sent[0].message, /FDM-PART x3 — Already requested for this order \(FDM\)/);
+  assert.doesNotMatch(fixture.sent[0].message, /Added to print list|Already on print list/);
+});
+
+test('a mixed SLS and FDM request preserves SLS batching and combines both queues’ fresh addition counts', async () => {
+  const fixture = routeFixture({ syncFdm: () => ({ addedSkus: ['FDM-PART'], alreadyQueuedSkus: [],
+    existingOrderSkus: [], createdCount: 1, createdPartCount: 1 }) });
+  const response = await fixture.run([{ sku: 'A', quantity: 2 }, { sku: 'FDM-PART', quantity: 3 }]);
+  assert.equal(response.payload.printQueueUpdate.createdCount, 2);
+  assert.equal(response.payload.printQueueUpdate.createdPartCount, 2);
+  assert.equal(response.payload.printQueueUpdate.queues.sls.createdCount, 1);
+  assert.equal(response.payload.printQueueUpdate.queues.fdm.createdCount, 1);
+  assert.equal(fixture.created[0].quantity, 30);
+  assert.equal(fixture.fdmRequests[0].items[0].quantity, 3);
+});
+
+test('clearing Awaiting Parts removes the order’s FDM request immediately without requiring the sheet', async () => {
+  const fixture = routeFixture({ failSheet: true });
+  const response = await fixture.run([]);
+  assert.equal(response.status, 200);
+  assert.equal(response.payload.success, true);
+  assert.equal(fixture.fdmRequests.length, 1);
+  assert.equal(fixture.fdmRequests[0].orderId, 'gid://shopify/Order/123');
+  assert.equal(fixture.fdmRequests[0].items.length, 0);
+  assert.equal(fixture.savedAwaiting[0].items.length, 0);
 });

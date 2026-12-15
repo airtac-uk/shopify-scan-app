@@ -37,12 +37,20 @@ function createFdmLookaheadStore(db, { createQueueItems, now = () => new Date() 
   );
   CREATE INDEX IF NOT EXISTS fdm_lookahead_active ON fdm_lookahead_demands(shop,active,sku);
   CREATE INDEX IF NOT EXISTS fdm_lookahead_card_allocations ON fdm_lookahead_allocations(shop,queueItemId);`);
+  if (!db.prepare('PRAGMA table_info(fdm_lookahead_demands)').all().some(column => column.name === 'requestedBy')) {
+    db.exec("ALTER TABLE fdm_lookahead_demands ADD COLUMN requestedBy TEXT NOT NULL DEFAULT ''");
+  }
+  if (!db.prepare('PRAGMA table_info(fdm_lookahead_cards)').all().some(column => column.name === 'orderId')) {
+    db.exec("ALTER TABLE fdm_lookahead_cards ADD COLUMN orderId TEXT NOT NULL DEFAULT ''");
+  }
   const timestamp = () => new Date(now()).toISOString();
   const rows = shop => db.prepare('SELECT * FROM fdm_lookahead_demands WHERE shop=? ORDER BY orderCreatedAt,orderId,sku').all(shop);
   const allocations = shop => db.prepare('SELECT * FROM fdm_lookahead_allocations WHERE shop=? ORDER BY createdAt,orderId,queueItemId,componentKey').all(shop);
   const ownedCards = shop => new Set(db.prepare('SELECT queueItemId FROM fdm_lookahead_cards WHERE shop=?').all(shop).map(row => row.queueItemId));
   function resources(shop) {
     const owned = ownedCards(shop);
+    const owners = new Map(db.prepare('SELECT queueItemId,orderId FROM fdm_lookahead_cards WHERE shop=?').all(shop)
+      .map(row => [row.queueItemId, row.orderId]));
     const cards = db.prepare(`SELECT * FROM print_queue_items WHERE shop=? AND queueKey='fdm' AND sourceType != 'custom'
       AND ((removedAt IS NULL AND putAwayAt IS NULL) OR id IN
         (SELECT queueItemId FROM fdm_lookahead_allocations WHERE shop=?)) ORDER BY createdAt,id`).all(shop, shop);
@@ -75,7 +83,7 @@ function createFdmLookaheadStore(db, { createQueueItems, now = () => new Date() 
         const modifiable = owned.has(card.id) && part.componentKey === 'root' && parts.length === 1
           && card.stageKey === 'needs_printed' && !card.removedAt && !card.putAwayAt && good === 0 && reserved === 0;
         result.set(resourceKey(card.id, part.componentKey), { ...part, card, capacity, good: Math.min(good, part.quantity),
-          reserved, manualPrinting, owned: owned.has(card.id), modifiable,
+          reserved, manualPrinting, owned: owned.has(card.id), requestOrderId: owners.get(card.id) || '', modifiable,
           reusable: !card.removedAt && !card.putAwayAt && ['needs_printed', 'in_build', 'complete'].includes(card.stageKey) });
       }
     }
@@ -94,7 +102,7 @@ function createFdmLookaheadStore(db, { createQueueItems, now = () => new Date() 
       if (!Number.isFinite(created.getTime())) throw fail('A valid order creation time is required.');
       const value = { orderId, sku, quantity, demandType, orderNumber: text(entry.orderNumber || orderId),
         title: text(entry.title || sku), location: text(entry.location), isRework: entry.isRework === true,
-        orderCreatedAt: created.toISOString() };
+        orderCreatedAt: created.toISOString(), requestedBy: text(entry.requestedBy) };
       const id = key(orderId, sku), previous = merged.get(id);
       if (!previous) merged.set(id, value);
       else if (previous.demandType === demandType) {
@@ -128,7 +136,9 @@ function createFdmLookaheadStore(db, { createQueueItems, now = () => new Date() 
       const canCloseRemainder = part.componentKey === 'root' && !part.card.removedAt && !part.card.putAwayAt
         && ['needs_printed', 'in_build'].includes(part.card.stageKey) && part.reserved === 0
         && part.good > 0 && part.capacity > part.good && total.active <= part.good && remainingAllowed === 0;
+      const demandType = part.requestOrderId ? demands.get(key(part.requestOrderId, part.sku))?.demandType || null : null;
       result[part.card.id] = { managed: true, lookahead: true, activeRequiredQuantity: total.active,
+        requestOrderId: part.requestOrderId || null, demandType,
         committedRequiredQuantity,
         remainingAllowed, excessQuantity: Math.max(0, available - remainingAllowed), redundant: total.active === 0,
         printedQuantity: part.good, canCloseRemainder };
@@ -143,7 +153,7 @@ function createFdmLookaheadStore(db, { createQueueItems, now = () => new Date() 
       orderCount: 0, requiredQuantity: 0, coveredQuantity: 0, queuedQuantity: 0, uncoveredQuantity: 0,
       addedQuantity: 0, removedQuantity: 0, createdCount: 0, historyScope: null, historyWarning: null, parts: [], ...summary };
   }
-  return {
+  const api = {
     reconcileFdmLookahead({ shop, demands, scannedAt, snapshotStartedAt, orderCount, createdBy = 'FDM lookahead',
       historyScope = null, historyWarning = null }) {
       const tenant = required(shop, 'shop'), at = new Date(scannedAt || timestamp()).toISOString();
@@ -156,17 +166,36 @@ function createFdmLookaheadStore(db, { createQueueItems, now = () => new Date() 
         if (oldState?.snapshotStartedAt && started < oldState.snapshotStartedAt) throw fail('A newer FDM demand snapshot has already been saved.', 'FDM_LOOKAHEAD_STALE', 409);
         db.prepare('UPDATE fdm_lookahead_demands SET active=0,inactiveAt=COALESCE(inactiveAt,?) WHERE shop=?').run(at, tenant);
         const saveDemand = db.prepare(`INSERT INTO fdm_lookahead_demands
-          (shop,orderId,sku,orderNumber,quantity,demandType,title,location,isRework,orderCreatedAt,active,firstSeenAt,lastSeenAt,inactiveAt)
-          VALUES (?,?,?,?,?,?,?,?,?,?,1,?,?,NULL) ON CONFLICT(shop,orderId,sku) DO UPDATE SET orderNumber=excluded.orderNumber,
+          (shop,orderId,sku,orderNumber,quantity,demandType,title,location,isRework,orderCreatedAt,active,firstSeenAt,lastSeenAt,inactiveAt,requestedBy)
+          VALUES (?,?,?,?,?,?,?,?,?,?,1,?,?,NULL,?) ON CONFLICT(shop,orderId,sku) DO UPDATE SET orderNumber=excluded.orderNumber,
           quantity=excluded.quantity,demandType=excluded.demandType,title=excluded.title,location=excluded.location,isRework=excluded.isRework,
-          orderCreatedAt=excluded.orderCreatedAt,active=1,lastSeenAt=excluded.lastSeenAt,inactiveAt=NULL`);
+          orderCreatedAt=excluded.orderCreatedAt,active=1,lastSeenAt=excluded.lastSeenAt,inactiveAt=NULL,
+          requestedBy=CASE WHEN excluded.requestedBy != '' THEN excluded.requestedBy ELSE fdm_lookahead_demands.requestedBy END`);
         for (const entry of normalized) saveDemand.run(tenant, entry.orderId, entry.sku, entry.orderNumber, entry.quantity,
-          entry.demandType, entry.title, entry.location, entry.isRework ? 1 : 0, entry.orderCreatedAt, at, at);
+          entry.demandType, entry.title, entry.location, entry.isRework ? 1 : 0, entry.orderCreatedAt, at, at, entry.requestedBy);
         const allDemands = new Map(rows(tenant).map(row => [key(row.orderId, row.sku), row]));
         const previous = allocations(tenant), resourceMap = resources(tenant), used = new Map(), covered = new Map(), next = new Map();
+        const previousCreation = new Map(previous.map(row => [JSON.stringify([row.orderId, row.sku, row.queueItemId, row.componentKey]), row.createdAt]));
         let addedQuantity = 0, removedQuantity = 0, createdCount = 0;
-        function assign(demand, resource, requested, createdAt = at) {
+        // Earlier versions grouped fresh orders into a single SKU target.
+        // Split only untouched targets; physical output and running work keep
+        // their existing links and immutable printer records.
+        for (const resource of resourceMap.values()) {
+          if (!resource.owned || resource.requestOrderId) continue;
+          const owners = [...new Set(previous.filter(row => row.queueItemId === resource.card.id).map(row => row.orderId))];
+          if (owners.length === 1) {
+            resource.requestOrderId = owners[0];
+            db.prepare('UPDATE fdm_lookahead_cards SET orderId=? WHERE shop=? AND queueItemId=?').run(owners[0], tenant, resource.card.id);
+          } else if (resource.modifiable) {
+            db.prepare('UPDATE print_queue_items SET removedAt=?,removedBy=?,updatedAt=? WHERE shop=? AND id=?')
+              .run(at, 'FDM requests split by order', at, tenant, resource.card.id);
+            removedQuantity += resource.capacity;
+            resource.capacity = 0; resource.modifiable = false; resource.card.removedAt = at;
+          }
+        }
+        function assign(demand, resource, requested, createdAt) {
           if (demand.sku !== resource.sku) return;
+          if (resource.requestOrderId && resource.requestOrderId !== demand.orderId) return;
           const rk = resourceKey(resource.card.id, resource.componentKey), dk = key(demand.orderId, demand.sku);
           const capacity = Math.max(0, resource.capacity - (used.get(rk) || 0));
           const remaining = demand.active ? Math.max(0, demand.quantity - (covered.get(dk) || 0)) : requested;
@@ -176,13 +205,12 @@ function createFdmLookaheadStore(db, { createQueueItems, now = () => new Date() 
           const existing = next.get(ak);
           next.set(ak, { orderId: demand.orderId, sku: demand.sku, queueItemId: resource.card.id,
             componentKey: resource.componentKey, quantity: (existing?.quantity || 0) + quantity,
-            createdAt: existing?.createdAt || createdAt });
+            createdAt: existing?.createdAt || previousCreation.get(ak) || createdAt || at });
           used.set(rk, (used.get(rk) || 0) + quantity);
           if (demand.active) covered.set(dk, (covered.get(dk) || 0) + quantity);
         }
-        // Retired orders consume only physically committed supply, not every
-        // unit of an old manual stock target. Its unprinted remainder can
-        // cover new orders without adding another batch alongside it.
+        // Retired orders retain only their physically committed units.
+        // Unprinted remainders never become supply for a different order.
         const retiredUsed = new Map();
         for (const allocation of previous) {
           const demand = allDemands.get(key(allocation.orderId, allocation.sku));
@@ -195,50 +223,68 @@ function createFdmLookaheadStore(db, { createQueueItems, now = () => new Date() 
             retiredUsed.set(rk, (retiredUsed.get(rk) || 0) + (used.get(rk) || 0) - before);
           }
         }
+        // Several cards can belong to the same order after quantity changes.
+        // Count all of that order's physical work before retaining its
+        // unprinted targets; otherwise a decrease/re-increase could print
+        // again while completed or reserved units sit on a second card.
+        for (const entry of normalized) {
+          const demand = allDemands.get(key(entry.orderId, entry.sku));
+          for (const resource of resourceMap.values()) {
+            if (resource.requestOrderId === entry.orderId && resource.sku === entry.sku) {
+              assign(demand, resource, Math.min(resource.capacity, resource.good + resource.reserved));
+            }
+          }
+        }
         for (const allocation of previous) {
           const demand = allDemands.get(key(allocation.orderId, allocation.sku));
           const resource = resourceMap.get(resourceKey(allocation.queueItemId, allocation.componentKey));
           if (demand?.active && resource) assign(demand, resource, allocation.quantity, allocation.createdAt);
         }
+        // A quantity can fall and rise again while the same order's work is
+        // printing or already complete. Restore its own assigned capacity
+        // before requesting a delta, so its existing output is counted once.
         for (const entry of normalized) {
           const demand = allDemands.get(key(entry.orderId, entry.sku));
           for (const resource of resourceMap.values()) {
-            if (resource.sku === demand.sku && resource.reusable) assign(demand, resource, demand.quantity);
+            if (resource.requestOrderId === entry.orderId && resource.sku === entry.sku) assign(demand, resource, entry.quantity);
           }
         }
+        // FDM is made to order. Preserve this order's existing assignments,
+        // but never adopt unrelated catalogue batches, old output or another
+        // order's committed parts as stock. Only the same order's untouched
+        // card may grow when its required quantity increases.
         const gaps = new Map();
         for (const entry of normalized) {
           const missing = entry.quantity - (covered.get(key(entry.orderId, entry.sku)) || 0);
           if (missing) {
-            const group = gaps.get(entry.sku) || { quantity: 0, entries: [] };
-            group.quantity += missing; group.entries.push({ ...entry, missing }); gaps.set(entry.sku, group);
+            gaps.set(key(entry.orderId, entry.sku), { ...entry, missing });
           }
         }
-        for (const [sku, group] of gaps) {
-          let resource = [...resourceMap.values()].find(part => part.sku === sku && part.modifiable);
+        for (const entry of gaps.values()) {
+          const { sku, missing } = entry;
+          let resource = [...resourceMap.values()].find(part => part.sku === sku && part.modifiable && part.requestOrderId === entry.orderId);
           if (resource) {
-            resource.capacity += group.quantity;
+            resource.capacity += missing;
             db.prepare('UPDATE print_queue_items SET quantity=?,updatedAt=? WHERE shop=? AND id=?')
               .run(resource.capacity, at, tenant, resource.card.id);
             resource.card.quantity = resource.capacity;
           } else {
-            const first = group.entries[0];
             const created = createQueueItems({ shop: tenant, createdBy, items: [{ queueKey: 'fdm', sourceType: 'catalog',
-              sku, rootSku: sku, title: first.title || sku, typeRaw: 'FDM', quantity: group.quantity,
-              location: first.location || '', isRework: first.isRework, childItems: [], stageKey: 'needs_printed', notes: notes(group.entries) }] });
+              sku, rootSku: sku, title: entry.title || sku, typeRaw: 'FDM', quantity: missing,
+              location: entry.location || '', isRework: entry.isRework, childItems: [], stageKey: 'needs_printed', notes: notes([{ ...entry, quantity: missing }]) }] });
             if (!Array.isArray(created) || created.length !== 1 || !whole(Number(created[0]?.id))) throw fail('The FDM lookahead card could not be created.', 'FDM_LOOKAHEAD_CREATE_FAILED', 500);
             const id = Number(created[0].id), card = db.prepare('SELECT * FROM print_queue_items WHERE shop=? AND id=?').get(tenant, id);
-            if (!card || card.queueKey !== 'fdm' || upper(card.sku) !== sku || Number(card.quantity) !== group.quantity
+            if (!card || card.queueKey !== 'fdm' || upper(card.sku) !== sku || Number(card.quantity) !== missing
               || card.sourceType === 'custom' || card.stageKey !== 'needs_printed' || parse(card.childItemsJson).length) {
               throw fail('The created FDM lookahead card does not match its demand.', 'FDM_LOOKAHEAD_CREATE_FAILED', 500);
             }
-            db.prepare('INSERT INTO fdm_lookahead_cards(shop,queueItemId,sku,createdAt) VALUES(?,?,?,?)').run(tenant, id, sku, at);
-            resource = { sku, card, componentKey: 'root', quantity: group.quantity, capacity: group.quantity, good: 0,
-              reserved: 0, owned: true, modifiable: true, reusable: true };
+            db.prepare('INSERT INTO fdm_lookahead_cards(shop,queueItemId,sku,createdAt,orderId) VALUES(?,?,?,?,?)').run(tenant, id, sku, at, entry.orderId);
+            resource = { sku, card, componentKey: 'root', quantity: missing, capacity: missing, good: 0,
+              reserved: 0, owned: true, requestOrderId: entry.orderId, modifiable: true, reusable: true };
             resourceMap.set(resourceKey(id, 'root'), resource); createdCount++;
           }
-          addedQuantity += group.quantity;
-          for (const entry of group.entries) assign(allDemands.get(key(entry.orderId, entry.sku)), resource, entry.missing);
+          addedQuantity += missing;
+          assign(allDemands.get(key(entry.orderId, entry.sku)), resource, missing);
         }
         for (const resource of resourceMap.values()) {
           if (!resource.modifiable) continue;
@@ -297,6 +343,8 @@ function createFdmLookaheadStore(db, { createQueueItems, now = () => new Date() 
         }
         for (const part of parts.values()) part.coveredQuantity = part.requiredQuantity - part.queuedQuantity;
         const summary = { orderCount: orderCount ?? new Set(normalized.map(row => row.orderId)).size,
+          unpickedOrderCount: new Set(normalized.filter(row => row.demandType === 'unpicked').map(row => row.orderId)).size,
+          awaitingOrderCount: new Set(normalized.filter(row => row.demandType === 'awaiting').map(row => row.orderId)).size,
           requiredQuantity: normalized.reduce((sum, row) => sum + row.quantity, 0),
           queuedQuantity: [...parts.values()].reduce((sum, row) => sum + row.queuedQuantity, 0),
           coveredQuantity: [...parts.values()].reduce((sum, row) => sum + row.coveredQuantity, 0), uncoveredQuantity: 0,
@@ -310,6 +358,63 @@ function createFdmLookaheadStore(db, { createQueueItems, now = () => new Date() 
       }).immediate();
     },
     getFdmLookaheadStatus({ shop }) { return status(required(shop, 'shop')); },
+    syncFdmAwaitingPartsRequest({ shop, orderId, orderNumber, items, createdBy = '', createdAt }) {
+      const tenant = required(shop, 'shop'), order = required(orderId, 'order ID');
+      if (!Array.isArray(items)) throw fail('A complete awaiting-parts selection is required.');
+      return db.transaction(() => {
+        const previousStatus = status(tenant), existing = rows(tenant), resourceMap = resources(tenant);
+        // Advance the snapshot boundary even within the same millisecond, so
+        // an in-flight Shopify scan cannot overwrite this operator action.
+        const boundary = Math.max(new Date(now()).getTime(), (Date.parse(previousStatus.snapshotStartedAt) || 0) + 1);
+        const at = new Date(boundary).toISOString();
+        const oldOrder = existing.find(row => row.orderId === order);
+        const selected = demandInput(items.map(item => ({ ...item, orderId: order, orderNumber: orderNumber || oldOrder?.orderNumber || order,
+          createdAt: oldOrder?.orderCreatedAt || createdAt || at, demandType: 'awaiting', requestedBy: createdBy })), at);
+        const priorCoverage = new Map();
+        for (const allocation of allocations(tenant).filter(row => row.orderId === order)) {
+          const resource = resourceMap.get(resourceKey(allocation.queueItemId, allocation.componentKey));
+          if (!resource) continue;
+          const quantity = Math.min(allocation.quantity, resource.capacity);
+          priorCoverage.set(allocation.sku, (priorCoverage.get(allocation.sku) || 0) + quantity);
+        }
+        for (const part of selected) {
+          const physical = [...resourceMap.values()].filter(resource => resource.requestOrderId === order && resource.sku === part.sku)
+            .reduce((sum, resource) => sum + Math.min(resource.capacity, resource.good + resource.reserved), 0);
+          priorCoverage.set(part.sku, Math.max(priorCoverage.get(part.sku) || 0, physical));
+        }
+        const other = existing.filter(row => row.active && row.orderId !== order).map(row => ({ ...row, createdAt: row.orderCreatedAt }));
+        api.reconcileFdmLookahead({ shop: tenant, demands: [...other, ...selected], scannedAt: at,
+          snapshotStartedAt: at, createdBy, historyScope: previousStatus.historyScope, historyWarning: previousStatus.historyWarning });
+        // This is an immediate update for one order, not a full Shopify scan.
+        // Frequent operator requests must not keep resetting its cooldown.
+        db.prepare('UPDATE fdm_lookahead_state SET lastScannedAt=? WHERE shop=?').run(previousStatus.lastScannedAt, tenant);
+        const addedSkus = [], alreadyQueuedSkus = [], existingOrderSkus = [], addedQuantityBySku = {};
+        for (const part of selected) {
+          const previous = priorCoverage.get(part.sku) || 0;
+          const added = Math.max(0, part.quantity - previous);
+          if (previous) existingOrderSkus.push(part.sku);
+          if (added) { addedSkus.push(part.sku); addedQuantityBySku[part.sku] = added; }
+          else alreadyQueuedSkus.push(part.sku);
+        }
+        const createdCount = db.prepare('SELECT COUNT(*) AS count FROM fdm_lookahead_cards WHERE shop=? AND orderId=? AND createdAt=?')
+          .get(tenant, order, at).count;
+        return { addedSkus, alreadyQueuedSkus, existingOrderSkus, addedQuantityBySku,
+          createdCount, createdPartCount: createdCount };
+      }).immediate();
+    },
+    getFdmPrintRequestSources({ shop }) {
+      const tenant = required(shop, 'shop'), result = {};
+      const demands = new Map(rows(tenant).map(row => [key(row.orderId, row.sku), row]));
+      for (const allocation of allocations(tenant)) {
+        const demand = demands.get(key(allocation.orderId, allocation.sku));
+        if (!demand) continue;
+        (result[allocation.queueItemId] ||= []).push({ type: demand.demandType, orderId: demand.orderId,
+          orderNumber: demand.orderNumber, sku: demand.sku, componentKey: allocation.componentKey,
+          quantity: allocation.quantity, active: Boolean(demand.active),
+          requestedBy: demand.requestedBy || '', createdAt: allocation.createdAt, orderCreatedAt: demand.orderCreatedAt });
+      }
+      return result;
+    },
     recordFdmLookaheadFailure({ shop, error: message }) {
       const tenant = required(shop, 'shop'), at = timestamp();
       const safeMessage = text(message || 'The FDM lookahead scan could not be completed.', 500)
@@ -390,6 +495,7 @@ function createFdmLookaheadStore(db, { createQueueItems, now = () => new Date() 
       }).immediate();
     },
   };
+  return api;
 }
 
 module.exports = { createFdmLookaheadStore };

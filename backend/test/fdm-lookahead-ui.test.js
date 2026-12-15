@@ -136,7 +136,8 @@ test('both FDM pages load the compact lookahead controls without adding controls
     const html = fs.readFileSync(path.join(__dirname, '../../frontend/public', file), 'utf8');
     assert.match(html, /id="fdmLookaheadPanel"/);
     assert.match(html, /fdm-lookahead\.js/);
-    assert.match(html, /Shelf stock counts are not deducted/);
+    assert.match(html, /Print fresh for each order/);
+    assert.match(html, /Awaiting Parts reuses that order’s print request, so it is not queued twice/);
   }
   const sls = fs.readFileSync(path.join(__dirname, '../../frontend/public/print_queue.html'), 'utf8');
   assert.doesNotMatch(sls, /fdmLookaheadPanel|fdm-lookahead\.js/);

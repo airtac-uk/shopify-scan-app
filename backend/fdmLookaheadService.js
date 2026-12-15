@@ -259,7 +259,7 @@ function awaitingDemands(value) {
       const key = JSON.stringify([orderId, sku]), entry = demands.get(key) || { orderId,
         orderNumber: clean(order.orderNumber || orderId), createdAt: clean(order.createdAt || row.oldestOpenAt),
         sku, title: clean(row.title || sku), quantity: 0, location: clean(row.location), isRework: row.isRework === true,
-        demandType: 'awaiting' };
+        demandType: 'awaiting', requestedBy: clean(order.reportedBy || row.reportedBy) };
       entry.quantity += quantity;
       if (!whole(entry.quantity)) throw fail('Awaiting-parts quantities are too large.', 'FDM_LOOKAHEAD_INCOMPLETE');
       demands.set(key, entry);
@@ -277,9 +277,13 @@ function createFdmLookaheadService({ store, fetchOrders, fetchSheet, getTrackers
   const timestamp = () => new Date(now()).toISOString();
   function getStatus({ shop }) {
     const persisted = typeof store.getFdmLookaheadStatus === 'function' ? store.getFdmLookaheadStatus({ shop }) : null;
+    const memory = statuses.get(clean(shop)) || {};
+    const newerLocalRequest = persisted?.snapshotStartedAt
+      && (!memory.snapshotStartedAt || persisted.snapshotStartedAt > memory.snapshotStartedAt);
     return { error: null, ...(persisted || {}), state: persisted?.state || (persisted?.error ? 'error' : 'idle'),
       lastSuccessAt: persisted?.lastSuccessAt || persisted?.scannedAt || persisted?.lastScannedAt || null,
-      ...(statuses.get(clean(shop)) || {}) };
+      ...memory, ...(newerLocalRequest ? { ...persisted, state: persisted?.error ? 'error' : 'idle',
+        lastSuccessAt: persisted.lastScannedAt } : {}) };
   }
   function refresh({ shop, userId = '', force = false } = {}) {
     const tenant = clean(shop);
@@ -322,6 +326,14 @@ function createFdmLookaheadService({ store, fetchOrders, fetchSheet, getTrackers
           historyScope: snapshot.historyScope || null, historyWarning: snapshot.historyWarning || '' };
         statuses.set(tenant, status); return status;
       } catch (error) {
+        // Awaiting Parts can atomically advance the demand snapshot while
+        // Shopify is loading. That is a successful newer operator update,
+        // not a failed refresh or permission to restore the older demand.
+        if (error?.code === 'FDM_LOOKAHEAD_STALE' && typeof store.getFdmLookaheadStatus === 'function') {
+          const latest = await store.getFdmLookaheadStatus({ shop: tenant });
+          const status = { ...latest, state: latest.error ? 'error' : 'idle', lastSuccessAt: latest.lastScannedAt };
+          statuses.set(tenant, status); return status;
+        }
         const message = 'FDM lookahead could not refresh. Previous queued work is unchanged.';
         const errorCode = /^FDM_LOOKAHEAD_[A-Z_]+$/.test(error?.code || '') ? error.code : 'FDM_LOOKAHEAD_REFRESH_FAILED';
         if (typeof store.recordFdmLookaheadFailure === 'function') {

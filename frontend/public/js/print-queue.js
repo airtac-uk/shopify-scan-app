@@ -1236,6 +1236,27 @@ function isLookaheadManagedFdmTarget(item) {
   return PRINT_QUEUE_KEY === 'fdm' && item?.fdmLookahead?.managed === true;
 }
 
+function renderFdmRequestSources(item) {
+  if (PRINT_QUEUE_KEY !== 'fdm') return '';
+  const sources = (Array.isArray(item.fdmRequestSources) ? item.fdmRequestSources : [])
+    .filter(source => ['unpicked', 'awaiting'].includes(source?.type)
+      && String(source.orderNumber || source.orderId || '').trim()
+      && Number.isSafeInteger(Number(source.quantity)) && Number(source.quantity) > 0)
+    .sort((left, right) => Number(left.active === false) - Number(right.active === false)
+      || Number(left.type !== 'awaiting') - Number(right.type !== 'awaiting'));
+  if (!sources.length) {
+    const label = item.sourceType === 'custom' ? 'Uploaded prototype'
+      : item.fdmLookahead?.lookahead === true ? 'Order request' : 'Catalogue request';
+    return `<div class="fdm-request-sources"><p><strong>Source:</strong> ${label}${item.createdBy ? ` · Requested by ${escapeHtml(item.createdBy)}` : ''}</p></div>`;
+  }
+  return `<div class="fdm-request-sources"><p><strong>Requested for</strong></p><ul>${sources.map(source => {
+    const order = String(source.orderNumber || source.orderId).trim();
+    const part = String(source.sku || '').trim();
+    const showPart = part && (part !== String(item.sku || '').trim() || item.childItems?.length > 0);
+    return `<li${source.active === false ? ' class="fdm-request-sources__previous"' : ''}><strong>${escapeHtml(order)}</strong> ×${Number(source.quantity)}${showPart ? ` · ${escapeHtml(part)}` : ''}<span>${source.type === 'awaiting' ? 'Awaiting parts' : 'Unpicked order'}${source.active === false ? ' · Previous request' : ''}${source.requestedBy ? ` · Requested by ${escapeHtml(source.requestedBy)}` : ''}</span></li>`;
+  }).join('')}</ul></div>`;
+}
+
 function renderFdmLookaheadCard(item) {
   if (PRINT_QUEUE_KEY !== 'fdm' || item.fdmLookahead?.lookahead !== true) return '';
   const lookahead = item.fdmLookahead;
@@ -1493,6 +1514,7 @@ function renderQueueCard(item) {
         ${parentMeta}
       </div>
       ${childRows}
+      ${renderFdmRequestSources(item)}
       ${renderFdmQueueProgress(item)}
       ${renderFdmLookaheadCard(item)}
       ${item.savedBuild ? `<p class="print-build-reservation"><a href="/print_build.html?project=${encodeURIComponent(item.savedBuild.projectId)}">${item.savedBuild.approved ? 'Builds approved — move through the queue' : 'Saved in a build — review or top up'}</a></p>` : ''}

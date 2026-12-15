@@ -41,34 +41,54 @@ function fixture(t) {
       VALUES (?,?,?,?,?,?,?)`).run(shop, runId, id, componentKey, sku, reserved || good, good);
     if (reserved) db.prepare("UPDATE print_queue_items SET stageKey='in_build' WHERE id=?").run(id);
   };
-  return { db, store, dispatch, demand, scan, active, card, credit,
+  const orderCard = (orderId, sku = 'A') => db.prepare(`SELECT q.* FROM print_queue_items q
+    JOIN fdm_lookahead_cards c ON c.shop=q.shop AND c.queueItemId=q.id
+    WHERE c.shop=? AND c.orderId=? AND c.sku=? AND q.removedAt IS NULL AND q.putAwayAt IS NULL ORDER BY q.id DESC`).get(shop, orderId, sku);
+  const legacyLinks = (id, { owned = false } = {}) => {
+    const previous = db.prepare('SELECT queueItemId FROM fdm_lookahead_cards WHERE shop=?').all(shop);
+    db.prepare('UPDATE fdm_lookahead_allocations SET queueItemId=? WHERE shop=?').run(id, shop);
+    for (const row of previous) {
+      if (row.queueItemId === id) continue;
+      db.prepare('DELETE FROM fdm_lookahead_cards WHERE shop=? AND queueItemId=?').run(shop, row.queueItemId);
+      db.prepare('DELETE FROM print_queue_items WHERE shop=? AND id=?').run(shop, row.queueItemId);
+    }
+    if (owned) db.prepare('INSERT OR REPLACE INTO fdm_lookahead_cards(shop,queueItemId,sku,createdAt,orderId) VALUES(?,?,?,?,?)')
+      .run(shop, id, 'A', new Date(clock).toISOString(), '');
+  };
+  return { db, store, dispatch, demand, scan, active, card, credit, orderCard, legacyLinks,
+    tick: (milliseconds = 1) => { clock += milliseconds; return new Date(clock).toISOString(); },
     row: id => db.prepare('SELECT * FROM print_queue_items WHERE id=?').get(id),
     failCreate: () => { throwCreate = true; } };
 }
 
-test('lookahead creates exact flat demand quantities rather than RSQ batches and repeated scans do not duplicate them', t => {
+test('lookahead creates a fresh exact flat card per order and SKU, with stable cards across repeated scans and restart', t => {
   const f = fixture(t), demands = [f.demand('one', 'A', 2), f.demand('two', 'A', 3)];
   const first = f.scan(demands);
   assert.equal(first.requiredQuantity, 5); assert.equal(first.queuedQuantity, 5); assert.equal(first.coveredQuantity, 0);
-  assert.equal(first.addedQuantity, 5); assert.equal(first.createdCount, 1);
-  assert.equal(f.active().length, 1); assert.equal(f.active()[0].quantity, 5);
-  assert.equal(f.active()[0].sourceType, 'catalog'); assert.equal(f.active()[0].childItemsJson, '[]');
+  assert.equal(first.addedQuantity, 5); assert.equal(first.createdCount, 2);
+  assert.equal(f.active().length, 2); assert.equal(f.orderCard('one').quantity, 2); assert.equal(f.orderCard('two').quantity, 3);
+  assert.notEqual(f.orderCard('one').id, f.orderCard('two').id);
+  assert.ok(f.active().every(row => row.sourceType === 'catalog' && row.childItemsJson === '[]'));
+  const cards = f.active();
   const again = f.scan(demands);
-  assert.equal(again.addedQuantity, 0); assert.equal(again.queuedQuantity, 5); assert.equal(f.active().length, 1);
+  assert.equal(again.addedQuantity, 0); assert.equal(again.queuedQuantity, 5); assert.deepEqual(f.active(), cards);
   const restored = createFdmLookaheadStore(f.db, { createQueueItems() { throw new Error('Must not recreate'); } });
   assert.equal(restored.reconcileFdmLookahead({ shop, demands }).addedQuantity, 0);
 });
 
-test('existing queued, printing and completed root/sub-SKU capacity is used once without changing manual cards', t => {
+test('unrelated queued, printing and completed root/sub-SKU work never substitutes for a fresh order request', t => {
   const f = fixture(t);
   const manual = f.card('PARENT', 2, { childItems: [{ sku: 'A', quantity: 4 }], notes: 'operator stock batch' });
   f.credit(manual, { componentKey: 'child:0:A', reserved: 2 });
   const before = f.row(manual);
   const result = f.scan([f.demand('one', 'A', 6)]);
-  assert.equal(result.coveredQuantity, 4); assert.equal(result.queuedQuantity, 2); assert.equal(result.addedQuantity, 2);
+  assert.equal(result.coveredQuantity, 0); assert.equal(result.queuedQuantity, 6); assert.equal(result.addedQuantity, 6);
   assert.deepEqual(f.row(manual), before);
-  assert.equal(f.active().length, 2); assert.equal(f.active()[1].quantity, 2);
+  assert.equal(f.active().length, 2); assert.equal(f.orderCard('one').quantity, 6);
   assert.equal(f.scan([f.demand('one', 'A', 6)]).addedQuantity, 0);
+  const completed = f.card('A', 20, { stageKey: 'complete' });
+  assert.equal(f.scan([f.demand('one', 'A', 6), f.demand('two', 'A', 3)]).addedQuantity, 3);
+  assert.equal(f.orderCard('two').quantity, 3); assert.equal(f.row(completed).quantity, 20);
 });
 
 test('prototype uploads never cover catalogue order demand', t => {
@@ -87,8 +107,9 @@ test('confirmed output remains tied to the same order after put-away and cannot 
   assert.notEqual(f.active()[0].id, id);
 });
 
-test('manual batch capacity linked before put-away remains durable, but unused shelf stock is not assumed', t => {
+test('legacy manual batch links remain durable for that same order after put-away, without assuming spare shelf stock', t => {
   const f = fixture(t), id = f.card('A', 10, { stageKey: 'complete' });
+  f.scan(); f.legacyLinks(id);
   assert.equal(f.scan().coveredQuantity, 2);
   f.db.prepare("UPDATE print_queue_items SET putAwayAt='2026-12-15T08:00:01Z' WHERE id=?").run(id);
   assert.equal(f.scan().addedQuantity, 0);
@@ -111,16 +132,18 @@ test('cancelled demand cannot dispatch unprinted leftovers from a protected part
   assert.deepEqual(f.row(id), before, 'printing/history card must not be resized or removed');
   assert.deepEqual(f.store.getFdmLookaheadQueueAllowance({ shop, id }), {
     managed: true, lookahead: true, activeRequiredQuantity: 0, committedRequiredQuantity: 2, remainingAllowed: 0, excessQuantity: 3, redundant: true,
-    printedQuantity: 2, canCloseRemainder: true });
+    printedQuantity: 2, canCloseRemainder: true, requestOrderId: 'order-1', demandType: 'unpicked' });
 });
 
-test('decreased demand on a partially printed card caps dispatch and new demand can reuse the unprinted remainder', t => {
+test('decreased demand caps a partial card and a different order gets fresh work instead of its unprinted remainder', t => {
   const f = fixture(t); f.scan([f.demand('one', 'A', 5)]); const id = f.active()[0].id;
   f.credit(id, { good: 2 }); f.db.prepare("UPDATE print_queue_items SET stageKey='in_build' WHERE id=?").run(id);
   f.scan([f.demand('one', 'A', 2)]);
   assert.equal(f.row(id).quantity, 5); assert.equal(f.store.getFdmLookaheadQueueAllowance({ shop, id }).remainingAllowed, 0);
   const result = f.scan([f.demand('one', 'A', 2), f.demand('two', 'A', 3)]);
-  assert.equal(result.addedQuantity, 0); assert.equal(f.store.getFdmLookaheadQueueAllowance({ shop, id }).remainingAllowed, 3);
+  assert.equal(result.addedQuantity, 3); assert.equal(f.store.getFdmLookaheadQueueAllowance({ shop, id }).remainingAllowed, 0);
+  assert.equal(f.orderCard('two').quantity, 3); assert.notEqual(f.orderCard('two').id, id);
+  assert.equal(f.store.getFdmLookaheadQueueAllowance({ shop, id: f.orderCard('two').id }).remainingAllowed, 3);
 });
 
 test('active printer reservations are never resized or removed by cancelled order reconciliation', t => {
@@ -204,10 +227,15 @@ test('historically consumed parts cannot be reused to close a different active o
   f.credit(id, { good: 2 }); f.db.prepare("UPDATE print_queue_items SET stageKey='in_build' WHERE id=?").run(id);
   f.scan([f.demand('one', 'A', 2), f.demand('two', 'A', 2)]);
   f.scan([f.demand('two', 'A', 2)]);
-  const allowed = f.store.getFdmLookaheadQueueAllowance({ shop, id });
-  assert.equal(allowed.activeRequiredQuantity, 2); assert.equal(allowed.printedQuantity, 2);
+  const secondId = f.orderCard('two').id;
+  assert.notEqual(secondId, id);
+  const historical = f.store.getFdmLookaheadQueueAllowance({ shop, id });
+  assert.equal(historical.activeRequiredQuantity, 0); assert.equal(historical.printedQuantity, 2);
+  assert.equal(historical.remainingAllowed, 0); assert.equal(historical.canCloseRemainder, true);
+  const allowed = f.store.getFdmLookaheadQueueAllowance({ shop, id: secondId });
+  assert.equal(allowed.activeRequiredQuantity, 2); assert.equal(allowed.printedQuantity, 0);
   assert.equal(allowed.remainingAllowed, 2); assert.equal(allowed.canCloseRemainder, false);
-  assert.throws(() => f.store.closeFdmLookaheadRemainder({ shop, id, userId: 'Operator' }), { code: 'FDM_LOOKAHEAD_REMAINDER_BLOCKED' });
+  assert.throws(() => f.store.closeFdmLookaheadRemainder({ shop, id: secondId, userId: 'Operator' }), { code: 'FDM_LOOKAHEAD_REMAINDER_BLOCKED' });
 });
 
 test('a failed target update rolls back the explicit remainder audit too', t => {
@@ -223,39 +251,46 @@ test('final start commitment includes consumed printed history but excludes canc
   const f = fixture(t); f.scan([f.demand('one', 'A', 5)]); const id = f.active()[0].id;
   f.credit(id, { good: 2 }); f.db.prepare("UPDATE print_queue_items SET stageKey='in_build' WHERE id=?").run(id);
   f.scan([f.demand('one', 'A', 2), f.demand('two', 'A', 2)]); f.scan([f.demand('two', 'A', 2)]);
-  f.credit(id, { reserved: 2 });
-  let allowance = f.store.getFdmLookaheadQueueAllowance({ shop, id });
-  assert.equal(allowance.activeRequiredQuantity, 2); assert.equal(allowance.committedRequiredQuantity, 4);
-  f.scan([]); allowance = f.store.getFdmLookaheadQueueAllowance({ shop, id });
-  assert.equal(allowance.activeRequiredQuantity, 0); assert.equal(allowance.committedRequiredQuantity, 2);
+  const secondId = f.orderCard('two').id; f.credit(secondId, { reserved: 2 });
+  const history = f.store.getFdmLookaheadQueueAllowance({ shop, id });
+  assert.equal(history.activeRequiredQuantity, 0); assert.equal(history.committedRequiredQuantity, 2);
+  let allowance = f.store.getFdmLookaheadQueueAllowance({ shop, id: secondId });
+  assert.equal(allowance.activeRequiredQuantity, 2); assert.equal(allowance.committedRequiredQuantity, 2);
+  f.scan([]); allowance = f.store.getFdmLookaheadQueueAllowance({ shop, id: secondId });
+  assert.equal(allowance.activeRequiredQuantity, 0); assert.equal(allowance.committedRequiredQuantity, 0);
+  assert.equal(f.store.getFdmLookaheadQueueAllowance({ shop, id }).committedRequiredQuantity, 2);
   const other = fixture(t); other.scan([other.demand('one', 'B', 4)]); const b = other.active()[0].id;
   other.credit(b, { reserved: 4, sku: 'B' }); other.scan([]);
   const fullyReserved = other.store.getFdmLookaheadQueueAllowance({ shop, id: b });
   assert.equal(fullyReserved.excessQuantity, 0); assert.equal(fullyReserved.committedRequiredQuantity, 0);
 });
 
-test('retired demand releases unprinted manual stock capacity instead of duplicating it in a new forecast batch', t => {
+test('retiring one order never donates its unprinted work or a manual batch to the next order', t => {
   const f = fixture(t), id = f.card('A', 10);
-  assert.equal(f.scan([f.demand('old', 'A', 10)]).addedQuantity, 0);
+  assert.equal(f.scan([f.demand('old', 'A', 10)]).addedQuantity, 10);
+  const oldId = f.orderCard('old').id;
   const result = f.scan([f.demand('new', 'A', 10)]);
-  assert.equal(result.addedQuantity, 0); assert.equal(result.coveredQuantity, 10);
-  assert.equal(f.active().length, 1); assert.equal(f.active()[0].id, id); assert.equal(f.row(id).quantity, 10);
+  assert.equal(result.addedQuantity, 10); assert.equal(result.coveredQuantity, 0); assert.equal(result.queuedQuantity, 10);
+  assert.equal(f.active().length, 2); assert.ok(f.row(oldId).removedAt); assert.equal(f.row(id).quantity, 10);
+  assert.notEqual(f.orderCard('new').id, oldId); assert.notEqual(f.orderCard('new').id, id);
 });
 
-test('all retired orders share a single physical-commitment budget, leaving only the real printed units consumed', t => {
+test('legacy shared history retains a single physical commitment budget while a new order gets fresh work', t => {
   const f = fixture(t), id = f.card('A', 10);
   f.scan([f.demand('old-one', 'A', 2), f.demand('old-two', 'A', 2)]);
+  f.legacyLinks(id);
   f.credit(id, { good: 2 });
   const result = f.scan([f.demand('new', 'A', 8)]);
-  assert.equal(result.addedQuantity, 0); assert.equal(f.active().length, 1);
+  assert.equal(result.addedQuantity, 8); assert.equal(f.active().length, 2);
   const old = f.db.prepare("SELECT SUM(quantity) AS quantity FROM fdm_lookahead_allocations WHERE orderId LIKE 'old-%'").get();
   assert.equal(old.quantity, 2);
-  assert.equal(f.db.prepare("SELECT quantity FROM fdm_lookahead_allocations WHERE orderId='new'").get().quantity, 8);
+  const next = f.db.prepare("SELECT quantity,queueItemId FROM fdm_lookahead_allocations WHERE orderId='new'").get();
+  assert.equal(next.quantity, 8); assert.notEqual(next.queueItemId, id);
 });
 
 test('removing a partially printed target retains only actual goods and recreates only its uncovered shortage', t => {
-  const f = fixture(t), id = f.card('A', 10);
-  f.scan([f.demand('one', 'A', 10)]); f.credit(id, { good: 2 });
+  const f = fixture(t); f.scan([f.demand('one', 'A', 10)]); const id = f.orderCard('one').id;
+  f.credit(id, { good: 2 });
   f.db.prepare("UPDATE print_queue_items SET removedAt='2026-12-15T08:01:00Z' WHERE id=?").run(id);
   const result = f.scan([f.demand('one', 'A', 10)]);
   assert.equal(result.addedQuantity, 8); assert.equal(result.coveredQuantity, 2); assert.equal(result.queuedQuantity, 8);
@@ -268,36 +303,40 @@ test('forecast priority excludes goods consumed by retired orders and drops only
   f.scan([f.demand('old', 'A', 2), f.demand('new', 'A', 2)]); f.scan([f.demand('new', 'A', 2)]);
   let demand = f.store.getFdmLookaheadDemand({ shop })[0];
   assert.equal(demand.totalQuantity, 2); assert.equal(demand.priorityQuantity, 2);
-  f.credit(id, { reserved: 2 }); demand = f.store.getFdmLookaheadDemand({ shop })[0];
+  f.credit(f.orderCard('new').id, { reserved: 2 }); demand = f.store.getFdmLookaheadDemand({ shop })[0];
   assert.equal(demand.totalQuantity, 2); assert.equal(demand.priorityQuantity, 0);
 });
 
-test('active awaiting parts receive a resource’s physical coverage before forecast demand', t => {
-  const f = fixture(t), id = f.card('A', 4);
-  f.scan([f.demand('forecast', 'A', 2)]); f.credit(id, { good: 2 });
+test('output for an awaiting order cannot mask the separate forecast order’s priority', t => {
+  const f = fixture(t);
   f.scan([f.demand('forecast', 'A', 2), f.demand('awaiting', 'A', 2, { demandType: 'awaiting' })]);
+  f.credit(f.orderCard('awaiting').id, { good: 2 });
   const demand = f.store.getFdmLookaheadDemand({ shop })[0];
   assert.equal(demand.totalQuantity, 2); assert.equal(demand.priorityQuantity, 2);
 });
 
 test('manual Printing cards count as committed work even with a historical failed-zero ledger', t => {
-  const f = fixture(t), id = f.card('A', 3, { stageKey: 'in_build' });
+  const f = fixture(t); f.scan([f.demand('one', 'A', 3)]); const id = f.orderCard('one').id;
+  f.db.prepare("UPDATE print_queue_items SET stageKey='in_build' WHERE id=?").run(id);
   f.credit(id, { good: 0 });
   assert.equal(f.scan([f.demand('one', 'A', 3)]).addedQuantity, 0);
   const demand = f.store.getFdmLookaheadDemand({ shop })[0];
   assert.equal(demand.totalQuantity, 3); assert.equal(demand.priorityQuantity, 0);
 });
 
-test('reused untouched lookahead cards describe their current orders while manual and printed notes stay intact', t => {
+test('new order cards describe their own source while old, manual and physically printed notes stay intact', t => {
   const f = fixture(t); f.scan([f.demand('old', 'A', 2, { orderNumber: '#OLD' })]); const id = f.active()[0].id;
   assert.match(f.row(id).notes, /#OLD/);
   f.scan([f.demand('new', 'A', 2, { orderNumber: '#NEW' })]);
-  assert.equal(f.active()[0].id, id); assert.match(f.row(id).notes, /#NEW/); assert.doesNotMatch(f.row(id).notes, /#OLD/);
-  f.credit(id, { good: 1 }); f.db.prepare("UPDATE print_queue_items SET stageKey='in_build' WHERE id=?").run(id);
-  const protectedNotes = f.row(id).notes;
+  const newId = f.orderCard('new').id;
+  assert.notEqual(newId, id); assert.ok(f.row(id).removedAt); assert.match(f.row(id).notes, /#OLD/);
+  assert.match(f.row(newId).notes, /#NEW/); assert.doesNotMatch(f.row(newId).notes, /#OLD/);
+  f.credit(newId, { good: 1 }); f.db.prepare("UPDATE print_queue_items SET stageKey='in_build' WHERE id=?").run(newId);
+  const protectedNotes = f.row(newId).notes;
   const manual = f.card('B', 2, { notes: 'Operator instructions' });
   f.scan([f.demand('new', 'A', 2, { orderNumber: '#UPDATED' }), f.demand('manual', 'B', 2)]);
-  assert.equal(f.row(id).notes, protectedNotes); assert.equal(f.row(manual).notes, 'Operator instructions');
+  assert.equal(f.row(newId).notes, protectedNotes); assert.equal(f.row(manual).notes, 'Operator instructions');
+  assert.notEqual(f.orderCard('manual', 'B').id, manual);
 });
 
 test('Shopify history-scope metadata survives reconstruction and failures without changing demand coverage', t => {
@@ -311,4 +350,185 @@ test('Shopify history-scope metadata survives reconstruction and failures withou
   assert.equal(f.scan([f.demand()], { historyScope: 'all' }).historyWarning, null);
   assert.equal(restored.getFdmLookaheadStatus({ shop }).historyScope, 'all');
   assert.equal(f.active().length, 1);
+});
+
+test('migration splits a legacy untouched shared SKU card into separate exact order requests', t => {
+  const f = fixture(t), legacy = f.card('A', 5);
+  const demands = [f.demand('one', 'A', 2), f.demand('two', 'A', 3)];
+  f.scan(demands); f.legacyLinks(legacy, { owned: true });
+  const result = f.scan(demands);
+  assert.equal(result.addedQuantity, 5); assert.equal(result.removedQuantity, 5); assert.equal(result.createdCount, 2);
+  assert.ok(f.row(legacy).removedAt); assert.equal(f.row(legacy).removedBy, 'FDM requests split by order');
+  assert.equal(f.active().length, 2); assert.equal(f.orderCard('one').quantity, 2); assert.equal(f.orderCard('two').quantity, 3);
+  assert.notEqual(f.orderCard('one').id, f.orderCard('two').id);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM fdm_lookahead_allocations WHERE queueItemId=?').get(legacy).count, 0);
+  assert.equal(f.scan(demands).addedQuantity, 0);
+});
+
+test('migration adopts a legacy single-order card without queueing that order a second time', t => {
+  const f = fixture(t), legacy = f.card('A', 2);
+  f.scan(); f.legacyLinks(legacy, { owned: true });
+  const result = f.scan();
+  assert.equal(result.addedQuantity, 0); assert.equal(result.createdCount, 0); assert.equal(f.active().length, 1);
+  assert.equal(f.orderCard('order-1').id, legacy); assert.equal(f.row(legacy).quantity, 2);
+  assert.equal(f.store.getFdmLookaheadQueueAllowance({ shop, id: legacy }).requestOrderId, 'order-1');
+});
+
+test('legacy shared cards with real printing retain links and printer records while new orders get separate work', t => {
+  const f = fixture(t), legacy = f.card('A', 5);
+  const demands = [f.demand('one', 'A', 2), f.demand('two', 'A', 3)];
+  f.scan(demands); f.legacyLinks(legacy, { owned: true }); f.credit(legacy, { reserved: 2 });
+  const before = f.row(legacy), runs = f.db.prepare('SELECT * FROM fdm_runs').all(), allocations = f.db.prepare('SELECT * FROM fdm_run_allocations').all();
+  const result = f.scan([...demands, f.demand('three', 'A', 1)]);
+  assert.equal(result.addedQuantity, 1); assert.equal(result.removedQuantity, 0);
+  assert.deepEqual(f.row(legacy), before); assert.deepEqual(f.db.prepare('SELECT * FROM fdm_runs').all(), runs);
+  assert.deepEqual(f.db.prepare('SELECT * FROM fdm_run_allocations').all(), allocations);
+  const sources = f.store.getFdmPrintRequestSources({ shop });
+  assert.deepEqual(sources[legacy].map(source => [source.orderId, source.quantity]), [['one', 2], ['two', 3]]);
+  assert.notEqual(f.orderCard('three').id, legacy); assert.equal(f.orderCard('three').quantity, 1);
+});
+
+test('Awaiting Parts reuses the same order request immediately and repeated submissions never add quantities twice', t => {
+  const f = fixture(t); f.scan(); const id = f.orderCard('order-1').id;
+  const submit = () => f.store.syncFdmAwaitingPartsRequest({ shop, orderId: 'order-1', orderNumber: 'AT123',
+    items: [{ sku: 'A', quantity: 2, title: 'Part A' }], createdBy: 'Casey' });
+  const result = submit();
+  assert.deepEqual(result, { addedSkus: [], alreadyQueuedSkus: ['A'], existingOrderSkus: ['A'], addedQuantityBySku: {}, createdCount: 0, createdPartCount: 0 });
+  assert.equal(f.active().length, 1); assert.equal(f.orderCard('order-1').id, id); assert.equal(f.row(id).quantity, 2);
+  assert.deepEqual(f.store.getFdmLookaheadDemand({ shop }), []);
+  assert.equal(submit().createdCount, 0); assert.equal(f.row(id).quantity, 2);
+  const sources = f.store.getFdmPrintRequestSources({ shop })[id];
+  assert.equal(sources.length, 1); assert.equal(sources[0].orderId, 'order-1'); assert.equal(sources[0].orderNumber, 'AT123');
+  assert.equal(sources[0].type, 'awaiting'); assert.equal(sources[0].quantity, 2); assert.equal(sources[0].requestedBy, 'Casey');
+  assert.equal(sources[0].active, true);
+});
+
+test('Awaiting Parts quantity increases add only the order’s delta and other orders always receive fresh exact units', t => {
+  const f = fixture(t); f.scan(); const id = f.orderCard('order-1').id;
+  const increased = f.store.syncFdmAwaitingPartsRequest({ shop, orderId: 'order-1', items: [{ sku: 'A', quantity: 5 }], createdBy: 'Casey' });
+  assert.deepEqual(increased.addedSkus, ['A']); assert.deepEqual(increased.existingOrderSkus, ['A']);
+  assert.deepEqual(increased.addedQuantityBySku, { A: 3 }); assert.equal(increased.createdCount, 0);
+  assert.equal(f.row(id).quantity, 5);
+  const separate = f.store.syncFdmAwaitingPartsRequest({ shop, orderId: 'another', orderNumber: 'AT124',
+    items: [{ sku: 'A', quantity: 2, rsq: 20 }], createdBy: 'Taylor' });
+  assert.deepEqual(separate.addedQuantityBySku, { A: 2 }); assert.equal(separate.createdCount, 1);
+  const otherId = f.orderCard('another').id;
+  assert.notEqual(otherId, id); assert.equal(f.row(otherId).quantity, 2); assert.equal(f.row(id).quantity, 5);
+  assert.deepEqual(f.store.getFdmPrintRequestSources({ shop })[otherId].map(source => [source.orderId, source.quantity]), [['another', 2]]);
+});
+
+test('clearing an Awaiting Parts selection retires only that order’s untouched work', t => {
+  const f = fixture(t); f.scan([f.demand('one', 'A', 2), f.demand('two', 'A', 3)]);
+  const first = f.orderCard('one').id, second = f.orderCard('two').id;
+  const result = f.store.syncFdmAwaitingPartsRequest({ shop, orderId: 'one', items: [], createdBy: 'Casey' });
+  assert.deepEqual(result.addedSkus, []); assert.equal(result.createdCount, 0);
+  assert.ok(f.row(first).removedAt); assert.equal(f.row(second).removedAt, null); assert.equal(f.row(second).quantity, 3);
+  assert.equal(f.store.getFdmLookaheadStatus({ shop }).requiredQuantity, 3);
+  assert.deepEqual(f.store.getFdmLookaheadDemand({ shop }).flatMap(part => part.orders.map(order => order.orderId)), ['two']);
+});
+
+test('an in-flight older lookahead snapshot cannot overwrite a synchronous Awaiting Parts selection', t => {
+  const f = fixture(t); f.scan(); const startedBeforeClick = f.store.getFdmLookaheadStatus({ shop }).snapshotStartedAt;
+  f.store.syncFdmAwaitingPartsRequest({ shop, orderId: 'order-1', items: [{ sku: 'A', quantity: 3 }], createdBy: 'Casey' });
+  const before = f.store.getFdmLookaheadStatus({ shop }), sources = f.store.getFdmPrintRequestSources({ shop });
+  assert.ok(before.snapshotStartedAt > startedBeforeClick);
+  assert.throws(() => f.scan([f.demand()], { snapshotStartedAt: startedBeforeClick }), { code: 'FDM_LOOKAHEAD_STALE' });
+  assert.deepEqual(f.store.getFdmLookaheadStatus({ shop }), before); assert.deepEqual(f.store.getFdmPrintRequestSources({ shop }), sources);
+  assert.equal(f.active().length, 1); assert.equal(f.orderCard('order-1').quantity, 3);
+});
+
+test('request provenance survives store reconstruction, put-away and a later order without reusing its output', t => {
+  const f = fixture(t); f.scan(); const id = f.orderCard('order-1').id;
+  f.store.syncFdmAwaitingPartsRequest({ shop, orderId: 'order-1', orderNumber: 'AT123', items: [{ sku: 'A', quantity: 2 }], createdBy: 'Casey' });
+  const original = f.store.getFdmPrintRequestSources({ shop })[id];
+  f.credit(id, { good: 2 }); f.db.prepare("UPDATE print_queue_items SET stageKey='complete',putAwayAt='2026-12-15T08:01:00Z' WHERE id=?").run(id);
+  f.scan([f.demand('order-1', 'A', 2, { demandType: 'awaiting', orderNumber: 'AT123' }), f.demand('new', 'A', 2)]);
+  const restored = createFdmLookaheadStore(f.db);
+  assert.deepEqual(restored.getFdmPrintRequestSources({ shop })[id], original);
+  assert.equal(f.orderCard('new').quantity, 2); assert.notEqual(f.orderCard('new').id, id);
+  f.scan([f.demand('new', 'A', 2)]);
+  const retired = restored.getFdmPrintRequestSources({ shop })[id][0];
+  assert.equal(retired.active, false); assert.equal(retired.quantity, 2); assert.equal(retired.requestedBy, 'Casey');
+  assert.equal(retired.createdAt, original[0].createdAt); assert.equal(retired.orderNumber, 'AT123');
+});
+
+test('failed synchronous Awaiting Parts creation rolls back source changes, demand, cards and snapshot boundary', t => {
+  const f = fixture(t); f.scan();
+  const before = { cards: f.active(), sources: f.store.getFdmPrintRequestSources({ shop }), status: f.store.getFdmLookaheadStatus({ shop }) };
+  f.failCreate();
+  assert.throws(() => f.store.syncFdmAwaitingPartsRequest({ shop, orderId: 'order-1', orderNumber: 'AT123',
+    items: [{ sku: 'A', quantity: 2 }, { sku: 'B', quantity: 3 }], createdBy: 'Casey' }), /Injected create failure/);
+  assert.deepEqual(f.active(), before.cards); assert.deepEqual(f.store.getFdmPrintRequestSources({ shop }), before.sources);
+  assert.deepEqual(f.store.getFdmLookaheadStatus({ shop }), before.status);
+  assert.equal(f.store.getFdmLookaheadDemand({ shop })[0].orders[0].orderId, 'order-1');
+});
+
+test('decreasing then restoring the same partially printed order reuses its own good units and target capacity once', t => {
+  const f = fixture(t); f.scan([f.demand('one', 'A', 5)]); const id = f.orderCard('one').id;
+  f.credit(id, { good: 2 });
+  f.scan([f.demand('one', 'A', 1)]);
+  const restored = f.scan([f.demand('one', 'A', 3)]);
+  assert.equal(restored.addedQuantity, 0); assert.equal(restored.createdCount, 0);
+  assert.equal(restored.coveredQuantity, 2); assert.equal(restored.queuedQuantity, 1);
+  assert.equal(f.active().length, 1); assert.equal(f.row(id).quantity, 5);
+  const allowance = f.store.getFdmLookaheadQueueAllowance({ shop, id });
+  assert.equal(allowance.activeRequiredQuantity, 3); assert.equal(allowance.printedQuantity, 2); assert.equal(allowance.remainingAllowed, 1);
+  assert.deepEqual(f.store.getFdmPrintRequestSources({ shop })[id].map(source => [source.orderId, source.quantity]), [['one', 3]]);
+  assert.equal(f.scan([f.demand('one', 'A', 3)]).addedQuantity, 0);
+});
+
+test('Awaiting Parts restoration reports only units still needed after counting the same order’s printed output', t => {
+  const f = fixture(t); f.scan([f.demand('one', 'A', 5)]); const id = f.orderCard('one').id;
+  f.credit(id, { good: 2 });
+  const submit = quantity => f.store.syncFdmAwaitingPartsRequest({ shop, orderId: 'one',
+    items: [{ sku: 'A', quantity }], createdBy: 'Casey' });
+  submit(1); const restored = submit(3);
+  assert.deepEqual(restored.addedQuantityBySku, { A: 1 }); assert.deepEqual(restored.existingOrderSkus, ['A']);
+  assert.equal(restored.createdCount, 0); assert.equal(f.active().length, 1); assert.equal(f.orderCard('one').id, id);
+  assert.equal(f.store.getFdmLookaheadStatus({ shop }).queuedQuantity, 1);
+  assert.equal(f.store.getFdmLookaheadQueueAllowance({ shop, id }).remainingAllowed, 1);
+  const repeated = submit(3);
+  assert.deepEqual(repeated.addedQuantityBySku, {}); assert.deepEqual(repeated.alreadyQueuedSkus, ['A']);
+  assert.equal(f.row(id).quantity, 5);
+});
+
+for (const commitment of ['good', 'reserved']) {
+  test(`restoring an order counts physical ${commitment} units across its multiple cards before allocating unprinted capacity`, t => {
+    const f = fixture(t); f.scan([f.demand('one', 'A', 5)]); const originalId = f.orderCard('one').id;
+    f.credit(originalId, { good: 2 });
+    assert.equal(f.scan([f.demand('one', 'A', 7)]).addedQuantity, 2);
+    const secondId = f.orderCard('one').id; assert.notEqual(secondId, originalId);
+    f.credit(secondId, commitment === 'good' ? { good: 2 } : { reserved: 2 });
+    const runs = f.db.prepare('SELECT * FROM fdm_runs').all(), allocations = f.db.prepare('SELECT * FROM fdm_run_allocations').all();
+    f.scan([f.demand('one', 'A', 1)]);
+    const restored = f.scan([f.demand('one', 'A', 3)]);
+    assert.equal(restored.addedQuantity, 0); assert.equal(restored.createdCount, 0); assert.equal(f.active().length, 2);
+    assert.equal(restored.coveredQuantity, commitment === 'good' ? 3 : 2);
+    assert.equal(restored.queuedQuantity, commitment === 'good' ? 0 : 1);
+    const allowances = f.store.getFdmLookaheadQueueAllowances({ shop });
+    assert.equal(allowances[originalId].remainingAllowed, 0); assert.equal(allowances[secondId].remainingAllowed, 0);
+    assert.equal(allowances[originalId].activeRequiredQuantity + allowances[secondId].activeRequiredQuantity, 3);
+    assert.equal(f.store.getFdmLookaheadDemand({ shop })[0].priorityQuantity, 0);
+    const sync = f.store.syncFdmAwaitingPartsRequest({ shop, orderId: 'one', items: [{ sku: 'A', quantity: 3 }], createdBy: 'Casey' });
+    assert.deepEqual(sync.addedQuantityBySku, {}); assert.deepEqual(sync.alreadyQueuedSkus, ['A']); assert.equal(sync.createdCount, 0);
+    assert.deepEqual(f.db.prepare('SELECT * FROM fdm_runs').all(), runs);
+    assert.deepEqual(f.db.prepare('SELECT * FROM fdm_run_allocations').all(), allocations);
+    const other = f.store.syncFdmAwaitingPartsRequest({ shop, orderId: 'two', items: [{ sku: 'A', quantity: 1 }], createdBy: 'Taylor' });
+    assert.deepEqual(other.addedQuantityBySku, { A: 1 }); assert.equal(other.createdCount, 1);
+    assert.equal(f.orderCard('two').quantity, 1); assert.ok(![originalId, secondId].includes(f.orderCard('two').id));
+  });
+}
+
+test('immediate operator requests advance the stale-scan boundary without postponing the full Shopify scan', t => {
+  const f = fixture(t); f.scan([f.demand('one', 'A', 2)]);
+  const scanned = f.store.getFdmLookaheadStatus({ shop });
+  for (let index = 0; index < 3; index++) {
+    f.store.syncFdmAwaitingPartsRequest({ shop, orderId: 'one', items: [{ sku: 'A', quantity: 2 }], createdBy: 'Operator' });
+    const updated = f.store.getFdmLookaheadStatus({ shop });
+    assert.equal(updated.lastScannedAt, scanned.lastScannedAt);
+    assert.ok(updated.snapshotStartedAt > scanned.snapshotStartedAt);
+  }
+  const empty = fixture(t);
+  empty.store.syncFdmAwaitingPartsRequest({ shop, orderId: 'new', items: [{ sku: 'A', quantity: 1 }], createdBy: 'Operator' });
+  assert.equal(empty.store.getFdmLookaheadStatus({ shop }).lastScannedAt, null);
 });

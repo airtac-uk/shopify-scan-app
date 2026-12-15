@@ -23,8 +23,10 @@ function fixture(t) {
   );`);
   let timestamp = Date.parse('2026-12-15T12:00:00Z'), sequence = 0, awaiting = [], lookahead = [];
   const allowances = new Map();
+  const sources = {};
   const options = { now: () => new Date(timestamp), createId: () => `id-${++sequence}`, getAwaitingParts: () => awaiting,
-    getLookaheadDemand: () => lookahead, getLookaheadQueueAllowance: ({ id }) => allowances.get(Number(id)) || null };
+    getLookaheadDemand: () => lookahead, getPrintRequestSources: () => sources,
+    getLookaheadQueueAllowance: ({ id }) => allowances.get(Number(id)) || null };
   const store = createFdmDispatchStore(db, options);
   const card = (sku = 'A', quantity = 4, extra = {}) => {
     const value = { sku, quantity, title: `Part ${sku}`, createdAt: new Date(timestamp).toISOString(), ...extra };
@@ -62,16 +64,19 @@ function fixture(t) {
     row: id => db.prepare('SELECT * FROM print_queue_items WHERE id=?').get(id),
     progress: id => store.getFdmProgress({ shop, id }),
     advance: ms => { timestamp += ms; }, setAwaiting: rows => { awaiting = rows; },
-    setLookahead: rows => { lookahead = rows; }, setAllowance: (id, value) => allowances.set(id, value) };
+    setLookahead: rows => { lookahead = rows; }, setAllowance: (id, value) => allowances.set(id, value),
+    setSources: (id, entries) => { const row = db.prepare('SELECT * FROM print_queue_items WHERE id=?').get(id);
+      sources[id] = entries.map((entry, index) => ({ type: 'awaiting', orderId: `order-${id}-${index}`,
+        sku: row.sku, componentKey: 'root', quantity: row.quantity, active: true, createdAt: row.createdAt, ...entry })); } };
 }
 
 test('waiting orders outrank unpicked lookahead, which outranks ordinary stock', t => {
   const f = fixture(t);
-  f.card('A', 2); f.card('B', 2); f.card('C', 2);
+  f.card('A', 2); const b = f.card('B', 2), c = f.card('C', 2);
   ['A', 'B', 'C'].forEach(sku => f.recipe(`recipe-${sku}`, { sku }));
   ['p1', 'p2', 'p3'].forEach(id => { f.printer(id); f.report('idle', {}, id); });
-  f.setAwaiting([{ sku: 'B', quantity: 2, createdAt: '2026-12-14' }]);
-  f.setLookahead([{ sku: 'C', quantity: 2, oldestOrderAt: '2026-12-13' }]);
+  f.setSources(b, [{ quantity: 2, createdAt: '2026-12-14' }]);
+  f.setSources(c, [{ type: 'unpicked', quantity: 2, createdAt: '2026-12-13' }]);
   assert.deepEqual(['p1', 'p2', 'p3'].map(id => f.clear({}, id).run.recipe.sku), ['B', 'C', 'A']);
 });
 
@@ -82,13 +87,77 @@ test('manually moving a card to Printing keeps other idle printers from selectin
   assert.equal(f.clear().run.recipe.sku, 'B');
 });
 
-test('awaited and unpicked quotas share printed coverage without dropping later unpicked units', t => {
-  const f = fixture(t); f.card('A', 6); f.card('B', 2);
+test('order-linked awaited and unpicked allocations consume their own card coverage once', t => {
+  const f = fixture(t); const a = f.card('A', 6), b = f.card('B', 2);
   f.recipe(); f.recipe('b', { sku: 'B' });
   ['p1', 'p2', 'p3', 'p4'].forEach(id => { f.printer(id); f.report('idle', {}, id); });
-  f.setAwaiting([{ sku: 'A', quantity: 2, createdAt: '2026-12-11' }]);
-  f.setLookahead([{ sku: 'A', quantity: 4, oldestOrderAt: '2026-12-12' }, { sku: 'B', quantity: 2, oldestOrderAt: '2026-12-13' }]);
+  f.setSources(a, [{ quantity: 2, createdAt: '2026-12-11' }, { type: 'unpicked', quantity: 4, createdAt: '2026-12-12' }]);
+  f.setSources(b, [{ type: 'unpicked', quantity: 2, createdAt: '2026-12-13' }]);
   assert.deepEqual(['p1', 'p2', 'p3', 'p4'].map(id => f.clear({}, id).run.recipe.sku), ['A', 'A', 'A', 'B']);
+});
+
+test('a fresh order card outranks older unlinked stock of the same SKU', t => {
+  const f = fixture(t); f.printer(); f.recipe();
+  const stock = f.card('A', 50, { createdAt: '2026-12-01T12:00:00Z' }), order = f.card('A', 2);
+  f.setAllowance(order, { requestOrderId: 'new-order', demandType: 'unpicked', remainingAllowed: 2 });
+  f.setAwaiting([{ sku: 'A', quantity: 100, createdAt: '2026-12-01' }]);
+  f.report('idle');
+  assert.deepEqual(f.clear().run.allocations.map(row => [row.queueItemId, row.quantity]), [[order, 2]]);
+  assert.equal(f.progress(stock).reserved, 0, 'shared SKU never transfers request priority');
+});
+
+test('own awaiting requests outrank own unpicked requests and unrelated catalogue stock', t => {
+  const f = fixture(t); const stock = f.card('A', 2), future = f.card('B', 2), waiting = f.card('C', 2);
+  ['A', 'B', 'C'].forEach(sku => f.recipe(`recipe-${sku}`, { sku }));
+  ['p1', 'p2', 'p3'].forEach(id => { f.printer(id); f.report('idle', {}, id); });
+  f.setAllowance(future, { requestOrderId: 'future', demandType: 'unpicked', remainingAllowed: 2 });
+  f.setAllowance(waiting, { requestOrderId: 'waiting', demandType: 'awaiting', remainingAllowed: 2 });
+  assert.deepEqual(['p1', 'p2', 'p3'].map(id => f.clear({}, id).run.allocations[0].queueItemId), [waiting, future, stock]);
+});
+
+test('request priority uses the order age rather than when its queue allocation was created', t => {
+  const f = fixture(t); f.printer(); f.recipe(); f.recipe('b', { sku: 'B' });
+  const recent = f.card('A', 2), older = f.card('B', 2);
+  f.setSources(recent, [{ type: 'unpicked', createdAt: '2026-12-01', orderCreatedAt: '2026-12-14' }]);
+  f.setSources(older, [{ type: 'unpicked', createdAt: '2026-12-15', orderCreatedAt: '2026-12-13' }]);
+  f.setAllowance(older, { requestOrderId: `order-${older}-0`, demandType: 'unpicked', remainingAllowed: 2 });
+  f.report('idle'); assert.equal(f.clear().run.allocations[0].queueItemId, older);
+});
+
+test('matching native plates allocate actual order requests before unrelated stock and credit them first', t => {
+  const f = fixture(t); f.printer(); f.recipe('triple', { quantityPerPlate: 3 });
+  const stock = f.card('A', 50), order = f.card('A', 1);
+  f.setSources(order, [{ type: 'unpicked', quantity: 1 }]); f.report('idle');
+  const first = f.clear();
+  assert.deepEqual(first.run.allocations.map(row => [row.queueItemId, row.quantity]), [[order, 1], [stock, 2]]);
+  f.complete(f.claim()); f.clear({ goodQuantity: 1 });
+  assert.equal(f.progress(order).good, 1); assert.equal(f.progress(stock).good, 0);
+});
+
+test('completed goods from another order do not erase a new same-SKU request priority', t => {
+  const f = fixture(t); f.printer(); f.recipe(); f.recipe('b', { sku: 'B' });
+  const completed = f.card('A', 2); f.setSources(completed, [{ orderId: 'old' }]); f.report('idle');
+  f.clear(); f.complete(f.claim()); f.clear();
+  assert.equal(f.progress(completed).good, 2);
+  const stock = f.card('B', 2), order = f.card('A', 2);
+  f.setSources(order, [{ orderId: 'new', type: 'unpicked' }]);
+  assert.equal(f.clear().run.allocations[0].queueItemId, order);
+  assert.equal(f.progress(stock).reserved, 0);
+});
+
+test('source component identity promotes only the linked child even when root has the same SKU', t => {
+  const f = fixture(t); f.printer(); f.recipe();
+  const id = f.card('A', 2, { childItems: [{ sku: 'A', quantity: 2 }] });
+  f.setSources(id, [{ componentKey: 'child:0:A', quantity: 2 }]); f.report('idle');
+  assert.equal(f.clear().run.allocations[0].componentKey, 'child:0:A');
+});
+
+test('inactive source history never promotes an unprinted manual card', t => {
+  const f = fixture(t); f.printer(); f.recipe(); f.recipe('b', { sku: 'B' });
+  const unrelated = f.card('B', 2), inactive = f.card('A', 2);
+  f.setSources(inactive, [{ active: false, createdAt: '2026-01-01' }]);
+  f.setLookahead([{ sku: 'A', quantity: 2, priorityQuantity: 2 }]); f.report('idle');
+  assert.equal(f.clear().run.allocations[0].queueItemId, unrelated);
 });
 
 test('cancelled lookahead work is excluded from selection and from a claimed plate before LAN issue', t => {
@@ -314,7 +383,7 @@ test('printer and recipe compatibility includes configured material, nozzle and 
 test('custom uploads need explicit queue-item association and outrank awaited catalogue work', t => {
   const f = fixture(t); f.printer(); f.recipe();
   const ordinary = f.card('A', 2), custom = f.card('', 2, { sourceType: 'custom', title: 'Prototype' });
-  f.setAwaiting([{ partSku: 'A', createdAt: '2026-12-14T12:00:00Z' }]); f.report('idle');
+  f.setSources(ordinary, [{ createdAt: '2026-12-14T12:00:00Z' }]); f.report('idle');
   assert.ok(f.dashboard().unconfiguredItems.some(card => card.id === custom));
   f.recipe('prototype', { sku: '', queueItemId: custom });
   const next = f.clear(); assert.equal(next.run.allocations[0].queueItemId, custom);
@@ -534,10 +603,10 @@ test('PLA Basic aliases match verified PLA telemetry but missing capability tele
   assert.equal(request.run.recipe.material, 'PLA'); assert.equal(f.getPrinter().material, 'PLA');
 });
 
-test('awaiting-order priority supports the existing summary items and oldestOpenAt shape', t => {
+test('explicit awaiting-order sources promote only the linked queue card', t => {
   const f = fixture(t); f.printer(); f.recipe('a', { sku: 'A' }); f.recipe('b', { sku: 'B' });
   const a = f.card('A', 2), b = f.card('B', 2);
-  f.setAwaiting({ items: [{ partSku: 'B', totalQuantity: 1, oldestOpenAt: '2026-12-14T12:00:00Z' }] });
+  f.setSources(b, [{ quantity: 1, createdAt: '2026-12-14T12:00:00Z' }]);
   f.report('idle'); const next = f.clear(); assert.equal(next.run.allocations[0].queueItemId, b);
   assert.equal(f.progress(a).reserved, 0);
 });
@@ -546,10 +615,8 @@ test('awaiting priority covers its quantity once instead of printing a large sto
   const f = fixture(t); f.printer('p1'); f.printer('p2');
   f.recipe('a', { sku: 'A' }); f.recipe('b', { sku: 'B' });
   const a = f.card('A', 100), b = f.card('B', 20);
-  f.setAwaiting({ items: [
-    { partSku: 'A', totalQuantity: 1, oldestOpenAt: '2026-12-13T12:00:00Z' },
-    { partSku: 'B', totalQuantity: 20, oldestOpenAt: '2026-12-14T12:00:00Z' },
-  ] });
+  f.setSources(a, [{ quantity: 1, createdAt: '2026-12-13T12:00:00Z' }]);
+  f.setSources(b, [{ quantity: 20, createdAt: '2026-12-14T12:00:00Z' }]);
   f.report('idle', {}, 'p1'); f.report('idle', {}, 'p2');
   const first = f.clear({}, 'p1'); assert.equal(first.run.recipe.sku, 'A');
   assert.equal(f.progress(a).reserved, 2, 'a fixed plate may cover more than the one awaited unit');
@@ -562,10 +629,11 @@ test('awaiting priority covers its quantity once instead of printing a large sto
   assert.equal(f.progress(b).reserved, 4);
 });
 
-test('missing awaiting quantities default to one and prototypes remain ahead of uncovered awaited work', t => {
+test('a small linked request is covered once and prototypes remain ahead of uncovered awaited work', t => {
   const f = fixture(t); f.printer('p1'); f.printer('p2'); f.printer('p3');
-  f.recipe('a', { sku: 'A' }); f.recipe('b', { sku: 'B' }); f.card('A', 100); f.card('B', 20);
-  f.setAwaiting([{ sku: 'A', createdAt: '2026-12-13' }, { sku: 'B', quantity: 20, createdAt: '2026-12-14' }]);
+  f.recipe('a', { sku: 'A' }); f.recipe('b', { sku: 'B' }); const a = f.card('A', 100), b = f.card('B', 20);
+  f.setSources(a, [{ quantity: 1, createdAt: '2026-12-13' }]);
+  f.setSources(b, [{ quantity: 20, createdAt: '2026-12-14' }]);
   f.report('idle', {}, 'p1'); f.report('idle', {}, 'p2'); f.report('idle', {}, 'p3');
   assert.equal(f.clear({}, 'p1').run.recipe.sku, 'A');
   const prototype = f.card('', 2, { sourceType: 'custom', title: 'Urgent prototype' });
@@ -574,11 +642,12 @@ test('missing awaiting quantities default to one and prototypes remain ahead of 
   assert.equal(f.clear({}, 'p3').run.recipe.sku, 'B');
 });
 
-test('confirmed units on completed cards cover awaited demand until put away without becoming work candidates', t => {
+test('putting away a completed order card never promotes unrelated stock for that same order', t => {
   const f = fixture(t); f.printer('p1'); f.printer('p2');
   f.recipe('a', { sku: 'A' }); f.recipe('b', { sku: 'B' });
   const readyA = f.card('A', 2), stockA = f.card('A', 98), b = f.card('B', 20);
-  f.setAwaiting([{ sku: 'A', quantity: 1, createdAt: '2026-12-13' }, { sku: 'B', quantity: 20, createdAt: '2026-12-14' }]);
+  f.setSources(readyA, [{ quantity: 1, createdAt: '2026-12-13' }]);
+  f.setSources(b, [{ quantity: 20, createdAt: '2026-12-14' }]);
   f.report('idle', {}, 'p1'); f.report('idle', {}, 'p2');
   const first = f.clear({}, 'p1'); assert.equal(first.run.allocations[0].queueItemId, readyA);
   f.complete(f.claim());
@@ -588,7 +657,7 @@ test('confirmed units on completed cards cover awaited demand until put away wit
   assert.equal(f.progress(stockA).reserved, 0); assert.equal(f.progress(readyA).reserved, 0);
   f.db.prepare('UPDATE print_queue_items SET putAwayAt=? WHERE id=?').run('2026-12-15T12:00:01Z', readyA);
   const newlyUncovered = f.clear({}, 'p2');
-  assert.equal(newlyUncovered.run.allocations[0].queueItemId, stockA, 'after put-away, any still-reported awaiting demand is assessed afresh');
+  assert.equal(newlyUncovered.run.allocations[0].queueItemId, b, 'put-away cannot transfer request urgency to unrelated A stock');
   assert.equal(f.progress(readyA).reserved, 0, 'completed cards never become fresh allocation targets');
 });
 

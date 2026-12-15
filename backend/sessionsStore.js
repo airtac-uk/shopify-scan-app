@@ -46,6 +46,7 @@ const fdmDispatchStore = createFdmDispatchStore(db, {
   getLookaheadDemand: (args) => module.exports.getFdmLookaheadDemand(args),
   getLookaheadQueueAllowance: (args) => module.exports.getFdmLookaheadQueueAllowance(args),
   getLookaheadQueueAllowances: (args) => module.exports.getFdmLookaheadQueueAllowances(args),
+  getPrintRequestSources: (args) => module.exports.getFdmPrintRequestSources(args),
 });
 const fdmLookaheadStore = createFdmLookaheadStore(db, {
   createQueueItems: (args) => module.exports.addPrintQueueItems(args),

@@ -13,7 +13,14 @@
 .fdm-lookahead-card-note { margin-top: 12px; padding: 10px 12px; border: 1px solid #aa6c4d; border-radius: 7px; font-size: 14px; line-height: 1.5; }
 .fdm-lookahead-card-note p { margin: 0 0 8px; }
 .fdm-lookahead-card-note p:last-child { margin-bottom: 0; }
+.fdm-request-sources { margin-top: 12px; padding: 10px 12px; border-left: 3px solid #6b9fd3; background: rgba(83, 133, 184, .08); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.fdm-request-sources p { margin: 0; }
+.fdm-request-sources ul { display: grid; gap: 7px; margin: 7px 0 0; padding: 0; list-style: none; }
+.fdm-request-sources li > span { display: block; color: #a7b6c6; font-size: 12px; }
+.fdm-request-sources__previous { opacity: .75; }
 html.theme-light .print-queue-lookahead-badge { color: #245b96; }
+html.theme-light .fdm-request-sources { border-left-color: #356da4; }
+html.theme-light .fdm-request-sources li > span { color: #43596c; }
 html.theme-light .fdm-lookahead { background: #fff; border-color: #c7d2de; }
 html.theme-light .fdm-lookahead__updated, html.theme-light .fdm-lookahead__help { color: #43596c; }
 html.theme-light .fdm-lookahead__message { color: #246744; }

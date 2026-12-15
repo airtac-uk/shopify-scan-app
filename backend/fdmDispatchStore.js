@@ -55,8 +55,8 @@ function recipeMappings(value) {
 }
 
 function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.randomUUID,
-  telemetryMaxAgeMs = 90000, commandMaxAgeMs = 120000, getAwaitingParts = null,
-  getLookaheadDemand = null, getLookaheadQueueAllowance = null, getLookaheadQueueAllowances = null } = {}) {
+  telemetryMaxAgeMs = 90000, commandMaxAgeMs = 120000, getPrintRequestSources = null,
+  getLookaheadQueueAllowance = null, getLookaheadQueueAllowances = null } = {}) {
   db.exec(`CREATE TABLE IF NOT EXISTS fdm_printers (
     shop TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, model TEXT NOT NULL,
     nozzleMm REAL NOT NULL, material TEXT NOT NULL, bridgeId TEXT NOT NULL, enabled INTEGER NOT NULL,
@@ -219,61 +219,51 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
   function candidates(shop, printer) {
     const progress = activeCards(shop).map(row => cardProgress(shop, row));
     const lookaheadAllowances = getLookaheadQueueAllowances?.({ shop });
+    const requestSources = getPrintRequestSources?.({ shop }) || {};
+    function priority(part, allowance) {
+      if (part.sourceType === 'custom') return { rank: 0, date: part.createdAt };
+      const supplied = requestSources instanceof Map ? requestSources.get(part.queueItemId) : requestSources[part.queueItemId];
+      const sources = (Array.isArray(supplied) ? supplied : []).filter(source => upper(source?.sku) === part.sku
+        && (!source.componentKey || source.componentKey === part.componentKey)
+        && whole(Number(source.quantity)) && Number(source.quantity) > 0);
+      if (part.componentKey === 'root' && allowance?.requestOrderId && Number(allowance.remainingAllowed) > 0
+        && ['awaiting', 'unpicked'].includes(allowance.demandType)) {
+        const source = sources.find(entry => entry.orderId === allowance.requestOrderId && entry.active === true);
+        return { rank: allowance.demandType === 'awaiting' ? 1 : 2,
+          date: allowance.orderCreatedAt || source?.orderCreatedAt || source?.createdAt || part.createdAt };
+      }
+      // Existing order-linked requests retain their identity. Goods and printer
+      // reservations on unrelated cards cannot erase or inherit their urgency.
+      let committed = Math.max(0, part.good + part.reserved
+        - sources.filter(source => source.active !== true).reduce((sum, source) => sum + Number(source.quantity), 0));
+      const active = sources.filter(source => source.active === true && source.orderId
+        && ['awaiting', 'unpicked'].includes(source.type)).sort((a, b) =>
+        Number(a.type !== 'awaiting') - Number(b.type !== 'awaiting')
+        || String(a.orderCreatedAt || a.createdAt || part.createdAt).localeCompare(String(b.orderCreatedAt || b.createdAt || part.createdAt))
+        || String(a.orderId).localeCompare(String(b.orderId)));
+      for (const source of active) {
+        const covered = Math.min(committed, Number(source.quantity));
+        committed -= covered;
+        const requested = source.priorityQuantity == null ? Number(source.quantity) - covered : Number(source.priorityQuantity);
+        if (whole(requested) && requested > 0) return { rank: source.type === 'awaiting' ? 1 : 2,
+          date: source.orderCreatedAt || source.createdAt || part.createdAt };
+      }
+      return { rank: 3, date: part.createdAt };
+    }
     const targets = progress.flatMap(card => {
       // A manual move to Printing claims this card outside the printer bridge.
       // Native runs already have reserved/credited ledger quantities instead.
       if (card.stageKey === 'in_build' && card.good === 0 && card.reserved === 0) return [];
       const allowance = lookaheadAllowances ? lookaheadAllowances[card.queueItemId]
         : getLookaheadQueueAllowance?.({ shop, id: card.queueItemId });
-      return card.components.map(part => allowance && part.componentKey === 'root'
-        ? { ...part, remaining: Math.min(part.remaining, Math.max(0, Number(allowance.remainingAllowed) || 0)) } : part)
+      return card.components.map(part => ({ ...part,
+        ...(allowance && part.componentKey === 'root'
+          ? { remaining: Math.min(part.remaining, Math.max(0, Number(allowance.remainingAllowed) || 0)) } : {}),
+        requestPriority: priority(part, allowance) }))
         .filter(part => !part.isRework && part.remaining > 0);
     });
-    let awaiting = [];
-    if (typeof getAwaitingParts === 'function') {
-      const loaded = getAwaitingParts({ shop });
-      awaiting = Array.isArray(loaded) ? loaded : Array.isArray(loaded?.items) ? loaded.items : [];
-    }
-    const waiting = new Map();
-    for (const row of awaiting) {
-      const sku = upper(row.sku || row.partSku), date = text(row.waitingSince || row.createdAt || row.oldestOpenAt);
-      const suppliedQuantity = row.totalQuantity ?? row.quantity, parsedQuantity = Number(suppliedQuantity);
-      const quantity = suppliedQuantity == null || !whole(parsedQuantity) ? 1 : parsedQuantity;
-      if (!sku || !quantity) continue;
-      const previous = waiting.get(sku);
-      waiting.set(sku, { quantity: (previous?.quantity || 0) + quantity,
-        date: previous && previous.date < date ? previous.date : date });
-    }
-    const covered = new Map();
-    for (const part of progress.flatMap(card => card.components)) {
-      if (part.sourceType === 'custom') continue;
-      covered.set(part.sku, (covered.get(part.sku) || 0) + part.good + part.reserved);
-    }
-    const readyCards = db.prepare(`SELECT * FROM print_queue_items WHERE shop=? AND queueKey='fdm'
-      AND removedAt IS NULL AND putAwayAt IS NULL AND stageKey='complete'`).all(shop);
-    for (const part of readyCards.flatMap(row => cardProgress(shop, row).components)) {
-      if (part.sourceType === 'custom') continue;
-      covered.set(part.sku, (covered.get(part.sku) || 0) + part.good);
-    }
-    const forecast = new Map();
-    const futureRows = getLookaheadDemand?.({ shop }) || [];
-    for (const row of Array.isArray(futureRows) ? futureRows : futureRows.items || []) {
-      const sku = upper(row.sku || row.partSku), quantity = Number(row.priorityQuantity ?? row.quantity ?? row.totalQuantity);
-      const date = text(row.oldestOrderAt || row.createdAt || row.oldestOpenAt);
-      if (!sku || !whole(quantity) || !quantity) continue;
-      const previous = forecast.get(sku);
-      forecast.set(sku, { quantity: (previous?.quantity || 0) + quantity,
-        net: row.priorityQuantity != null,
-        date: previous && previous.date < date ? previous.date : date });
-    }
-    const needsAwaitedUnits = sku => waiting.has(sku) && waiting.get(sku).quantity > (covered.get(sku) || 0);
-    const needsForecastUnits = sku => forecast.has(sku) && (forecast.get(sku).net ? forecast.get(sku).quantity > 0
-      : forecast.get(sku).quantity > Math.max(0, (covered.get(sku) || 0) - (waiting.get(sku)?.quantity || 0)));
-    const rank = part => part.sourceType === 'custom' ? 0 : needsAwaitedUnits(part.sku) ? 1 : needsForecastUnits(part.sku) ? 2 : 3;
-    const priorityDate = part => rank(part) === 1 ? waiting.get(part.sku).date || part.createdAt
-      : rank(part) === 2 ? forecast.get(part.sku).date || part.createdAt : part.createdAt;
-    targets.sort((a, b) => rank(a) - rank(b)
-      || String(priorityDate(a)).localeCompare(String(priorityDate(b)))
+    targets.sort((a, b) => a.requestPriority.rank - b.requestPriority.rank
+      || String(a.requestPriority.date).localeCompare(String(b.requestPriority.date))
       || a.queueItemId - b.queueItemId || Number(a.componentKey !== 'root') - Number(b.componentKey !== 'root')
       || a.componentKey.localeCompare(b.componentKey));
     const recipes = readRecipes(shop).filter(recipe => compatible(recipe, printer));

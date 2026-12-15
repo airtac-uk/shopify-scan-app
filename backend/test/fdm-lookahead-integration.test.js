@@ -10,11 +10,12 @@ function fixture(t) {
   db.exec(`CREATE TABLE print_queue_items(id INTEGER PRIMARY KEY AUTOINCREMENT,shop TEXT,queueKey TEXT,sourceType TEXT,
     sku TEXT,rootSku TEXT,parentSku TEXT,title TEXT,typeRaw TEXT,location TEXT,quantity INTEGER,stageKey TEXT,
     childItemsJson TEXT,customFileName TEXT,customFileUrl TEXT,notes TEXT,createdBy TEXT,createdAt TEXT,updatedAt TEXT,
-    completedAt TEXT,putAwayAt TEXT,removedAt TEXT,isRework INTEGER DEFAULT 0)`);
+    completedAt TEXT,putAwayAt TEXT,removedAt TEXT,removedBy TEXT,isRework INTEGER DEFAULT 0)`);
   let clock = Date.parse('2026-12-15T12:00:00Z'), lookahead, orders = [], trackers = [], awaiting = [];
   const now = () => new Date(clock++), shop = 'lookahead-test';
   const dispatch = createFdmDispatchStore(db, { now, getAwaitingParts: () => awaiting,
-    getLookaheadDemand: args => lookahead.getFdmLookaheadDemand(args),
+    getPrintRequestSources: args => lookahead.getFdmPrintRequestSources(args),
+    getLookaheadQueueAllowances: args => lookahead.getFdmLookaheadQueueAllowances(args),
     getLookaheadQueueAllowance: args => lookahead.getFdmLookaheadQueueAllowance(args) });
   const create = ({ items, createdBy = 'test' }) => items.map(item => {
     const at = now().toISOString();
@@ -45,15 +46,27 @@ function fixture(t) {
     setOrders: value => { orders = value; }, setTrackers: value => { trackers = value; }, setAwaiting: value => { awaiting = value; } };
 }
 
-test('an unchanged order snapshot reuses existing manual work and one exact lookahead deficit', async t => {
-  const f = fixture(t); f.create({ items: [{ sku: 'A', quantity: 2 }] });
+test('unchanged orders retain their own fresh FDM requests without adopting unrelated manual work', async t => {
+  const f = fixture(t); const manual = f.create({ items: [{ sku: 'A', quantity: 2 }] })[0];
   f.setOrders([f.order('one', 'A', 2), f.order('two', 'A', 3)]);
-  const first = await f.scan(); assert.equal(first.requiredQuantity, 5); assert.equal(first.addedQuantity, 3);
-  assert.deepEqual(f.cards().map(card => card.quantity), [2, 3]);
-  const second = await f.scan(); assert.equal(second.addedQuantity, 0); assert.equal(f.cards().length, 2);
-  // Existing tracked output assigned to these orders remains covered after put-away.
-  f.db.prepare("UPDATE print_queue_items SET stageKey='complete',putAwayAt='2026-12-15' WHERE id=?").run(f.cards()[0].id);
-  await f.scan(); assert.deepEqual(f.cards().map(card => card.quantity), [2, 3]);
+  const first = await f.scan(); assert.equal(first.requiredQuantity, 5); assert.equal(first.addedQuantity, 5);
+  assert.deepEqual(f.cards().map(card => card.quantity), [2, 2, 3]);
+  let sources = f.lookahead.getFdmPrintRequestSources({ shop: f.shop });
+  assert.equal(sources[manual.id], undefined);
+  const orderCard = f.cards().find(card => sources[card.id]?.[0].orderId === 'one');
+  assert.equal(orderCard.quantity, 2);
+  const second = await f.scan(); assert.equal(second.addedQuantity, 0); assert.equal(f.cards().length, 3);
+  // Unrelated output is not stock coverage. This order's own completed output
+  // remains linked after putting it away, so its next scan does not reprint it.
+  f.db.prepare("UPDATE print_queue_items SET stageKey='complete',putAwayAt='2026-12-15' WHERE id IN (?,?)").run(manual.id, orderCard.id);
+  const afterPutAway = await f.scan();
+  assert.equal(afterPutAway.addedQuantity, 0);
+  assert.equal(afterPutAway.coveredQuantity, 2);
+  assert.equal(afterPutAway.queuedQuantity, 3);
+  assert.deepEqual(f.cards().map(card => card.quantity), [2, 2, 3]);
+  sources = f.lookahead.getFdmPrintRequestSources({ shop: f.shop });
+  assert.equal(sources[manual.id], undefined);
+  assert.equal(sources[orderCard.id][0].orderId, 'one');
 });
 
 test('an order moving into Awaiting Parts retains just its actual missing FDM requirement', async t => {
@@ -81,14 +94,22 @@ test('cancelling a fully reserved lookahead plate blocks final issue even with z
 
 test('printed units consumed by an older order cannot erase a new order’s priority or block its valid plate', async t => {
   const f = fixture(t); f.create({ items: [{ sku: 'B', quantity: 2 }] });
-  f.setOrders([f.order('old', 'A', 2), f.order('new', 'A', 2)]); await f.scan(); f.printer(2);
+  f.setOrders([{ ...f.order('old', 'A', 2), createdAt: '2026-12-13T00:00:00Z' }, f.order('new', 'A', 2)]);
+  await f.scan(); f.printer(2);
+  const sources = f.lookahead.getFdmPrintRequestSources({ shop: f.shop });
+  const oldCard = f.cards().find(card => sources[card.id]?.[0].orderId === 'old');
+  const newCard = f.cards().find(card => sources[card.id]?.[0].orderId === 'new');
+  assert.ok(oldCard); assert.ok(newCard); assert.notEqual(oldCard.id, newCard.id);
   f.dispatch.saveFdmRecipe({ shop: f.shop, id: 'b', sku: 'B', title: 'B', sourceFileUrl: 'https://drive.google.com/file/d/test-model-file/view',
     sourceFileName: 'B.3mf', quantityPerPlate: 2, compatibleModels: ['H2S'], nozzleMm: .4, material: 'PLA',
     processProfile: '@workshop-default', filamentProfile: '@workshop-default', enabled: true, plateIndex: 1 });
   let printer = f.dispatch.getFdmDashboard({ shop: f.shop }).printers[0];
-  f.dispatch.requestFdmClearAndNext({ shop: f.shop, printerId: printer.id, expectedCycle: printer.cycleId,
+  const first = f.dispatch.requestFdmClearAndNext({ shop: f.shop, printerId: printer.id, expectedCycle: printer.cycleId,
     idempotencyKey: 'first-clear', userId: 'Operator' });
+  assert.equal(first.run.recipe.sku, 'A');
+  assert.deepEqual(first.run.allocations.map(row => [row.queueItemId, row.quantity]), [[oldCard.id, 2]]);
   const command = f.dispatch.claimFdmCommand({ shop: f.shop, bridgeId: 'bridge', workerId: 'worker' });
+  assert.equal(f.dispatch.validateFdmCommandForStart({ shop: f.shop, bridgeId: 'bridge', id: command.id, workerId: 'worker' }).canStart, true);
   f.dispatch.markFdmCommand({ shop: f.shop, id: command.id, workerId: 'worker', status: 'sent' });
   f.dispatch.reportFdmPrinter({ shop: f.shop, printerId: 'printer', status: { state: 'finished', jobKey: command.jobKey,
     observedAt: f.now().toISOString(), nozzleMm: .4, material: 'PLA' } });
@@ -97,6 +118,8 @@ test('printed units consumed by an older order cannot erase a new order’s prio
   const next = f.dispatch.requestFdmClearAndNext({ shop: f.shop, printerId: printer.id, expectedCycle: printer.cycleId,
     idempotencyKey: 'second-clear', userId: 'Operator' });
   assert.equal(next.run.recipe.sku, 'A', 'new unpicked demand wins over older stock B despite historical A output');
+  assert.deepEqual(next.run.allocations.map(row => [row.queueItemId, row.quantity]), [[newCard.id, 2]]);
+  assert.equal(f.dispatch.getFdmProgress({ shop: f.shop, id: oldCard.id }).good, 2);
   const nextCommand = f.dispatch.claimFdmCommand({ shop: f.shop, bridgeId: 'bridge', workerId: 'worker' });
   assert.equal(f.dispatch.validateFdmCommandForStart({ shop: f.shop, bridgeId: 'bridge', id: nextCommand.id, workerId: 'worker' }).canStart, true);
 });

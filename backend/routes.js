@@ -2927,12 +2927,13 @@ function formatPrintPutAwayAwaitingPartsChat({ item, matches, staff, secondaryLo
   return lines.join('\n');
 }
 
-function syncAwaitingPartsToPrintQueue({ shop, staff, items, skuMap }) {
+function syncAwaitingPartsToPrintQueue({ shop, staff, orderId, orderNumber, items, skuMap }) {
   const makeQueueResult = (queueKey) => ({
     queueKey,
     label: getPrintQueueLabel(queueKey),
     addedSkus: [],
     alreadyQueuedSkus: [],
+    existingOrderSkus: [],
     blockedByQueued: [],
     createdCount: 0,
     createdPartCount: 0,
@@ -2940,6 +2941,7 @@ function syncAwaitingPartsToPrintQueue({ shop, staff, items, skuMap }) {
   const result = {
     addedSkus: [],
     alreadyQueuedSkus: [],
+    existingOrderSkus: [],
     blockedByQueued: [],
     notPrintableSkus: [],
     missingSkus: [],
@@ -2967,6 +2969,7 @@ function syncAwaitingPartsToPrintQueue({ shop, staff, items, skuMap }) {
     ])
   );
   const queueItemsToCreate = [];
+  const fdmItems = [];
 
   (Array.isArray(items) ? items : []).forEach((item) => {
     const sku = normalizeSku(item?.sku || item?.partSku);
@@ -2988,6 +2991,15 @@ function syncAwaitingPartsToPrintQueue({ shop, staff, items, skuMap }) {
     const queueResult = result.queues[queueKey] || makeQueueResult(queueKey);
     result.queues[queueKey] = queueResult;
 
+    if (queueKey === 'fdm') {
+      // This request belongs to this order. Another order (or a manual batch)
+      // for the same SKU must never stand in for its required fresh parts.
+      fdmItems.push({ sku, quantity: Math.max(1, Math.floor(Number(item?.quantity) || 1)),
+        title: String(sheetRow.title || sku).trim(), location: String(sheetRow.location || '').trim(),
+        isRework: /^yes$/i.test(String(sheetRow.rework || '').trim()) });
+      return;
+    }
+
     if (activePrintQueueCardSkus.has(sku)) {
       result.alreadyQueuedSkus.push(sku);
       queueResult.alreadyQueuedSkus.push(sku);
@@ -3007,6 +3019,18 @@ function syncAwaitingPartsToPrintQueue({ shop, staff, items, skuMap }) {
     activePrintQueueCardSkusByQueue.set(queueKey, activePrintQueueCardSkus);
   });
 
+  if (String(orderId || '').trim()) {
+    const fdmResult = sessionsStore.syncFdmAwaitingPartsRequest({
+      shop: normalizedShop, orderId, orderNumber, items: fdmItems, createdBy: staff,
+    });
+    Object.assign(result.queues.fdm, fdmResult);
+    result.addedSkus.push(...fdmResult.addedSkus);
+    result.alreadyQueuedSkus.push(...fdmResult.alreadyQueuedSkus);
+    result.existingOrderSkus.push(...fdmResult.existingOrderSkus);
+    result.createdCount += fdmResult.createdCount;
+    result.createdPartCount += fdmResult.createdPartCount;
+  }
+
   if (queueItemsToCreate.length === 0) {
     return result;
   }
@@ -3017,8 +3041,8 @@ function syncAwaitingPartsToPrintQueue({ shop, staff, items, skuMap }) {
     items: queueItemsToCreate,
   });
 
-  result.createdCount = createdItems.length;
-  result.createdPartCount = createdItems.reduce((count, item) => (
+  result.createdCount += createdItems.length;
+  result.createdPartCount += createdItems.reduce((count, item) => (
     count + 1 + (Array.isArray(item.childItems) ? item.childItems.length : 0)
   ), 0);
   createdItems.forEach((item) => {
@@ -5063,13 +5087,15 @@ router.post('/api/awaiting-parts', async (req, res) => {
       }
     }
 
-    if (normalizedAwaitingPartsItems.length > 0 && pickListSheet?.skuMap) {
+    if (normalizedAwaitingPartsItems.length === 0 || pickListSheet?.skuMap) {
       try {
         printQueueUpdate = syncAwaitingPartsToPrintQueue({
           shop,
           staff,
+          orderId: order.id,
+          orderNumber: order.name,
           items: normalizedAwaitingPartsItems,
-          skuMap: pickListSheet.skuMap,
+          skuMap: pickListSheet?.skuMap || new Map(),
         });
       } catch (printQueueErr) {
         console.error('Failed to sync awaiting parts to print queue:', printQueueErr);
@@ -5778,6 +5804,7 @@ router.get('/api/print-queue', async (req, res) => {
     const reservations = sessionsStore.getPrintBuildReservations({ shop: auth.shop });
     const fdmReservations = queueKey === 'fdm' ? sessionsStore.getFdmReservations({ shop: auth.shop }) : {};
     const fdmLookaheadAllowances = queueKey === 'fdm' ? sessionsStore.getFdmLookaheadQueueAllowances({ shop: auth.shop }) : {};
+    const fdmRequestSources = queueKey === 'fdm' ? sessionsStore.getFdmPrintRequestSources({ shop: auth.shop }) : {};
 
     return res.json({
       success: true,
@@ -5787,7 +5814,8 @@ router.get('/api/print-queue', async (req, res) => {
       items: itemsWithAwaitingParts.map((item) => {
         const fdmProgress = queueKey === 'fdm' ? sessionsStore.getFdmProgress({ shop: auth.shop, id: item.id }) : null;
         return { ...item, savedBuild: reservations[item.id] || null,
-          ...(queueKey === 'fdm' ? { fdmLookahead: fdmLookaheadAllowances[item.id] || null } : {}),
+          ...(queueKey === 'fdm' ? { fdmLookahead: fdmLookaheadAllowances[item.id] || null,
+            fdmRequestSources: fdmRequestSources[item.id] || [] } : {}),
           ...(fdmProgress ? { fdmProgress: { ...fdmProgress,
             required: fdmProgress.components.reduce((sum, part) => sum + part.required, 0) },
           fdmReservation: fdmReservations[item.id] || (fdmProgress.good > 0

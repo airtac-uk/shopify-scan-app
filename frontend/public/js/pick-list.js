@@ -1326,23 +1326,32 @@ function formatSkuSummary(skus, maxVisible = 3) {
 
 function formatAwaitingPrintQueueMessage(update) {
   if (!update) return '';
+  const uniqueSkus = (values) => Array.from(new Set((Array.isArray(values) ? values : [])
+    .map(normalizeDisplaySku).filter(Boolean)));
 
   const queueEntries = Object.values(update.queues || {})
     .filter((entry) => entry && (
       (Array.isArray(entry.addedSkus) && entry.addedSkus.length > 0)
+      || (entry.queueKey === 'fdm' && Array.isArray(entry.existingOrderSkus) && entry.existingOrderSkus.length > 0)
       || (Array.isArray(entry.alreadyQueuedSkus) && entry.alreadyQueuedSkus.length > 0)
       || (Array.isArray(entry.blockedByQueued) && entry.blockedByQueued.length > 0)
     ));
   if (queueEntries.length > 0) {
     const messages = queueEntries.map((entry) => {
       const queueParts = [];
-      const addedSkus = Array.isArray(entry.addedSkus) ? entry.addedSkus : [];
-      const alreadyQueuedSkus = Array.isArray(entry.alreadyQueuedSkus) ? entry.alreadyQueuedSkus : [];
+      const addedSkus = uniqueSkus(entry.addedSkus);
+      const existingOrderSkus = entry.queueKey === 'fdm'
+        ? uniqueSkus(entry.existingOrderSkus).filter((sku) => !addedSkus.includes(sku)) : [];
+      const alreadyQueuedSkus = uniqueSkus(entry.alreadyQueuedSkus)
+        .filter((sku) => !addedSkus.includes(sku) && !existingOrderSkus.includes(sku));
       const blockedByQueued = Array.isArray(entry.blockedByQueued) ? entry.blockedByQueued : [];
       const label = String(entry.label || getPrintQueueLabelForKey(entry.queueKey)).trim() || 'Print Queue';
 
       if (addedSkus.length > 0) {
         queueParts.push(`added ${formatSkuSummary(addedSkus)} to Needs Printed`);
+      }
+      if (existingOrderSkus.length > 0) {
+        queueParts.push(`${formatSkuSummary(existingOrderSkus)} already requested for this order`);
       }
       if (alreadyQueuedSkus.length > 0) {
         queueParts.push(`${formatSkuSummary(alreadyQueuedSkus)} already queued`);
@@ -1380,14 +1389,19 @@ function formatAwaitingPrintQueueMessage(update) {
   }
 
   const parts = [];
-  const addedSkus = Array.isArray(update.addedSkus) ? update.addedSkus : [];
-  const alreadyQueuedSkus = Array.isArray(update.alreadyQueuedSkus) ? update.alreadyQueuedSkus : [];
+  const addedSkus = uniqueSkus(update.addedSkus);
+  const existingOrderSkus = uniqueSkus(update.existingOrderSkus).filter((sku) => !addedSkus.includes(sku));
+  const alreadyQueuedSkus = uniqueSkus(update.alreadyQueuedSkus)
+    .filter((sku) => !addedSkus.includes(sku) && !existingOrderSkus.includes(sku));
   const notPrintableSkus = Array.isArray(update.notPrintableSkus) ? update.notPrintableSkus : [];
   const missingSkus = Array.isArray(update.missingSkus) ? update.missingSkus : [];
   const blockedByQueued = Array.isArray(update.blockedByQueued) ? update.blockedByQueued : [];
 
   if (addedSkus.length > 0) {
     parts.push(`added ${formatSkuSummary(addedSkus)} to Needs Printed`);
+  }
+  if (existingOrderSkus.length > 0) {
+    parts.push(`${formatSkuSummary(existingOrderSkus)} already requested for this order`);
   }
   if (alreadyQueuedSkus.length > 0) {
     parts.push(`${formatSkuSummary(alreadyQueuedSkus)} already in the print queue`);

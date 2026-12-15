@@ -264,3 +264,33 @@ test('awaiting-parts conversion validates attribution and merges duplicate order
   assert.throws(() => awaitingDemands([{ partSku: 'PART', totalQuantity: 5 }]), /order references/);
   assert.throws(() => awaitingDemands([{ partSku: 'PART', orders: [{ orderId: 'one', quantity: -2 }] }]), /invalid order or quantity/);
 });
+
+test('an immediate Awaiting Parts update replaces cached status and supersedes a slow scan without an error banner', async () => {
+  let release, failures = 0;
+  const waiting = new Promise(resolve => { release = resolve; });
+  let persisted = { snapshotStartedAt: '2026-12-15T11:59:00.000Z', lastScannedAt: '2026-12-15T11:59:00.000Z',
+    requiredQuantity: 1, unpickedOrderCount: 1, awaitingOrderCount: 0, error: null };
+  const store = {
+    getFdmLookaheadStatus: () => persisted,
+    reconcileFdmLookahead: () => { throw Object.assign(new Error('Newer local request'), { code: 'FDM_LOOKAHEAD_STALE' }); },
+    recordFdmLookaheadFailure: () => { failures++; },
+  };
+  const service = createFdmLookaheadService({ store, now: () => new Date('2026-12-15T12:00:00.000Z'),
+    fetchOrders: async () => { await waiting; return { complete: true, orders: [order()] }; },
+    fetchSheet: async () => ({ skuMap: sheet() }) });
+  const scanning = service.refresh({ shop, force: true });
+  await Promise.resolve();
+  persisted = { ...persisted, snapshotStartedAt: '2026-12-15T12:00:00.001Z', lastScannedAt: '2026-12-15T12:00:00.001Z',
+    requiredQuantity: 2, unpickedOrderCount: 0, awaitingOrderCount: 1 };
+  assert.equal(service.getStatus({ shop }).requiredQuantity, 2);
+  assert.equal(service.getStatus({ shop }).awaitingOrderCount, 1);
+  release();
+  const latest = await scanning;
+  assert.equal(latest.requiredQuantity, 2); assert.equal(latest.state, 'idle'); assert.equal(latest.error, null);
+  assert.equal(failures, 0); assert.equal(service.getStatus({ shop }).requiredQuantity, 2);
+});
+
+test('Awaiting Parts provenance carries the reporting operator from the local order request', () => {
+  const demands = awaitingDemands([{ partSku: 'PART', orders: [{ orderId: 'one', quantity: 2, reportedBy: 'Operator' }] }]);
+  assert.equal(demands[0].requestedBy, 'Operator');
+});

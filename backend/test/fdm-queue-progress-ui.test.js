@@ -221,3 +221,48 @@ test('a rejected close leaves the printed target intact and displays the server 
   assert.equal(f.run('printQueueItems[0].stageKey'), 'needs_printed');
   assert.equal(f.calls.length, 1);
 });
+
+test('FDM request sources identify linked orders, exact quantities and current request stage', () => {
+  const value = item({ notes: 'A note is not a request source', fdmRequestSources: [
+    { type: 'unpicked', orderId: 'one', orderNumber: 'AT123', sku: 'TEST-PART', quantity: 2, active: true },
+    { type: 'awaiting', orderId: 'two', orderNumber: 'AT124', sku: 'TEST-PART', quantity: 3, active: true, requestedBy: 'Operator' },
+  ] });
+  const html = fixture().card(value);
+  assert.match(html, /Requested for/);
+  assert.match(html, /<strong>AT123<\/strong> ×2<span>Unpicked order<\/span>/);
+  assert.match(html, /<strong>AT124<\/strong> ×3<span>Awaiting parts · Requested by Operator<\/span>/);
+  assert.ok(html.indexOf('<strong>AT124') < html.indexOf('<strong>AT123'));
+  assert.doesNotMatch(html, /Source:<\/strong> Catalogue request/);
+  assert.match(html, /A note is not a request source/);
+});
+
+test('changing the same request from unpicked to Awaiting Parts changes its source label without adding another source', () => {
+  const source = { type: 'unpicked', orderId: 'one', orderNumber: 'AT123', sku: 'TEST-PART', quantity: 2, active: true };
+  const f = fixture();
+  const html = f.card(item({ fdmRequestSources: [{ ...source, type: 'awaiting' }] }));
+  assert.equal((html.match(/<strong>AT123<\/strong>/g) || []).length, 1);
+  assert.match(html, /AT123<\/strong> ×2<span>Awaiting parts/);
+  assert.doesNotMatch(html, /Unpicked order/);
+});
+
+test('uploaded and unlinked catalogue requests show their structured source and creator without guessing from notes', () => {
+  const f = fixture();
+  const uploaded = f.card(item({ sourceType: 'custom', createdBy: '<script>Operator</script>', notes: 'FDM order lookahead: AT999 ×20' }));
+  assert.match(uploaded, /Source:<\/strong> Uploaded prototype · Requested by &lt;script&gt;Operator&lt;\/script&gt;/);
+  assert.doesNotMatch(uploaded, /<strong>AT999|<script>/);
+  const manual = f.card(item({ createdBy: 'Operator', notes: 'awaiting parts' }));
+  assert.match(manual, /Source:<\/strong> Catalogue request · Requested by Operator/);
+  assert.doesNotMatch(manual, /Requested for/);
+});
+
+test('historical request sources are labelled without claiming completion, preserve child SKUs and escape data', () => {
+  const value = item({ childItems: [{ sku: '<PART>', quantity: 2 }], fdmRequestSources: [
+    { type: 'awaiting', orderId: 'one', orderNumber: '<AT123>', sku: '<PART>', quantity: 2, active: false },
+    { type: 'unpicked', orderId: 'invalid', orderNumber: 'ATINVALID', quantity: -1 },
+  ] });
+  const html = fixture().card(value);
+  assert.match(html, /class="fdm-request-sources__previous"/);
+  assert.match(html, /<strong>&lt;AT123&gt;<\/strong> ×2 · &lt;PART&gt;<span>Awaiting parts · Previous request/);
+  assert.doesNotMatch(html, /<AT123>|ATINVALID|Order completed/);
+  assert.doesNotMatch(fixture('sls').card(value), /fdm-request-sources|Requested for|Previous request/);
+});
