@@ -150,7 +150,7 @@ test('related families prefer the same four-build batch, but later batches still
   assert.equal(planner.summary().fittedModels, 6);
 });
 
-test('queued prototypes follow awaiting demand and precede catalogue stock and overstock', () => {
+test('queued prototypes precede awaiting demand, catalogue stock and overstock', () => {
   const values = [
     ...copies('OVERSTOCK', 1, { sourceType: 'custom', purpose: 'overstock' }),
     ...copies('CATALOGUE', 2, { sourceType: 'catalog', planning: { familyKey: 'ADAPTER', queuedAt: '2020-01-01' } }),
@@ -163,12 +163,13 @@ test('queued prototypes follow awaiting demand and precede catalogue stock and o
   while (planner.remainingCount) {
     const offer = planner.next(); selected.push(offer.jobs[0].sku); fit(planner, offer);
   }
-  assert.deepEqual(selected, ['AWAITED', 'PROTOTYPE', 'PROTOTYPE', 'CATALOGUE', 'CATALOGUE', 'OVERSTOCK']);
+  assert.deepEqual(selected, ['PROTOTYPE', 'PROTOTYPE', 'AWAITED', 'CATALOGUE', 'CATALOGUE', 'OVERSTOCK']);
   assert.equal(planner.summary().fittedModels, values.length);
 });
 
 test('prototype age wins over the current family window and survives native overflow', () => {
   const values = [
+    ...copies('ANCHOR-PROTO', 1, { sourceType: 'custom', planning: { familyKey: 'FAMILY-A', queuedAt: '2026-12-13' } }),
     ...copies('NEWER-PROTO', 2, { sourceType: 'custom', planning: { familyKey: 'FAMILY-A', queuedAt: '2026-12-15' } }),
     ...copies('OLDER-PROTO', 1, { sourceType: 'custom', planning: { familyKey: 'FAMILY-B', queuedAt: '2026-12-14' } }),
     ...copies('AWAITED', 1, { planning: { awaiting: true, familyKey: 'FAMILY-A' } }),
@@ -176,16 +177,19 @@ test('prototype age wins over the current family window and survives native over
   ];
   const planner = createPreformCandidatePlanner({ jobs: values, options: { maxOrdinaryUnits: 2 } });
   const first = planner.next();
-  assert.deepEqual(first.jobs.map(job => job.sku), ['AWAITED', 'OLDER-PROTO']);
+  assert.deepEqual(first.jobs.map(job => job.sku), ['ANCHOR-PROTO', 'OLDER-PROTO']);
   fit(planner, first, 1);
   const retry = planner.next();
   assert.deepEqual(retry.jobs.map(job => job.sku), ['OLDER-PROTO', 'NEWER-PROTO']);
   fit(planner, retry);
   const rest = planner.next();
-  assert.deepEqual(rest.jobs.map(job => job.sku), ['NEWER-PROTO', 'STOCK']);
+  assert.deepEqual(rest.jobs.map(job => job.sku), ['NEWER-PROTO', 'AWAITED']);
   fit(planner, rest);
+  const final = planner.next();
+  assert.deepEqual(final.jobs.map(job => job.sku), ['STOCK']);
+  fit(planner, final);
   assert.equal(planner.remainingCount, 0);
-  assert.equal(planner.summary().fittedModels, 5);
+  assert.equal(planner.summary().fittedModels, 6);
 });
 
 test('Drive-backed catalogue parts are not prototypes and saved custom jobs retain priority without a SKU', () => {

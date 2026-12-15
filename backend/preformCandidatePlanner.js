@@ -183,21 +183,21 @@ function createPreformCandidatePlanner({ jobs = [], packingConfig = {}, options 
       if (key) bundleRanks.set(key, Math.min(bundleRanks.get(key) ?? Infinity, entry.index));
     }
     const familyMatch = entry => families(entry.job).some(key => activeFamilies.has(key));
-    const category = entry => entry.job.planning?.awaiting === true ? 0
-      : purpose(entry.job) === 'overstock' ? 3
-        : entry.job.sourceType === 'custom' ? 1 : 2;
+    const category = entry => entry.job.sourceType === 'custom' && purpose(entry.job) !== 'overstock' ? 0
+      : entry.job.planning?.awaiting === true ? 1
+        : purpose(entry.job) === 'overstock' ? 3 : 2;
     function compare(a, b) {
       const aCategory = category(a), bCategory = category(b);
       if (aCategory !== bCategory) return aCategory - bCategory;
-      if (aCategory === 0) {
+      if (aCategory === 1) {
         const waiting = compareTime(a.job.planning.waitingSince, b.job.planning.waitingSince);
         if (waiting) return waiting;
         const blocked = (Number(b.job.planning.blockedOrderCount) || 0) - (Number(a.job.planning.blockedOrderCount) || 0);
         if (blocked) return blocked;
       }
-      // Uploaded jobs are prototypes. Offer them before catalogue stock,
+      // Uploaded jobs are prototypes. Offer them before waiting orders and stock,
       // oldest first, even when another family anchors this printer batch.
-      if (aCategory === 1) {
+      if (aCategory === 0) {
         const queued = compareTime(a.job.planning?.queuedAt || a.job.createdAt, b.job.planning?.queuedAt || b.job.createdAt);
         if (queued) return queued;
       }

@@ -739,7 +739,7 @@ test('uploaded custom STLs preserve their job name, quantity and special instruc
   assert.ok(result.preform.builds.flatMap((build) => build.parts).every((part) => part.notes === custom.notes));
 });
 
-test('awaited catalogue copies precede uploaded prototypes, which precede stock across native capacity overflow', async t => {
+test('uploaded prototypes precede awaited catalogue copies and stock across native capacity overflow', async t => {
   const uploaded = file('upload', { id: 'Dropped_Prototype_File', name: 'brace-prototype.stl',
     appProperties: { printQueueUpload: 'true' } });
   const f = fixture(t, { files: [file('A'), file('B'), uploaded], capacity: 1 });
@@ -761,12 +761,12 @@ test('awaited catalogue copies precede uploaded prototypes, which precede stock 
     const jobs = clean(manifest.preformBuilds.flatMap(build => build.jobs));
     assert.equal(jobs.length, 6);
     assert.equal(new Set(jobs.map(job => job.instanceName)).size, 6);
-    assert.equal(jobs[0].sku, 'B');
-    assert.equal(jobs[0].planning.awaiting, true);
+    assert.deepEqual(jobs.slice(0, 2).map(job => job.sourceType), ['custom', 'custom']);
+    assert.equal(jobs[2].sku, 'B');
+    assert.equal(jobs[2].planning.awaiting, true);
     assert.equal(jobs.filter(job => job.planning.awaiting).length, 1, 'surplus B copies remain ordinary stock');
-    assert.deepEqual(jobs.slice(1, 3).map(job => job.sourceType), ['custom', 'custom']);
     assert.ok(jobs.slice(3).every(job => job.sourceType === 'catalog' && !job.planning.awaiting));
-    for (const job of jobs.slice(1, 3)) {
+    for (const job of jobs.slice(0, 2)) {
       assert.equal(job.title, custom.title);
       assert.equal(job.notes, custom.notes);
       assert.equal(job.customFileUrl, custom.customFileUrl);
@@ -778,7 +778,7 @@ test('awaited catalogue copies precede uploaded prototypes, which precede stock 
     }
     assert.deepEqual(clean(manifest.preformBuilds.map(build => build.importedCount)), [1, 1, 1, 1, 1, 1]);
     const fileJobs = JSON.parse(fs.readFileSync(manifest.preformFormFilePath, 'utf8')).flat();
-    assert.deepEqual(fileJobs.slice(1, 3).map(model => model.name), jobs.slice(1, 3).map(job => job.instanceName));
+    assert.deepEqual(fileJobs.slice(0, 2).map(model => model.name), jobs.slice(0, 2).map(job => job.instanceName));
     assert.equal(f.scenes.size, 0);
   };
   // This fixture's native packer honours the admission order, exposing which
