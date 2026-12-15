@@ -6,6 +6,7 @@ const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
+const { performance } = require('node:perf_hooks');
 
 const LABEL = 'me.airtac.fdm-bridge';
 const xml = value => String(value).replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' }[char]));
@@ -115,7 +116,9 @@ function createPrivateLog(file, uid) {
 }
 
 function installService(options = {}) {
-  const { platform = process.platform, spawnSyncImpl = spawnSync } = options;
+  const { platform = process.platform, spawnSyncImpl = spawnSync,
+    waitSyncImpl = milliseconds => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds),
+    nowMs = () => performance.now() } = options;
   if (platform !== 'darwin') throw new Error('The per-user bridge service is supported on macOS only.');
   const plan = createServicePlan({ ...options, requireStatusOnly: true });
   const launchDirectory = path.dirname(plan.plistPath);
@@ -140,13 +143,25 @@ function installService(options = {}) {
     try { fs.writeFileSync(fd, plan.plist); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
     fs.renameSync(temporary, plan.plistPath);
   } finally { fs.rmSync(temporary, { force: true }); }
-  const invoke = args => spawnSyncImpl('/bin/launchctl', args, {
-    shell: false, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 10000,
+  const invoke = (args, timeout = 10000) => spawnSyncImpl('/bin/launchctl', args, {
+    shell: false, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout,
   });
   const stopped = invoke(['bootout', `gui/${plan.uid}/${LABEL}`]);
   if (stopped.error || ![0, 3, 113].includes(stopped.status)) throw new Error('The previous bridge service could not be stopped. No replacement was started.');
-  const started = invoke(['bootstrap', `gui/${plan.uid}`, plan.plistPath]);
-  if (started.error || started.status !== 0) throw new Error('The status-only bridge service could not be started. Check the private service logs and LaunchAgent configuration.');
+  // launchd can acknowledge bootout before releasing the old job label.
+  // Retry only loading, never stopping again; bound the whole bootstrap phase.
+  const deadline = nowMs() + 2500, retryDelays = [250, 500];
+  let started;
+  for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+    const remaining = Math.floor(deadline - nowMs());
+    if (remaining <= 0) break;
+    started = invoke(['bootstrap', `gui/${plan.uid}`, plan.plistPath], remaining);
+    if (!started.error && started.status === 0) break;
+    const delay = retryDelays[attempt];
+    if (!delay || deadline - nowMs() <= delay) break;
+    waitSyncImpl(delay);
+  }
+  if (!started || started.error || started.status !== 0) throw new Error('The status-only bridge service could not be started. Check the private service logs and LaunchAgent configuration.');
   return { label: LABEL, plistPath: plan.plistPath, logDirectory: plan.logDirectory, printingEnabled: false };
 }
 

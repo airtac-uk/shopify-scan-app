@@ -19,6 +19,7 @@ function fixture(t, overrides = {}) {
   fs.writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
   const calls = [];
   const options = { configPath, homeDir, uid: process.getuid(), platform: 'darwin',
+    waitSyncImpl: () => {},
     spawnSyncImpl: (file, args, options) => { calls.push({ file, args, options }); return { status: 0 }; } };
   return { directory, root, homeDir, configPath, config, calls, options };
 }
@@ -51,7 +52,9 @@ test('explicit mocked installation creates private service files then invokes la
     ['/bin/launchctl', ['bootout', `gui/${process.getuid()}/${LABEL}`]],
     ['/bin/launchctl', ['bootstrap', `gui/${process.getuid()}`, result.plistPath]],
   ]);
-  assert.ok(f.calls.every(call => call.options.shell === false && call.options.timeout === 10000));
+  assert.ok(f.calls.every(call => call.options.shell === false));
+  assert.equal(f.calls[0].options.timeout, 10000);
+  assert.ok(f.calls[1].options.timeout > 0 && f.calls[1].options.timeout <= 2500);
   assert.doesNotMatch(JSON.stringify(f.calls), /SECRET/);
   assert.doesNotMatch(fs.readFileSync(result.plistPath, 'utf8'), /SECRET/);
   assert.deepEqual(JSON.parse(fs.readFileSync(f.configPath, 'utf8')), f.config);
@@ -144,4 +147,56 @@ test('the command line requires an explicit mode and configuration path with no 
   for (const args of [[], ['--config', '/private/config.json'], ['--install'], ['--install', '--printplist', '--config', '/private/config.json'], ['--install', '--config', '--printplist']]) {
     assert.throws(() => parseArguments(args), /exactly one/);
   }
+});
+
+test('asynchronous launchd label release retries bootstrap without another bootout', t => {
+  const f = fixture(t), calls = [], waits = []; let elapsed = 0, attempts = 0;
+  f.options.nowMs = () => elapsed;
+  f.options.waitSyncImpl = milliseconds => { waits.push(milliseconds); elapsed += milliseconds; };
+  f.options.spawnSyncImpl = (file, args, options) => {
+    calls.push({ file, args, options });
+    if (args[0] === 'bootout') return { status: 0 };
+    attempts++;
+    return { status: attempts < 3 ? 5 : 0, stderr: 'private launchd diagnostic' };
+  };
+  assert.equal(installService(f.options).label, LABEL);
+  assert.deepEqual(calls.map(call => call.args[0]), ['bootout', 'bootstrap', 'bootstrap', 'bootstrap']);
+  assert.deepEqual(waits, [250, 500]);
+  assert.deepEqual(calls.slice(1).map(call => call.options.timeout), [2500, 2250, 1750]);
+  assert.equal(elapsed, 750);
+});
+
+test('exhausted bootstrap retries fail clearly, redact output and never repeatedly stop the service', t => {
+  const f = fixture(t), calls = [], waits = []; let elapsed = 0;
+  f.options.nowMs = () => elapsed;
+  f.options.waitSyncImpl = milliseconds => { waits.push(milliseconds); elapsed += milliseconds; };
+  f.options.spawnSyncImpl = (_file, args) => {
+    calls.push(args[0]); return { status: args[0] === 'bootout' ? 3 : 5, stderr: 'SECRET launchd diagnostic' };
+  };
+  assert.throws(() => installService(f.options), { message: 'The status-only bridge service could not be started. Check the private service logs and LaunchAgent configuration.' });
+  assert.deepEqual(calls, ['bootout', 'bootstrap', 'bootstrap', 'bootstrap']);
+  assert.deepEqual(waits, [250, 500]); assert.ok(elapsed < 3000);
+});
+
+test('a bootstrap timeout consumes the phase deadline and does not trigger more loading or stopping', t => {
+  const f = fixture(t), calls = [], waits = []; let elapsed = 0;
+  f.options.nowMs = () => elapsed;
+  f.options.waitSyncImpl = milliseconds => { waits.push(milliseconds); elapsed += milliseconds; };
+  f.options.spawnSyncImpl = (_file, args, options) => {
+    calls.push(args[0]);
+    if (args[0] === 'bootout') return { status: 0 };
+    elapsed += options.timeout;
+    return { status: null, error: new Error('SECRET timed-out command') };
+  };
+  assert.throws(() => installService(f.options), /status-only bridge service could not be started/);
+  assert.deepEqual(calls, ['bootout', 'bootstrap']); assert.deepEqual(waits, []);
+  assert.equal(elapsed, 2500);
+});
+
+test('a failed bootout never enters the bootstrap retry phase', t => {
+  const f = fixture(t), calls = [], waits = [];
+  f.options.waitSyncImpl = milliseconds => waits.push(milliseconds);
+  f.options.spawnSyncImpl = (_file, args) => { calls.push(args[0]); return { status: 5 }; };
+  assert.throws(() => installService(f.options), /No replacement was started/);
+  assert.deepEqual(calls, ['bootout']); assert.deepEqual(waits, []);
 });
