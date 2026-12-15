@@ -739,6 +739,60 @@ test('uploaded custom STLs preserve their job name, quantity and special instruc
   assert.ok(result.preform.builds.flatMap((build) => build.parts).every((part) => part.notes === custom.notes));
 });
 
+test('awaited catalogue copies precede uploaded prototypes, which precede stock across native capacity overflow', async t => {
+  const uploaded = file('upload', { id: 'Dropped_Prototype_File', name: 'brace-prototype.stl',
+    appProperties: { printQueueUpload: 'true' } });
+  const f = fixture(t, { files: [file('A'), file('B'), uploaded], capacity: 1 });
+  const custom = item('', 2, { id: 90, sourceType: 'custom', title: 'Brace prototype',
+    customFileName: uploaded.name, customFileUrl: `https://drive.google.com/file/d/${uploaded.id}/view`,
+    notes: 'Prototype fit check\nLeave undyed', createdAt: '2026-12-15T10:00:00Z' });
+  const items = [item('A', 2, { createdAt: '2026-12-01T08:00:00Z' }),
+    item('B', 2, { id: 2, createdAt: '2026-12-02T08:00:00Z' }), custom];
+  const [key] = f.service.getPrintQueueOrientationKeys([custom]);
+  await assert.rejects(f.prepare(items), error => error.code === 'PRINT_ORIENTATION_REQUIRED'
+    && error.orientationRequired.some(requirement => requirement.sku === key));
+  assert.equal(f.preformCalls().length, 0, 'prototype priority never bypasses the saved-pose gate');
+  const orientation = { x: .3, y: -.2, z: .1 };
+  const settings = { partOrientations: { ...f.settings.partOrientations, [key]: saved(uploaded, orientation) },
+    planning: { version: 1, batchSize: 4, awaiting: [{ sku: 'B', quantity: 1,
+      orderKey: 'a'.repeat(64), waitingSince: '2026-12-13T08:00:00Z' }] } };
+  const result = await f.prepare(items, settings);
+  const assertPriority = manifest => {
+    const jobs = clean(manifest.preformBuilds.flatMap(build => build.jobs));
+    assert.equal(jobs.length, 6);
+    assert.equal(new Set(jobs.map(job => job.instanceName)).size, 6);
+    assert.equal(jobs[0].sku, 'B');
+    assert.equal(jobs[0].planning.awaiting, true);
+    assert.equal(jobs.filter(job => job.planning.awaiting).length, 1, 'surplus B copies remain ordinary stock');
+    assert.deepEqual(jobs.slice(1, 3).map(job => job.sourceType), ['custom', 'custom']);
+    assert.ok(jobs.slice(3).every(job => job.sourceType === 'catalog' && !job.planning.awaiting));
+    for (const job of jobs.slice(1, 3)) {
+      assert.equal(job.title, custom.title);
+      assert.equal(job.notes, custom.notes);
+      assert.equal(job.customFileUrl, custom.customFileUrl);
+      assert.equal(job.driveFileId, uploaded.id);
+      assert.equal(job.quantity, 1);
+      assert.equal(job.sourcePartQuantity, 2);
+      assert.deepEqual(job.queueItemIds, [90]);
+      assert.deepEqual(job.orientation, orientation);
+    }
+    assert.deepEqual(clean(manifest.preformBuilds.map(build => build.importedCount)), [1, 1, 1, 1, 1, 1]);
+    const fileJobs = JSON.parse(fs.readFileSync(manifest.preformFormFilePath, 'utf8')).flat();
+    assert.deepEqual(fileJobs.slice(1, 3).map(model => model.name), jobs.slice(1, 3).map(job => job.instanceName));
+    assert.equal(f.scenes.size, 0);
+  };
+  // This fixture's native packer honours the admission order, exposing which
+  // candidates the application offers first without asserting native geometry
+  // will always choose the same fitted order for arbitrary real models.
+  assertPriority(result.manifest);
+  result.manifest.sourceQueueItems = items;
+  const repacked = await f.service.updateSavedPreformProject({
+    project: { id: result.manifest.buildId, revision: 1, manifest: result.manifest },
+    operation: 'repack', settings,
+  });
+  assertPriority(repacked.manifest);
+});
+
 test('FORM builds repack and accept overstock without library records, preserving native poses and quantities', async (t) => {
   const native = file('A', { name: 'A.form' });
   const f = fixture(t, { files: [native] });
