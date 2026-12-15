@@ -8,3 +8,5 @@ backend/db/*.db-*
 backend/tmp/
 backend/uploads/
 .DS_Store
+deploy/fdm-bridge/*.local.json
+deploy/fdm-bridge/state/

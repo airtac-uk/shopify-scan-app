@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>FDM Print Queue</title>
   <link rel="stylesheet" href="css/style.css?v=upload-feedback-20261214" />
+  <link rel="stylesheet" href="/css/fdm-printers.css?v=fdm-printers-20261215" />
   <script type="importmap">
     {
       "imports": {
@@ -24,6 +25,7 @@
         <a href="/order_flow.html" class="pick-list-link">Monitor</a>
         <a href="/awaiting_parts.html" class="pick-list-link">Awaiting Parts Queue</a>
         <a href="/putting_away.html" class="pick-list-link">Part Explorer</a>
+        <a href="/fdm_printers.html" class="pick-list-link">Printer Dashboard</a>
       </nav>
       <h1>FDM Print Queue</h1>
       <p>FDM print jobs with STL and 3MF files from Google Drive.</p>
@@ -40,6 +42,12 @@
       </div>
       <p id="printQueueStatus" class="print-queue-status" data-type="info">Ready.</p>
       <div id="printQueueStatusActions" class="print-queue-status-actions" aria-live="polite"></div>
+    </section>
+
+    <section class="print-queue-panel fdm-printers-summary" aria-labelledby="fdmPrinterSummaryTitle" data-fdm-printers-mode="summary">
+      <div class="fdm-printers-toolbar"><div><h2 id="fdmPrinterSummaryTitle">FDM printers</h2><p id="fdmPrintersUpdated" class="print-queue-muted">Waiting for printer status.</p></div><a class="print-queue-status-action" href="/fdm_printers.html">Open printer dashboard</a></div>
+      <p id="fdmPrintersStatus" class="fdm-printers-status" role="status" aria-live="polite">Loading printers…</p>
+      <div id="fdmPrinterCards" class="fdm-printer-grid" aria-label="Workshop printer status"></div>
     </section>
 
     <section class="print-queue-entry-grid">
@@ -82,7 +90,8 @@
   <script src="/js/employee-shell.js"></script>
   <script src="js/secondary-locations.js?v=request-clears-overstock-20261214"></script>
   <script src="js/preform-task-progress.js?v=build-progress-20261214"></script>
-  <script src="js/print-queue.js?v=build-approval-20261214"></script>
+  <script src="js/print-queue.js?v=fdm-printer-progress-20261215"></script>
   <script src="js/print-file-drop.js?v=upload-feedback-20261214"></script>
+  <script src="/js/fdm-printers.js?v=fdm-printers-20261215"></script>
 </body>
 </html>

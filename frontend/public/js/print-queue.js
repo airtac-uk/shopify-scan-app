@@ -1227,6 +1227,34 @@ function renderCatalog() {
   `;
 }
 
+function isPrinterManagedFdmItem(item) {
+  return PRINT_QUEUE_KEY === 'fdm' && Boolean(item?.fdmReservation?.managed
+    || Number(item?.fdmProgress?.reserved) > 0 || Number(item?.fdmProgress?.good) > 0);
+}
+
+function renderFdmQueueProgress(item) {
+  if (PRINT_QUEUE_KEY !== 'fdm' || !item.fdmProgress) return '';
+  const progress = item.fdmProgress;
+  const parts = Array.isArray(progress.components) ? progress.components : [];
+  const count = value => Math.max(0, Math.floor(Number(value) || 0));
+  const required = progress.required != null ? count(progress.required)
+    : parts.length ? parts.reduce((sum, part) => sum + count(part.required), 0) : count(item.quantity);
+  const good = count(progress.good), reserved = count(progress.reserved);
+  const remaining = progress.remaining != null ? count(progress.remaining) : Math.max(0, required - good - reserved);
+  const manualGood = parts.reduce((sum, part) => sum + count(part.manualGood), 0);
+  return `<div class="fdm-queue-progress"><p><strong>${manualGood > 0 ? 'Completed' : 'Printed'} ${good} / ${required} required</strong>${manualGood > 0 ? ` · ${Math.max(0, good - manualGood)} printed · ${manualGood} reworked` : ''} · ${reserved} reserved · ${remaining} still needed</p>
+    <a href="/fdm_printers.html">${isPrinterManagedFdmItem(item) ? 'Tracked by printer dashboard' : 'Open printer dashboard'}</a>
+    ${parts.length > 1 ? `<ul class="fdm-queue-progress__parts">${parts.map(part => `<li>${escapeHtml(part.sku || part.title || 'Uploaded part')}: ${count(part.good)} / ${count(part.required)} ${part.isRework || count(part.manualGood) > 0 ? 'reworked' : 'printed'} · ${count(part.reserved)} reserved</li>`).join('')}</ul>` : ''}
+    ${progress.manualReworkCompletionAllowed === true && item.stageKey !== 'complete'
+      ? `<p>Only manual rework remains. Finish those parts, then confirm below.</p><button type="button" class="print-queue-put-away-btn" data-fdm-rework-complete="${escapeHtmlAttribute(item.id)}" ${printQueueLoading ? 'disabled' : ''}>Mark rework complete</button>` : ''}</div>`;
+}
+
+function blockPrinterManagedFdmAction(item) {
+  if (!isPrinterManagedFdmItem(item)) return false;
+  setStatus('This job has printer-managed quantities. Use the printer dashboard to finish or resolve its print; completed jobs can still be put away.', 'info');
+  return true;
+}
+
 function renderQueueCard(item) {
   const isCustom = item.sourceType === 'custom';
   const manualCad = isManualCadPrintItem(item);
@@ -1239,6 +1267,7 @@ function renderQueueCard(item) {
   const isDeletePending = String(pendingPrintDeleteItemId) === String(item.id);
   const itemId = String(item.id);
   const isChildrenExpanded = expandedPrintChildItemIds.has(itemId);
+  const printerManaged = isPrinterManagedFdmItem(item);
   const rootSku = String(item.rootSku || '').trim();
   const sku = String(item.sku || '').trim();
   const childItems = Array.isArray(item.childItems) ? item.childItems : [];
@@ -1249,7 +1278,7 @@ function renderQueueCard(item) {
   const quantityBadgeClass = isComplete
     ? 'print-queue-card__qty print-queue-card__qty--location'
     : 'print-queue-card__qty';
-  const quantityControl = isComplete || item.savedBuild
+  const quantityControl = isComplete || item.savedBuild || printerManaged
     ? `<span class="${quantityBadgeClass}" title="${escapeHtmlAttribute(quantityBadgeLabel)}">${escapeHtml(quantityBadgeLabel)}</span>`
     : `
         <div class="print-queue-card__quantity" aria-label="Requested quantity">
@@ -1323,7 +1352,7 @@ function renderQueueCard(item) {
         </button>
       `
     : '';
-  const deleteButton = item.savedBuild ? '' : `
+  const deleteButton = item.savedBuild || printerManaged ? '' : `
     <button
       type="button"
       class="print-queue-delete-btn"
@@ -1335,7 +1364,7 @@ function renderQueueCard(item) {
       &times;
     </button>
   `;
-  const deleteConfirm = isDeletePending && !item.savedBuild
+  const deleteConfirm = isDeletePending && !item.savedBuild && !printerManaged
     ? `
         <div class="print-queue-card__remove-confirm">
           <button
@@ -1403,7 +1432,7 @@ function renderQueueCard(item) {
   return `
     <article
       class="print-queue-card${hasAwaitingPartsOrders ? ' print-queue-card--awaiting-parts' : ''}${item.isRework ? ' print-queue-card--rework' : ''}${highlightedUploadItemIds.has(String(item.id)) ? ' is-new-upload' : ''}"
-      draggable="${item.savedBuild && !item.savedBuild.approved ? 'false' : 'true'}"
+      draggable="${printerManaged || item.savedBuild && !item.savedBuild.approved ? 'false' : 'true'}"
       data-print-item-id="${escapeHtmlAttribute(item.id)}"
       data-print-item-stage="${escapeHtmlAttribute(item.stageKey)}"
       ${awaitingPartsTitle ? `title="${escapeHtmlAttribute(`Orders waiting on these parts: ${awaitingPartsTitle}`)}"` : ''}
@@ -1429,6 +1458,7 @@ function renderQueueCard(item) {
         ${parentMeta}
       </div>
       ${childRows}
+      ${renderFdmQueueProgress(item)}
       ${item.savedBuild ? `<p class="print-build-reservation"><a href="/print_build.html?project=${encodeURIComponent(item.savedBuild.projectId)}">${item.savedBuild.approved ? 'Builds approved — move through the queue' : 'Saved in a build — review or top up'}</a></p>` : ''}
       ${item.notes ? `<p class="print-queue-card__notes">${escapeHtml(item.notes)}</p>` : ''}
       ${deleteConfirm}
@@ -1635,6 +1665,7 @@ async function movePrintItem(itemId, stageKey) {
   if (!Number.isInteger(normalizedId) || normalizedId <= 0 || !normalizedStageKey || printQueueLoading) {
     return;
   }
+  if (blockPrinterManagedFdmAction(printQueueItems.find(item => Number(item.id) === normalizedId))) return;
 
   setLoading(true);
   setStatus(`Moving job to ${getStageLabel(normalizedStageKey)}...`, 'info');
@@ -1667,6 +1698,7 @@ async function updatePrintItemQuantity(itemId, quantity) {
   }
 
   const existingItem = printQueueItems.find((item) => String(item.id) === String(normalizedId));
+  if (blockPrinterManagedFdmAction(existingItem)) return;
   if (existingItem && Number(existingItem.quantity) === safeQuantity) {
     return;
   }
@@ -1692,6 +1724,32 @@ async function updatePrintItemQuantity(itemId, quantity) {
     setStatus(`Error: ${err.message}`, 'error');
     setLoading(false);
     renderBoard();
+  }
+}
+
+async function completeFdmRework(itemId) {
+  const normalizedId = Number(itemId);
+  const item = printQueueItems.find(entry => Number(entry.id) === normalizedId);
+  if (PRINT_QUEUE_KEY !== 'fdm' || !Number.isInteger(normalizedId) || normalizedId <= 0
+    || printQueueLoading || item?.stageKey === 'complete' || item?.fdmProgress?.manualReworkCompletionAllowed !== true) return;
+
+  setLoading(true);
+  renderBoard();
+  setStatus('Recording completed rework…', 'info');
+  try {
+    const response = await fetch(`/api/fdm/queue/${encodeURIComponent(normalizedId)}/rework-complete`, {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    await readJsonResponse(response, 'Failed to complete rework');
+    setLoading(false);
+    await fetchPrintQueue({ silent: true, includeCatalog: false });
+    setStatus('Rework recorded. This job is complete and ready to put away.', 'success');
+  } catch (err) {
+    setLoading(false);
+    renderBoard();
+    setStatus(`Error: ${err.message}`, 'error');
   }
 }
 
@@ -1735,6 +1793,7 @@ async function removePrintItem(itemId) {
   if (!Number.isInteger(normalizedId) || normalizedId <= 0 || printQueueLoading) {
     return;
   }
+  if (blockPrinterManagedFdmAction(printQueueItems.find(item => Number(item.id) === normalizedId))) return;
 
   setLoading(true);
   setStatus('Removing print job...', 'info');
@@ -1901,6 +1960,13 @@ function bindBoardEvents(board) {
 
   board.addEventListener('click', (event) => {
     const target = event.target instanceof Element ? event.target : null;
+    const reworkComplete = target?.closest('[data-fdm-rework-complete]');
+    if (reworkComplete) {
+      event.preventDefault();
+      event.stopPropagation();
+      completeFdmRework(reworkComplete.getAttribute('data-fdm-rework-complete'));
+      return;
+    }
     const quantityStep = target
       ? target.closest('[data-print-quantity-step-id]')
       : null;
@@ -2012,6 +2078,8 @@ function bindBoardEvents(board) {
       : null;
     if (!card) return;
 
+    const item = printQueueItems.find(entry => String(entry.id) === String(card.getAttribute('data-print-item-id')));
+    if (isPrinterManagedFdmItem(item)) { event.preventDefault(); return; }
     draggedPrintItemId = String(card.getAttribute('data-print-item-id') || '');
     card.classList.add('is-dragging');
     if (event.dataTransfer) {

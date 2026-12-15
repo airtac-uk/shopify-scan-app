@@ -10,6 +10,7 @@ const { createPreformProjectStore } = require('./preformProjects');
 const { createPreformTaskStore } = require('./preformTasks');
 const { createPrintQueueUploadStore } = require('./printQueueUploads');
 const { createSecondaryLocationStore } = require('./secondaryLocations');
+const { createFdmDispatchStore } = require('./fdmDispatchStore');
 
 function resolveSessionDbPath() {
   const configuredPath = String(process.env.SESSION_DB || '').trim();
@@ -39,6 +40,9 @@ const preformProjectStore = createPreformProjectStore(db);
 const preformTaskStore = createPreformTaskStore(db);
 const printQueueUploadStore = createPrintQueueUploadStore(db);
 const secondaryLocationStore = createSecondaryLocationStore(db);
+const fdmDispatchStore = createFdmDispatchStore(db, {
+  getAwaitingParts: ({ shop }) => module.exports.getAwaitingPartsSummary({ shop, typeGroup: 'FDM' }).items,
+});
 console.log('Better-SQLite3 DB connected at', dbPath);
 
 function normalizePrintQueueKey(value) {
@@ -1276,6 +1280,7 @@ function addKnownUsersFromColumn(users, { table, column, shop = null } = {}) {
 }
 
 module.exports = {
+  ...fdmDispatchStore,
   ...secondaryLocationStore,
   ...printOrientationRequestStore,
   ...preformProjectStore,
@@ -3339,6 +3344,7 @@ module.exports = {
 
   updatePrintQueueItemStage({ shop, id, stageKey }) {
     return db.transaction(() => {
+      fdmDispatchStore.assertFdmQueueItemUnallocated({ shop, id });
       preformProjectStore.assertPrintQueueItemStageMovable({ shop, id });
       const normalizedShop = String(shop || '').trim();
       const normalizedId = Number(id);
@@ -3386,6 +3392,7 @@ module.exports = {
   },
 
   updatePrintQueueItemQuantity({ shop, id, quantity }) {
+    fdmDispatchStore.assertFdmQueueItemUnallocated({ shop, id });
     preformProjectStore.assertPrintQueueItemUnreserved({ shop, id });
     const normalizedShop = String(shop || '').trim();
     const normalizedId = Number(id);
@@ -3506,6 +3513,7 @@ module.exports = {
 
   removePrintQueueItem({ shop, id, removedBy = null, removedAt = null } = {}) {
     return db.transaction(() => {
+      fdmDispatchStore.assertFdmQueueItemUnallocated({ shop, id });
       preformProjectStore.assertPrintQueueItemUnreserved({ shop, id });
       const normalizedShop = String(shop || '').trim();
       const normalizedId = Number(id);

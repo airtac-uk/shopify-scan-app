@@ -35,6 +35,7 @@ const protectedEmployeePages = new Set([
   '/hyp_ar_production.html',
   '/print_queue.html',
   '/fdm_print_queue.html',
+  '/fdm_printers.html',
   '/print_config.html',
   '/print_build.html',
 ]);

@@ -69,6 +69,8 @@ const { preparePreformBuildFromQueueItems, updateSavedPreformProject, openDriveM
   sendPreformArtifact, isRemotePreformManifest, completePreformWorkerRequest } = require('./preformExecutionService');
 const { createPreformProjectRouter, serializePreformProject, prepareAndSavePreformProject } = require('./preformProjectRoutes');
 const { createPrintUploadRouter } = require('./printUploadRoutes');
+const { createFdmPrinterRouter } = require('./fdmPrinterRoutes');
+const { openFdmDriveFile } = require('./fdmDriveFiles');
 const {
   getShipmentRatesDetailed,
   getShipmentById,
@@ -5754,19 +5756,28 @@ router.get('/api/print-queue', async (req, res) => {
       completeLimit: 80,
     });
     const sheet = await fetchPickListSheet();
+    if (queueKey === 'fdm') sessionsStore.syncFdmReworkFlags({ shop: auth.shop, skuMap: sheet.skuMap });
     const items = applySheetReworkFlags({ items: storedItems, skuMap: sheet.skuMap });
     const itemsWithAwaitingParts = attachAwaitingPartsMatchesToPrintQueueItems({
       shop: auth.shop,
       items,
     });
     const reservations = sessionsStore.getPrintBuildReservations({ shop: auth.shop });
+    const fdmReservations = queueKey === 'fdm' ? sessionsStore.getFdmReservations({ shop: auth.shop }) : {};
 
     return res.json({
       success: true,
       queueKey,
       queue: queueConfig,
       stages: getPrintQueueStages(queueKey),
-      items: itemsWithAwaitingParts.map((item) => ({ ...item, savedBuild: reservations[item.id] || null })),
+      items: itemsWithAwaitingParts.map((item) => {
+        const fdmProgress = queueKey === 'fdm' ? sessionsStore.getFdmProgress({ shop: auth.shop, id: item.id }) : null;
+        return { ...item, savedBuild: reservations[item.id] || null,
+          ...(fdmProgress ? { fdmProgress: { ...fdmProgress,
+            required: fdmProgress.components.reduce((sum, part) => sum + part.required, 0) },
+          fdmReservation: fdmReservations[item.id] || (fdmProgress.good > 0
+            ? { managed: true, completedHistory: true, runIds: [], printerIds: [] } : null) } : {}) };
+      }),
     });
   } catch (err) {
     console.error('Error in /api/print-queue:', err);
@@ -8620,6 +8631,12 @@ router.get('/track/:token', (req, res) => {
 
 
 router.use(createPrintUploadRouter({ store: sessionsStore, resolveAuth: resolveAuthenticatedRequest, service: { getPrintUploadFolders, uploadPrintModelToDrive } }));
+router.use(createFdmPrinterRouter({ store: sessionsStore, resolveAuth: resolveAuthenticatedRequest, openFile: openFdmDriveFile,
+  refreshQueue: async ({ shop, force = false }) => {
+    const sheet = await fetchPickListSheet({ force });
+    sessionsStore.syncFdmReworkFlags({ shop, skuMap: sheet.skuMap });
+  },
+}));
 router.use(createPreformTaskRouter({ store: sessionsStore, resolveAuth: resolveAuthenticatedRequest }));
 router.use(createPreformProjectRouter({
   store: sessionsStore, resolveAuth: resolveAuthenticatedRequest, taskRunner: preformTaskRunner,

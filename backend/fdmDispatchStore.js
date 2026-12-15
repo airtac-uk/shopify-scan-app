@@ -1,0 +1,754 @@
+const crypto = require('node:crypto');
+const { canReworkSheetRow } = require('./printQueueService');
+
+const MODELS = new Set(['H2S', 'H2D', 'X1C']);
+const TELEMETRY_STATES = new Set(['idle', 'printing', 'paused', 'finished', 'failed', 'offline']);
+const TERMINAL_RUNS = new Set(['finished', 'failed', 'cleared']);
+const encode = value => JSON.stringify(value);
+const decode = value => value == null ? null : JSON.parse(value);
+const upper = value => String(value || '').trim().toUpperCase();
+const text = (value, limit = 200) => String(value || '').trim().slice(0, limit);
+const safeErrorText = value => text(value, 1000)
+  .replace(/fdmb_[A-Za-z0-9_-]{43}/g, '[redacted]')
+  .replace(/(bblp:)[^@\s]+@/gi, '$1[redacted]@')
+  .replace(/((?:password|access[_ ]?code|access[_ ]?token|authorization|secret)\s*[:=]\s*)[^\s,;]+/gi, '$1[redacted]').slice(0, 500);
+const positive = value => typeof value === 'number' && Number.isFinite(value) && value > 0;
+const whole = value => Number.isSafeInteger(value) && value >= 0;
+const error = (message, code = 'FDM_DISPATCH_CONFLICT', status = 409) => Object.assign(new Error(message), { code, status });
+function required(value, label) {
+  const result = text(value);
+  if (!result || !/^[A-Za-z0-9][A-Za-z0-9._:@-]{0,199}$/.test(result)) throw error(`A valid ${label} is required.`, 'FDM_INVALID', 400);
+  return result;
+}
+function model(value) {
+  const result = upper(value);
+  if (!MODELS.has(result)) throw error('Choose an H2S, H2D or X1C printer model.', 'FDM_INVALID', 400);
+  return result;
+}
+function nozzle(value) {
+  const result = Number(value);
+  if (!positive(result) || result < .1 || result > 2) throw error('Enter the configured nozzle size in millimetres.', 'FDM_INVALID', 400);
+  return result;
+}
+function material(value) {
+  const raw = upper(value), result = /^PLA[\s_-]+BASIC$/.test(raw) ? 'PLA' : raw;
+  if (!result || result.length > 80) throw error('Enter the configured material.', 'FDM_INVALID', 400);
+  return result;
+}
+function recipeMappings(value) {
+  const output = {};
+  if (value.filamentSlots != null) {
+    if (!Array.isArray(value.filamentSlots) || value.filamentSlots.length > 16
+      || value.filamentSlots.some(slot => !whole(slot?.amsId) || !whole(slot?.slotId) || slot.amsId > 255 || slot.slotId > 255)) {
+      throw error('Filament slots need non-negative AMS and slot IDs.', 'FDM_INVALID', 400);
+    }
+    output.filamentSlots = value.filamentSlots.map(({ amsId, slotId }) => ({ amsId, slotId }));
+  }
+  if (value.extruderMapping != null) {
+    if (!Array.isArray(value.extruderMapping) || value.extruderMapping.length > 16
+      || value.extruderMapping.some(entry => !whole(entry) || entry > 255)) {
+      throw error('Extruder mappings need non-negative extruder IDs.', 'FDM_INVALID', 400);
+    }
+    output.extruderMapping = [...value.extruderMapping];
+  }
+  return output;
+}
+
+function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.randomUUID,
+  telemetryMaxAgeMs = 90000, commandMaxAgeMs = 120000, getAwaitingParts = null } = {}) {
+  db.exec(`CREATE TABLE IF NOT EXISTS fdm_printers (
+    shop TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, model TEXT NOT NULL,
+    nozzleMm REAL NOT NULL, material TEXT NOT NULL, bridgeId TEXT NOT NULL, enabled INTEGER NOT NULL,
+    statusJson TEXT NOT NULL, cycleId TEXT NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL,
+    PRIMARY KEY (shop,id)
+  );
+  CREATE TABLE IF NOT EXISTS fdm_recipes (
+    shop TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL,
+    recipeJson TEXT NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL, PRIMARY KEY(shop,id)
+  );
+  CREATE TABLE IF NOT EXISTS fdm_runs (
+    shop TEXT NOT NULL, id TEXT NOT NULL, printerId TEXT NOT NULL, recipeId TEXT NOT NULL,
+    recipeJson TEXT NOT NULL, state TEXT NOT NULL, jobKey TEXT NOT NULL, clearanceJobKey TEXT,
+    createdBy TEXT, createdAt TEXT NOT NULL, startedAt TEXT, finishedAt TEXT, clearedAt TEXT,
+    goodQuantity INTEGER, surplusQuantity INTEGER NOT NULL DEFAULT 0, surplusQueueItemId INTEGER, error TEXT,
+    reconciledAt TEXT, reconciledBy TEXT, reconciliationResolution TEXT, reconciledGoodQuantity INTEGER,
+    PRIMARY KEY(shop,id)
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS fdm_one_active_printer ON fdm_runs(shop,printerId) WHERE state != 'cleared';
+  CREATE TABLE IF NOT EXISTS fdm_run_allocations (
+    shop TEXT NOT NULL, runId TEXT NOT NULL, queueItemId INTEGER NOT NULL, componentKey TEXT NOT NULL,
+    sku TEXT NOT NULL, quantity INTEGER NOT NULL, goodQuantity INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(shop,runId,queueItemId,componentKey)
+  );
+  CREATE TABLE IF NOT EXISTS fdm_commands (
+    shop TEXT NOT NULL, id TEXT NOT NULL, runId TEXT NOT NULL, printerId TEXT NOT NULL,
+    bridgeId TEXT NOT NULL, status TEXT NOT NULL, workerId TEXT, createdAt TEXT NOT NULL,
+    claimedAt TEXT, updatedAt TEXT NOT NULL, error TEXT, PRIMARY KEY(shop,id), UNIQUE(shop,runId)
+  );
+  CREATE TABLE IF NOT EXISTS fdm_clearance_requests (
+    shop TEXT NOT NULL, id TEXT NOT NULL, printerId TEXT NOT NULL, cycleId TEXT NOT NULL,
+    idempotencyKey TEXT NOT NULL, resultJson TEXT NOT NULL, createdAt TEXT NOT NULL,
+    PRIMARY KEY(shop,id), UNIQUE(shop,idempotencyKey), UNIQUE(shop,printerId,cycleId)
+  );
+  CREATE TABLE IF NOT EXISTS fdm_bridges (
+    shop TEXT NOT NULL,id TEXT NOT NULL,name TEXT NOT NULL,tokenHash TEXT NOT NULL UNIQUE,
+    createdAt TEXT NOT NULL,lastSeenAt TEXT,revokedAt TEXT,PRIMARY KEY(shop,id)
+  );
+  CREATE TABLE IF NOT EXISTS fdm_manual_rework_completions (
+    shop TEXT NOT NULL,queueItemId INTEGER NOT NULL,componentKey TEXT NOT NULL,sku TEXT NOT NULL,
+    quantity INTEGER NOT NULL CHECK(quantity > 0),completedBy TEXT NOT NULL,completedAt TEXT NOT NULL,
+    PRIMARY KEY(shop,queueItemId,componentKey)
+  );
+  CREATE INDEX IF NOT EXISTS fdm_allocations_card ON fdm_run_allocations(shop,queueItemId);
+  CREATE INDEX IF NOT EXISTS fdm_commands_bridge ON fdm_commands(shop,bridgeId,status,createdAt);`);
+  if (!db.prepare('PRAGMA table_info(fdm_runs)').all().some(column => column.name === 'clearanceJobKey')) {
+    db.exec('ALTER TABLE fdm_runs ADD COLUMN clearanceJobKey TEXT');
+  }
+  for (const [name, type] of Object.entries({ reconciledAt: 'TEXT', reconciledBy: 'TEXT',
+    reconciliationResolution: 'TEXT', reconciledGoodQuantity: 'INTEGER' })) {
+    if (!db.prepare('PRAGMA table_info(fdm_runs)').all().some(column => column.name === name)) {
+      db.exec(`ALTER TABLE fdm_runs ADD COLUMN ${name} ${type}`);
+    }
+  }
+  const time = () => new Date(now()).toISOString();
+  const clock = () => new Date(now()).getTime();
+  const normalizeShop = shop => required(shop, 'shop');
+  const printerRow = (shop, id) => db.prepare('SELECT * FROM fdm_printers WHERE shop = ? AND id = ?').get(shop, id);
+  const runRow = (shop, id) => db.prepare('SELECT * FROM fdm_runs WHERE shop = ? AND id = ?').get(shop, id);
+  const activeRun = (shop, printerId) => db.prepare("SELECT * FROM fdm_runs WHERE shop = ? AND printerId = ? AND state != 'cleared'").get(shop, printerId);
+  const bridgeRow = (shop, id) => db.prepare('SELECT * FROM fdm_bridges WHERE shop=? AND id=?').get(shop, id);
+  const publicBridge = row => row ? { id: row.id, name: row.name, createdAt: row.createdAt,
+    lastSeenAt: row.lastSeenAt, revokedAt: row.revokedAt } : null;
+  const allocations = (shop, runId) => db.prepare('SELECT queueItemId,componentKey,sku,quantity,goodQuantity FROM fdm_run_allocations WHERE shop = ? AND runId = ? ORDER BY rowid').all(shop, runId);
+  const readRun = row => row ? { id: row.id, printerId: row.printerId, recipeId: row.recipeId,
+    recipe: decode(row.recipeJson), state: row.state, jobKey: row.jobKey, createdBy: row.createdBy,
+    createdAt: row.createdAt, startedAt: row.startedAt, finishedAt: row.finishedAt, clearedAt: row.clearedAt,
+    goodQuantity: row.goodQuantity, surplusQuantity: row.surplusQuantity,
+    surplusQueueItemId: row.surplusQueueItemId, error: row.error,
+    reconciliation: row.reconciledAt ? { at: row.reconciledAt, by: row.reconciledBy,
+      resolution: row.reconciliationResolution, goodQuantity: row.reconciledGoodQuantity } : null,
+    allocations: allocations(row.shop, row.id) } : null;
+  const readCommand = row => row ? { id: row.id, runId: row.runId, printerId: row.printerId,
+    bridgeId: row.bridgeId, status: row.status, workerId: row.workerId,
+    createdAt: row.createdAt, claimedAt: row.claimedAt, updatedAt: row.updatedAt, error: row.error,
+    jobKey: runRow(row.shop, row.runId)?.jobKey, clearanceJobKey: runRow(row.shop, row.runId)?.clearanceJobKey,
+    recipe: decode(runRow(row.shop, row.runId)?.recipeJson) } : null;
+  function fresh(status) {
+    const age = clock() - Date.parse(status?.observedAt);
+    return Number.isFinite(age) && age >= -5000 && age <= telemetryMaxAgeMs && status.state !== 'offline';
+  }
+  function printerBlock(row) {
+    const status = decode(row.statusJson), run = activeRun(row.shop, row.id);
+    if (!row.enabled) return 'Printer is disabled.';
+    if (bridgeRow(row.shop, row.bridgeId)?.revokedAt) return 'The local bridge connection was revoked.';
+    if (!fresh(status)) return 'Waiting for fresh printer status.';
+    if (status.dispatchEnabled === false) return 'The local bridge is in status-only mode. Enable printing locally after setup.';
+    if (!positive(status.nozzleMm) || !status.material) return 'Waiting for verified nozzle and loaded filament information.';
+    if (Math.abs(Number(status.nozzleMm) - Number(row.nozzleMm)) > 1e-6 || status.material !== row.material) return 'The loaded filament or nozzle does not match this printer configuration.';
+    if (!['idle', 'finished', 'failed'].includes(status.state)) return 'Printer is busy.';
+    if (run && !['finished', 'failed'].includes(run.state)) return run.state === 'unknown'
+      ? 'The previous start is uncertain. Reconcile it before starting another print.' : 'A print request is already active.';
+    return null;
+  }
+  function readPrinter(row) {
+    if (!row) return null;
+    const blockReason = printerBlock(row);
+    return { id: row.id, name: row.name, model: row.model, nozzleMm: row.nozzleMm,
+      material: row.material, bridgeId: row.bridgeId, enabled: Boolean(row.enabled),
+      status: decode(row.statusJson), cycleId: row.cycleId, expectedCycle: row.cycleId,
+      activeRun: readRun(activeRun(row.shop, row.id)), canClearAndNext: !blockReason,
+      blockReason, createdAt: row.createdAt, updatedAt: row.updatedAt };
+  }
+  function cardTargets(row) {
+    const root = { queueItemId: row.id, componentKey: 'root', sku: upper(row.sku), quantity: Number(row.quantity),
+      isRework: Boolean(row.isRework), sourceType: row.sourceType, title: row.title, createdAt: row.createdAt };
+    const children = decode(row.childItemsJson || '[]');
+    return [root, ...(Array.isArray(children) ? children : []).map((child, index) => ({ queueItemId: row.id,
+      componentKey: `child:${index}:${upper(child.sku)}`, sku: upper(child.sku), quantity: Number(child.quantity),
+      isRework: child.isRework === true, sourceType: 'catalog', title: child.title || child.sku,
+      createdAt: row.createdAt }))].filter(target => whole(target.quantity) && target.quantity > 0);
+  }
+  function cardProgress(shop, row) {
+    const totals = db.prepare(`SELECT a.componentKey, SUM(a.goodQuantity) AS good,
+      SUM(CASE WHEN r.state != 'cleared' THEN a.quantity ELSE 0 END) AS reserved
+      FROM fdm_run_allocations a JOIN fdm_runs r ON r.shop = a.shop AND r.id = a.runId
+      WHERE a.shop = ? AND a.queueItemId = ? GROUP BY a.componentKey`).all(shop, row.id);
+    const byKey = new Map(totals.map(entry => [entry.componentKey, entry]));
+    const manual = db.prepare('SELECT componentKey,quantity,completedBy,completedAt FROM fdm_manual_rework_completions WHERE shop=? AND queueItemId=?')
+      .all(shop, row.id);
+    const manualByKey = new Map(manual.map(entry => [entry.componentKey, entry]));
+    const components = cardTargets(row).map(target => {
+      const total = byKey.get(target.componentKey), manualCompletion = manualByKey.get(target.componentKey);
+      const manualGood = Number(manualCompletion?.quantity) || 0;
+      const good = (Number(total?.good) || 0) + manualGood, reserved = Number(total?.reserved) || 0;
+      return { ...target, required: target.quantity, good, reserved, manualGood,
+        ...(manualCompletion ? { manualReworkCompletedBy: manualCompletion.completedBy, manualReworkCompletedAt: manualCompletion.completedAt } : {}),
+        remaining: Math.max(0, target.quantity - good - reserved),
+        outstanding: Math.max(0, target.quantity - good) };
+    });
+    const outstanding = components.filter(part => part.outstanding > 0);
+    const good = components.reduce((sum, part) => sum + part.good, 0), reserved = components.reduce((sum, part) => sum + part.reserved, 0);
+    return { queueItemId: row.id, id: row.id, sku: row.sku || '', title: row.title,
+      quantity: row.quantity, sourceType: row.sourceType, stageKey: row.stageKey,
+      customFileUrl: row.customFileUrl || '', customFileName: row.customFileName || '',
+      components, good, reserved,
+      manualReworkCompletionAllowed: !row.putAwayAt && ['needs_printed', 'in_build'].includes(row.stageKey)
+        && good > 0 && reserved === 0 && outstanding.length > 0 && outstanding.every(part => part.isRework),
+      remaining: components.reduce((sum, part) => sum + part.remaining, 0),
+      complete: components.length > 0 && components.every(part => part.good >= part.required) };
+  }
+  const activeCards = shop => db.prepare(`SELECT * FROM print_queue_items WHERE shop = ? AND queueKey = 'fdm'
+    AND removedAt IS NULL AND putAwayAt IS NULL AND stageKey IN ('needs_printed','in_build')
+    ORDER BY createdAt,id`).all(shop);
+  const readRecipes = shop => db.prepare('SELECT * FROM fdm_recipes WHERE shop = ? ORDER BY createdAt,id').all(shop)
+    .map(row => ({ ...decode(row.recipeJson), revision: row.revision, createdAt: row.createdAt, updatedAt: row.updatedAt }));
+  function recipeMatches(recipe, target) {
+    if (!recipe.enabled || !recipe.processProfile || !recipe.filamentProfile || target.isRework || target.remaining <= 0) return false;
+    return recipe.queueItemId != null ? Number(recipe.queueItemId) === target.queueItemId && target.componentKey === 'root'
+      : target.sourceType !== 'custom' && Boolean(target.sku) && recipe.sku === target.sku;
+  }
+  function compatible(recipe, printer) {
+    const observed = decode(printer.statusJson);
+    if (observed.dispatchEnabled === false) return false;
+    return recipe.compatibleModels.includes(printer.model)
+      && positive(observed.nozzleMm) && Math.abs(recipe.nozzleMm - observed.nozzleMm) < 1e-6
+      && Boolean(observed.material) && recipe.material === observed.material
+      && Boolean(recipe.processProfile && recipe.filamentProfile);
+  }
+  function candidates(shop, printer) {
+    const progress = activeCards(shop).map(row => cardProgress(shop, row));
+    const targets = progress.flatMap(card => card.components.filter(part => !part.isRework && part.remaining > 0));
+    let awaiting = [];
+    if (typeof getAwaitingParts === 'function') {
+      const loaded = getAwaitingParts({ shop });
+      awaiting = Array.isArray(loaded) ? loaded : Array.isArray(loaded?.items) ? loaded.items : [];
+    }
+    const waiting = new Map();
+    for (const row of awaiting) {
+      const sku = upper(row.sku || row.partSku), date = text(row.waitingSince || row.createdAt || row.oldestOpenAt);
+      const suppliedQuantity = row.totalQuantity ?? row.quantity, parsedQuantity = Number(suppliedQuantity);
+      const quantity = suppliedQuantity == null || !whole(parsedQuantity) ? 1 : parsedQuantity;
+      if (!sku || !quantity) continue;
+      const previous = waiting.get(sku);
+      waiting.set(sku, { quantity: (previous?.quantity || 0) + quantity,
+        date: previous && previous.date < date ? previous.date : date });
+    }
+    const covered = new Map();
+    for (const part of progress.flatMap(card => card.components)) {
+      if (part.sourceType === 'custom') continue;
+      covered.set(part.sku, (covered.get(part.sku) || 0) + part.good + part.reserved);
+    }
+    const readyCards = db.prepare(`SELECT * FROM print_queue_items WHERE shop=? AND queueKey='fdm'
+      AND removedAt IS NULL AND putAwayAt IS NULL AND stageKey='complete'`).all(shop);
+    for (const part of readyCards.flatMap(row => cardProgress(shop, row).components)) {
+      if (part.sourceType === 'custom') continue;
+      covered.set(part.sku, (covered.get(part.sku) || 0) + part.good);
+    }
+    const needsAwaitedUnits = sku => waiting.has(sku) && waiting.get(sku).quantity > (covered.get(sku) || 0);
+    const rank = part => part.sourceType === 'custom' ? 0 : needsAwaitedUnits(part.sku) ? 1 : 2;
+    const priorityDate = part => rank(part) === 1 ? waiting.get(part.sku).date || part.createdAt : part.createdAt;
+    targets.sort((a, b) => rank(a) - rank(b)
+      || String(priorityDate(a)).localeCompare(String(priorityDate(b)))
+      || a.queueItemId - b.queueItemId || Number(a.componentKey !== 'root') - Number(b.componentKey !== 'root')
+      || a.componentKey.localeCompare(b.componentKey));
+    const recipes = readRecipes(shop).filter(recipe => compatible(recipe, printer));
+    for (const first of targets) {
+      for (const recipe of recipes.filter(entry => recipeMatches(entry, first))) {
+        const matching = targets.filter(target => recipeMatches(recipe, target));
+        const total = matching.reduce((sum, target) => sum + target.remaining, 0);
+        if (total < recipe.quantityPerPlate && !recipe.allowOverstock) continue;
+        let remaining = recipe.quantityPerPlate;
+        const proposed = [];
+        for (const target of matching) {
+          const quantity = Math.min(remaining, target.remaining);
+          if (quantity) proposed.push({ queueItemId: target.queueItemId, componentKey: target.componentKey,
+            sku: target.sku, quantity });
+          remaining -= quantity;
+          if (!remaining) break;
+        }
+        return { recipe, allocations: proposed };
+      }
+    }
+    return null;
+  }
+  function finishCardProgress(shop, queueItemIds, timestamp) {
+    for (const id of new Set(queueItemIds)) {
+      const row = db.prepare('SELECT * FROM print_queue_items WHERE shop = ? AND id = ? AND removedAt IS NULL').get(shop, id);
+      if (!row || row.putAwayAt || row.queueKey !== 'fdm') continue;
+      const progress = cardProgress(shop, row);
+      const stage = progress.complete ? 'complete' : progress.reserved > 0 ? 'in_build' : 'needs_printed';
+      db.prepare('UPDATE print_queue_items SET stageKey = ?, completedAt = ?, updatedAt = ? WHERE shop = ? AND id = ?')
+        .run(stage, stage === 'complete' ? timestamp : null, timestamp, shop, id);
+    }
+  }
+  function surplusCard(shop, run, count, timestamp, userId) {
+    if (!count) return null;
+    const recipe = decode(run.recipeJson);
+    const result = db.prepare(`INSERT INTO print_queue_items
+      (shop,queueKey,sourceType,sku,rootSku,title,typeRaw,quantity,stageKey,childItemsJson,notes,createdBy,createdAt,updatedAt,completedAt,isRework)
+      VALUES (?,'fdm','catalog',?,?,?,'FDM',?,'complete','[]',?,?,?,?,?,0)`)
+      .run(shop, recipe.sku, recipe.sku, recipe.title || recipe.sku, count,
+        `Overstock produced by FDM run ${run.id}`, userId || null, timestamp, timestamp, timestamp);
+    return Number(result.lastInsertRowid);
+  }
+  function ownedCommand({ shop, bridgeId, id, workerId }) {
+    const tenant = normalizeShop(shop), bridge = required(bridgeId, 'bridge ID'), key = required(id, 'command ID');
+    const worker = required(workerId, 'worker ID'), connection = bridgeRow(tenant, bridge);
+    if (!connection || connection.revokedAt) throw error('The bridge connection is not authorized.', 'FDM_BRIDGE_UNAUTHORIZED', 401);
+    const command = db.prepare('SELECT * FROM fdm_commands WHERE shop=? AND id=? AND bridgeId=? AND workerId=?')
+      .get(tenant, key, bridge, worker);
+    if (!command) throw error('Print command not found for this bridge and worker.', 'FDM_NOT_FOUND', 404);
+    return command;
+  }
+  function allocationBlock(run) {
+    for (const allocation of allocations(run.shop, run.id)) {
+      const card = db.prepare("SELECT * FROM print_queue_items WHERE shop=? AND id=? AND queueKey='fdm' AND removedAt IS NULL AND putAwayAt IS NULL")
+        .get(run.shop, allocation.queueItemId);
+      if (!card) return 'An allocated FDM queue card is no longer available.';
+      const target = cardTargets(card).find(part => part.componentKey === allocation.componentKey);
+      if (!target || target.isRework) return 'An allocated part is now flagged for rework or no longer belongs to this print card.';
+    }
+    return null;
+  }
+  function startBlock(command) {
+    const run = runRow(command.shop, command.runId), printer = printerRow(command.shop, command.printerId);
+    const connection = bridgeRow(command.shop, command.bridgeId), status = decode(printer.statusJson);
+    if (!connection || connection.revokedAt) return 'The bridge connection is not authorized.';
+    if (command.status !== 'claimed' || run.state !== 'claimed') return 'This command is no longer an unissued, claimed print request.';
+    const allocationError = allocationBlock(run);
+    if (allocationError) return allocationError;
+    if (printer.bridgeId !== command.bridgeId || !printer.enabled) return 'The printer is no longer enabled on this bridge.';
+    if (!fresh(status) || !['idle', 'finished', 'failed'].includes(status.state)) return 'The printer must report a fresh idle or stopped state before starting.';
+    if ((status.jobKey || null) !== run.clearanceJobKey) return 'Printer bed activity changed after the operator confirmed clearance.';
+    if (!compatible(decode(run.recipeJson), printer)) return 'The current material or nozzle no longer matches this recipe.';
+    return null;
+  }
+  function commandDetails(command) {
+    const blockReason = startBlock(command);
+    return { ...readCommand(command), run: readRun(runRow(command.shop, command.runId)),
+      printer: readPrinter(printerRow(command.shop, command.printerId)), canStart: !blockReason, blockReason };
+  }
+
+  return {
+    syncFdmReworkFlags({ shop, skuMap }) {
+      const tenant = normalizeShop(shop);
+      if (!(skuMap instanceof Map)) throw error('Current pick-list flags are required before automatic FDM printing.', 'FDM_SHEET_UNAVAILABLE');
+      return db.transaction(() => {
+        let updatedCount = 0;
+        for (const row of activeCards(tenant)) {
+          const source = row.sourceType === 'custom' ? null : skuMap.get(upper(row.sku));
+          const isRework = source ? canReworkSheetRow(source) : Boolean(row.isRework);
+          const children = decode(row.childItemsJson || '[]');
+          const updated = (Array.isArray(children) ? children : []).map(child => {
+            const sheet = skuMap.get(upper(child.sku));
+            return sheet ? { ...child, isRework: canReworkSheetRow(sheet) } : child;
+          });
+          if (isRework !== Boolean(row.isRework) || encode(updated) !== encode(children)) {
+            db.prepare('UPDATE print_queue_items SET isRework=?,childItemsJson=?,updatedAt=? WHERE shop=? AND id=?')
+              .run(isRework ? 1 : 0, encode(updated), time(), tenant, row.id);
+            updatedCount++;
+          }
+        }
+        return { updatedCount };
+      }).immediate();
+    },
+    createFdmBridge({ shop, id, name }) {
+      const tenant = normalizeShop(shop), key = required(id, 'bridge ID'), label = text(name);
+      if (!label) throw error('Enter a bridge name.', 'FDM_INVALID', 400);
+      return db.transaction(() => {
+        const existing = bridgeRow(tenant, key);
+        if (existing && !existing.revokedAt) throw error('This bridge is already paired. Revoke it before creating another token.', 'FDM_BRIDGE_EXISTS');
+        const token = `fdmb_${crypto.randomBytes(32).toString('base64url')}`;
+        const tokenHash = crypto.createHash('sha256').update(token).digest('hex'), timestamp = time();
+        db.prepare(`INSERT INTO fdm_bridges(shop,id,name,tokenHash,createdAt,lastSeenAt,revokedAt) VALUES(?,?,?,?,?,NULL,NULL)
+          ON CONFLICT(shop,id) DO UPDATE SET name=excluded.name,tokenHash=excluded.tokenHash,createdAt=excluded.createdAt,lastSeenAt=NULL,revokedAt=NULL`)
+          .run(tenant, key, label, tokenHash, timestamp);
+        return { bridge: publicBridge(bridgeRow(tenant, key)), token };
+      }).immediate();
+    },
+    authenticateFdmBridge(token) {
+      if (typeof token !== 'string' || !/^fdmb_[A-Za-z0-9_-]{43}$/.test(token)) return null;
+      const candidate = crypto.createHash('sha256').update(token).digest();
+      const row = db.prepare('SELECT * FROM fdm_bridges WHERE tokenHash=?').get(candidate.toString('hex'));
+      const equal = crypto.timingSafeEqual(candidate, row ? Buffer.from(row.tokenHash, 'hex') : Buffer.alloc(32));
+      if (!equal || !row || row.revokedAt) return null;
+      db.prepare('UPDATE fdm_bridges SET lastSeenAt=? WHERE shop=? AND id=?').run(time(), row.shop, row.id);
+      return { shop: row.shop, bridgeId: row.id };
+    },
+    listFdmBridges({ shop }) {
+      return db.prepare('SELECT * FROM fdm_bridges WHERE shop=? ORDER BY createdAt,id').all(normalizeShop(shop)).map(publicBridge);
+    },
+    revokeFdmBridge({ shop, id }) {
+      const tenant = normalizeShop(shop), key = required(id, 'bridge ID');
+      return db.transaction(() => {
+        const bridge = bridgeRow(tenant, key);
+        if (!bridge) throw error('Bridge not found.', 'FDM_NOT_FOUND', 404);
+        if (bridge.revokedAt) return publicBridge(bridge);
+        const timestamp = time();
+        db.prepare('UPDATE fdm_bridges SET revokedAt=? WHERE shop=? AND id=?').run(timestamp, tenant, key);
+        for (const command of db.prepare("SELECT * FROM fdm_commands WHERE shop=? AND bridgeId=? AND status IN ('pending','claimed','sent')").all(tenant, key)) {
+          const state = command.status === 'pending' ? 'failed' : 'unknown';
+          const message = 'The local bridge was revoked before this print start was confirmed.';
+          db.prepare('UPDATE fdm_commands SET status=?,error=?,updatedAt=? WHERE shop=? AND id=?').run(state, message, timestamp, tenant, command.id);
+          db.prepare('UPDATE fdm_runs SET state=?,error=?,finishedAt=? WHERE shop=? AND id=?')
+            .run(state, message, state === 'failed' ? timestamp : null, tenant, command.runId);
+          if (state === 'failed') db.prepare('UPDATE fdm_printers SET cycleId=?,updatedAt=? WHERE shop=? AND id=?').run(createId(), timestamp, tenant, command.printerId);
+        }
+        return publicBridge(bridgeRow(tenant, key));
+      }).immediate();
+    },
+    saveFdmPrinter({ shop, id, name, model: selectedModel, nozzleMm, material: selectedMaterial, bridgeId, enabled = true }) {
+      const tenant = normalizeShop(shop), key = required(id, 'printer ID'), bridge = required(bridgeId, 'bridge ID');
+      const config = { name: text(name), model: model(selectedModel), nozzleMm: nozzle(nozzleMm),
+        material: material(selectedMaterial), bridgeId: bridge };
+      if (!config.name) throw error('Enter a printer name.', 'FDM_INVALID', 400);
+      return db.transaction(() => {
+        const previous = printerRow(tenant, key);
+        const run = activeRun(tenant, key);
+        if (previous && run && !TERMINAL_RUNS.has(run.state)
+          && ['model', 'nozzleMm', 'material', 'bridgeId'].some(field => previous[field] !== config[field])) {
+          throw error('Finish or reconcile the active print before changing this printer configuration.');
+        }
+        const timestamp = time();
+        db.prepare(`INSERT INTO fdm_printers (shop,id,name,model,nozzleMm,material,bridgeId,enabled,statusJson,cycleId,createdAt,updatedAt)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(shop,id) DO UPDATE SET name=excluded.name,model=excluded.model,
+          nozzleMm=excluded.nozzleMm,material=excluded.material,bridgeId=excluded.bridgeId,enabled=excluded.enabled,updatedAt=excluded.updatedAt`)
+          .run(tenant, key, config.name, config.model, config.nozzleMm, config.material, bridge, enabled === true ? 1 : 0,
+            encode({ state: 'offline', observedAt: null }), createId(), timestamp, timestamp);
+        return readPrinter(printerRow(tenant, key));
+      }).immediate();
+    },
+    saveFdmRecipe(value) {
+      const tenant = normalizeShop(value.shop), id = required(value.id, 'recipe ID');
+      const sku = upper(value.sku), queueItemId = value.queueItemId == null ? null : Number(value.queueItemId);
+      if ((!sku && queueItemId == null) || (queueItemId != null && (!whole(queueItemId) || queueItemId < 1))) {
+        throw error('Associate the recipe with a catalogue SKU or an uploaded queue item.', 'FDM_INVALID', 400);
+      }
+      const quantity = Number(value.quantityPerPlate), plateIndex = Number(value.plateIndex ?? 1);
+      if (!whole(quantity) || quantity < 1 || quantity > 1000 || !whole(plateIndex) || plateIndex < 1 || plateIndex > 100) {
+        throw error('Enter valid plate copies and plate index.', 'FDM_INVALID', 400);
+      }
+      let source;
+      try { source = new URL(value.sourceFileUrl); } catch (_) { throw error('Choose a model file URL.', 'FDM_INVALID', 400); }
+      if (source.protocol !== 'https:' || source.username || source.password) throw error('Model file URLs must use HTTPS without embedded credentials.', 'FDM_INVALID', 400);
+      if ([...source.searchParams.keys()].some(key => /^(?:access_token|refresh_token|token|api_?key|password|secret|authorization|x-amz-signature|x-goog-signature)$/i.test(key))) {
+        throw error('Use a permanent file link without tokens or credentials.', 'FDM_INVALID', 400);
+      }
+      const sourceFileName = text(value.sourceFileName, 255);
+      if (!sourceFileName || /[\\/\x00-\x1f]/.test(sourceFileName) || !/\.(?:stl|3mf)$/i.test(sourceFileName)) {
+        throw error('Choose an STL or 3MF model file for this recipe.', 'FDM_INVALID', 400);
+      }
+      if (!Array.isArray(value.compatibleModels) || !value.compatibleModels.length) throw error('Choose compatible printer models.', 'FDM_INVALID', 400);
+      if (queueItemId != null && value.allowOverstock === true) throw error('Uploaded-job recipes cannot create overstock.', 'FDM_INVALID', 400);
+      const recipe = { id, sku, queueItemId, title: text(value.title || sku || sourceFileName), sourceFileUrl: source.href,
+        sourceFileName, quantityPerPlate: quantity, compatibleModels: [...new Set(value.compatibleModels.map(model))],
+        nozzleMm: nozzle(value.nozzleMm), material: material(value.material),
+        processProfile: text(value.processProfile, 500), filamentProfile: text(value.filamentProfile, 500), plateIndex,
+        enabled: value.enabled !== false, allowOverstock: value.allowOverstock === true, ...recipeMappings(value) };
+      return db.transaction(() => {
+        if (queueItemId != null) {
+          const item = db.prepare("SELECT sourceType FROM print_queue_items WHERE shop = ? AND id = ? AND queueKey = 'fdm' AND removedAt IS NULL").get(tenant, queueItemId);
+          if (!item || item.sourceType !== 'custom') throw error('Choose an uploaded FDM queue item from this shop.', 'FDM_INVALID', 400);
+        }
+        const timestamp = time();
+        db.prepare(`INSERT INTO fdm_recipes (shop,id,revision,recipeJson,createdAt,updatedAt) VALUES (?,?,1,?,?,?)
+          ON CONFLICT(shop,id) DO UPDATE SET revision=revision+1,recipeJson=excluded.recipeJson,updatedAt=excluded.updatedAt`)
+          .run(tenant, id, encode(recipe), timestamp, timestamp);
+        return readRecipes(tenant).find(entry => entry.id === id);
+      }).immediate();
+    },
+    getFdmDashboard({ shop }) {
+      const tenant = normalizeShop(shop), recipes = readRecipes(tenant);
+      const progress = activeCards(tenant).map(row => cardProgress(tenant, row));
+      const runs = db.prepare('SELECT * FROM fdm_runs WHERE shop = ? ORDER BY createdAt DESC,rowid DESC LIMIT 100').all(tenant).map(readRun);
+      return { printers: db.prepare('SELECT * FROM fdm_printers WHERE shop = ? ORDER BY name,id').all(tenant).map(readPrinter),
+        bridges: db.prepare('SELECT * FROM fdm_bridges WHERE shop=? ORDER BY createdAt,id').all(tenant).map(publicBridge),
+        recipes, runs, activeRuns: runs.filter(run => run.state !== 'cleared'), recentRuns: runs,
+        progress, unconfiguredItems: progress.filter(card => card.components.some(part => !part.isRework && part.remaining > 0
+          && !recipes.some(recipe => recipeMatches(recipe, part))))
+          .map(card => ({ ...card, reason: 'No enabled recipe matches one or more remaining parts.' })) };
+    },
+    reportFdmPrinter({ shop, printerId, status }) {
+      const tenant = normalizeShop(shop), id = required(printerId, 'printer ID');
+      if (!status || !TELEMETRY_STATES.has(status.state)) throw error('Invalid printer status.', 'FDM_INVALID', 400);
+      const observed = new Date(status.observedAt || time());
+      const age = clock() - observed.getTime();
+      if (!Number.isFinite(age) || age < -5000 || age > telemetryMaxAgeMs) return { accepted: false, reason: 'stale', printer: readPrinter(printerRow(tenant, id)) };
+      const normalized = { state: status.state, observedAt: observed.toISOString(), jobKey: text(status.jobKey, 255) || null };
+      if (typeof status.dispatchEnabled === 'boolean') normalized.dispatchEnabled = status.dispatchEnabled;
+      if (status.progress != null && Number.isFinite(Number(status.progress))) normalized.progress = Math.max(0, Math.min(100, Number(status.progress)));
+      if (status.remainingSeconds != null && Number.isFinite(Number(status.remainingSeconds))) normalized.remainingSeconds = Math.max(0, Math.min(2678400, Number(status.remainingSeconds)));
+      if (status.material != null) normalized.material = material(status.material);
+      if (status.nozzleMm != null) normalized.nozzleMm = nozzle(status.nozzleMm);
+      return db.transaction(() => {
+        const row = printerRow(tenant, id);
+        if (!row) throw error('Printer not found.', 'FDM_NOT_FOUND', 404);
+        const previous = decode(row.statusJson);
+        if (Date.parse(previous.observedAt) >= observed.getTime()) return { accepted: false, reason: 'out_of_order', printer: readPrinter(row) };
+        const run = activeRun(tenant, id), timestamp = time();
+        let cycleId = row.cycleId;
+        if (run && normalized.jobKey === run.jobKey && !TERMINAL_RUNS.has(run.state)) {
+          if (['printing', 'paused', 'finished', 'failed'].includes(normalized.state)) {
+            const state = normalized.state === 'printing' ? 'running' : normalized.state;
+            const terminal = state === 'finished' || state === 'failed';
+            db.prepare('UPDATE fdm_runs SET state = ?, startedAt = COALESCE(startedAt,?), finishedAt = ? WHERE shop = ? AND id = ?')
+              .run(state, timestamp, terminal ? timestamp : null, tenant, run.id);
+            db.prepare("UPDATE fdm_commands SET status = ?,updatedAt = ? WHERE shop = ? AND runId = ? AND status != 'finished'")
+              .run(terminal ? state : 'running', timestamp, tenant, run.id);
+            if (terminal) cycleId = createId();
+          }
+        } else if (run && !TERMINAL_RUNS.has(run.state) && (['printing', 'paused'].includes(normalized.state)
+          || ['finished', 'failed'].includes(normalized.state) && normalized.jobKey !== run.clearanceJobKey)) {
+          const message = 'Printer is running a different or unidentifiable job. Reconcile the pending print before continuing.';
+          const state = run.state === 'queued' ? 'failed' : 'unknown';
+          db.prepare('UPDATE fdm_runs SET state = ?,error = ?,finishedAt = ? WHERE shop = ? AND id = ?')
+            .run(state, message, state === 'failed' ? timestamp : null, tenant, run.id);
+          db.prepare('UPDATE fdm_commands SET status = ?,error = ?,updatedAt = ? WHERE shop = ? AND runId = ?')
+            .run(state, message, timestamp, tenant, run.id);
+          if (state === 'failed') cycleId = createId();
+        }
+        db.prepare('UPDATE fdm_printers SET statusJson = ?,cycleId = ?,updatedAt = ? WHERE shop = ? AND id = ?')
+          .run(encode(normalized), cycleId, timestamp, tenant, id);
+        return { accepted: true, printer: readPrinter(printerRow(tenant, id)) };
+      }).immediate();
+    },
+    requestFdmClearAndNext({ shop, printerId, expectedCycle, idempotencyKey, userId, goodQuantity }) {
+      const tenant = normalizeShop(shop), id = required(printerId, 'printer ID'), requestKey = required(idempotencyKey, 'request ID');
+      const cycle = required(expectedCycle, 'bed-clearance cycle');
+      return db.transaction(() => {
+        const previous = db.prepare('SELECT * FROM fdm_clearance_requests WHERE shop = ? AND idempotencyKey = ?').get(tenant, requestKey);
+        if (previous) {
+          if (previous.printerId !== id || previous.cycleId !== cycle) throw error('This request ID belongs to another printer cycle.');
+          return { ...decode(previous.resultJson), replayed: true };
+        }
+        const repeated = db.prepare('SELECT * FROM fdm_clearance_requests WHERE shop = ? AND printerId = ? AND cycleId = ?').get(tenant, id, cycle);
+        if (repeated) return { ...decode(repeated.resultJson), replayed: true };
+        const printer = printerRow(tenant, id);
+        if (!printer) throw error('Printer not found.', 'FDM_NOT_FOUND', 404);
+        if (printer.cycleId !== cycle) throw error('The printer bed cycle changed. Refresh before confirming it is clear.', 'FDM_STALE_CYCLE');
+        const blockReason = printerBlock(printer);
+        if (blockReason) throw error(blockReason, 'FDM_PRINTER_UNAVAILABLE');
+        const timestamp = time(), current = activeRun(tenant, id);
+        if (current) {
+          if (current.state === 'failed' && goodQuantity == null && current.reconciledGoodQuantity == null) throw error('Enter how many good parts were recovered from the failed print, including zero.', 'FDM_GOOD_QUANTITY_REQUIRED', 400);
+          const count = goodQuantity == null ? current.reconciledGoodQuantity ?? decode(current.recipeJson).quantityPerPlate : Number(goodQuantity);
+          if (!whole(count) || count > decode(current.recipeJson).quantityPerPlate) throw error('Good quantity must be between zero and the plate quantity.', 'FDM_INVALID', 400);
+          let remaining = count;
+          const assigned = allocations(tenant, current.id);
+          for (const allocation of assigned) {
+            const credited = Math.min(remaining, allocation.quantity);
+            db.prepare('UPDATE fdm_run_allocations SET goodQuantity = ? WHERE shop = ? AND runId = ? AND queueItemId = ? AND componentKey = ?')
+              .run(credited, tenant, current.id, allocation.queueItemId, allocation.componentKey);
+            remaining -= credited;
+          }
+          const stockId = surplusCard(tenant, current, remaining, timestamp, text(userId));
+          db.prepare("UPDATE fdm_runs SET state='cleared',clearedAt=?,goodQuantity=?,surplusQuantity=?,surplusQueueItemId=? WHERE shop=? AND id=?")
+            .run(timestamp, count, remaining, stockId, tenant, current.id);
+          finishCardProgress(tenant, assigned.map(entry => entry.queueItemId), timestamp);
+        }
+        const proposed = candidates(tenant, printer);
+        let run = null, command = null;
+        if (proposed) {
+          const runId = createId(), commandId = createId();
+          db.prepare(`INSERT INTO fdm_runs (shop,id,printerId,recipeId,recipeJson,state,jobKey,clearanceJobKey,createdBy,createdAt)
+            VALUES (?,?,?,?,?,'queued',?,?,?,?)`).run(tenant, runId, id, proposed.recipe.id, encode(proposed.recipe), runId,
+              decode(printer.statusJson).jobKey || null, text(userId) || null, timestamp);
+          for (const allocation of proposed.allocations) db.prepare(`INSERT INTO fdm_run_allocations
+            (shop,runId,queueItemId,componentKey,sku,quantity) VALUES (?,?,?,?,?,?)`)
+            .run(tenant, runId, allocation.queueItemId, allocation.componentKey, allocation.sku, allocation.quantity);
+          db.prepare(`INSERT INTO fdm_commands (shop,id,runId,printerId,bridgeId,status,createdAt,updatedAt)
+            VALUES (?,?,?,?,?,'pending',?,?)`).run(tenant, commandId, runId, id, printer.bridgeId, timestamp, timestamp);
+          finishCardProgress(tenant, proposed.allocations.map(entry => entry.queueItemId), timestamp);
+          run = readRun(runRow(tenant, runId));
+          command = readCommand(db.prepare('SELECT * FROM fdm_commands WHERE shop = ? AND id = ?').get(tenant, commandId));
+        }
+        // A no-work confirmation is also consumed. Work arriving later needs
+        // another operator action, never an automatic start from an old click.
+        if (!proposed) db.prepare('UPDATE fdm_printers SET cycleId = ?,updatedAt = ? WHERE shop = ? AND id = ?').run(createId(), timestamp, tenant, id);
+        const result = { requestId: createId(), cycleId: cycle, run, command,
+          printer: readPrinter(printerRow(tenant, id)), replayed: false,
+          message: proposed ? 'Bed clearance confirmed. One compatible print has been queued.' : 'Bed clearance confirmed. No compatible full plate is waiting.' };
+        db.prepare('INSERT INTO fdm_clearance_requests (shop,id,printerId,cycleId,idempotencyKey,resultJson,createdAt) VALUES (?,?,?,?,?,?,?)')
+          .run(tenant, result.requestId, id, cycle, requestKey, encode(result), timestamp);
+        return result;
+      }).immediate();
+    },
+    claimFdmCommand({ shop, bridgeId, workerId }) {
+      const tenant = normalizeShop(shop), bridge = required(bridgeId, 'bridge ID'), worker = required(workerId, 'worker ID');
+      return db.transaction(() => {
+        const pending = db.prepare("SELECT * FROM fdm_commands WHERE shop = ? AND bridgeId = ? AND status = 'pending' ORDER BY createdAt,rowid").all(tenant, bridge);
+        for (const command of pending) {
+          const printer = printerRow(tenant, command.printerId), status = decode(printer.statusJson);
+          const timestamp = time();
+          if (clock() - Date.parse(command.createdAt) > commandMaxAgeMs) {
+            const message = 'Bed clearance expired before the print request was claimed. Confirm the bed again.';
+            db.prepare("UPDATE fdm_commands SET status='failed',error=?,updatedAt=? WHERE shop=? AND id=?").run(message, timestamp, tenant, command.id);
+            db.prepare("UPDATE fdm_runs SET state='failed',finishedAt=?,error=? WHERE shop=? AND id=?").run(timestamp, message, tenant, command.runId);
+            db.prepare('UPDATE fdm_printers SET cycleId=?,updatedAt=? WHERE shop=? AND id=?').run(createId(), timestamp, tenant, command.printerId);
+            continue;
+          }
+          if (!printer.enabled || !fresh(status) || !['idle', 'finished', 'failed'].includes(status.state)) continue;
+          const run = runRow(tenant, command.runId);
+          const allocationError = allocationBlock(run);
+          if (allocationError || !compatible(decode(run.recipeJson), printer) || (status.jobKey || null) !== run.clearanceJobKey) {
+            const message = allocationError || 'The printer configuration or last job changed after bed clearance. Confirm its bed and settings again.';
+            db.prepare("UPDATE fdm_commands SET status='failed',error=?,updatedAt=? WHERE shop=? AND id=?").run(message, timestamp, tenant, command.id);
+            db.prepare("UPDATE fdm_runs SET state='failed',finishedAt=?,error=? WHERE shop=? AND id=?").run(timestamp, message, tenant, command.runId);
+            db.prepare('UPDATE fdm_printers SET cycleId=?,updatedAt=? WHERE shop=? AND id=?').run(createId(), timestamp, tenant, command.printerId);
+            continue;
+          }
+          const changed = db.prepare("UPDATE fdm_commands SET status='claimed',workerId=?,claimedAt=?,updatedAt=? WHERE shop=? AND id=? AND status='pending'")
+            .run(worker, timestamp, timestamp, tenant, command.id);
+          if (!changed.changes) continue;
+          db.prepare("UPDATE fdm_runs SET state='claimed' WHERE shop=? AND id=? AND state='queued'").run(tenant, command.runId);
+          return readCommand(db.prepare('SELECT * FROM fdm_commands WHERE shop=? AND id=?').get(tenant, command.id));
+        }
+        return null;
+      }).immediate();
+    },
+    getFdmBridgeCommand(args) {
+      return commandDetails(ownedCommand(args));
+    },
+    failFdmBridgePendingCommands({ shop, bridgeId, workerId }) {
+      const tenant = normalizeShop(shop), bridge = required(bridgeId, 'bridge ID');
+      required(workerId, 'worker ID');
+      return db.transaction(() => {
+        const connection = bridgeRow(tenant, bridge);
+        if (!connection || connection.revokedAt) throw error('The bridge connection is not authorized.', 'FDM_BRIDGE_UNAUTHORIZED', 401);
+        const pending = db.prepare(`SELECT c.* FROM fdm_commands c JOIN fdm_runs r ON r.shop=c.shop AND r.id=c.runId
+          WHERE c.shop=? AND c.bridgeId=? AND c.status='pending' AND r.state='queued' ORDER BY c.createdAt,c.rowid`)
+          .all(tenant, bridge);
+        const timestamp = time(), message = 'Bridge restarted before command was claimed; confirm the bed again.';
+        const commandIds = [], printerIds = [];
+        for (const command of pending) {
+          db.prepare("UPDATE fdm_commands SET status='failed',error=?,updatedAt=? WHERE shop=? AND id=? AND status='pending'")
+            .run(message, timestamp, tenant, command.id);
+          db.prepare("UPDATE fdm_runs SET state='failed',finishedAt=?,error=? WHERE shop=? AND id=? AND state='queued'")
+            .run(timestamp, message, tenant, command.runId);
+          db.prepare('UPDATE fdm_printers SET cycleId=?,updatedAt=? WHERE shop=? AND id=?')
+            .run(createId(), timestamp, tenant, command.printerId);
+          commandIds.push(command.id); printerIds.push(command.printerId);
+        }
+        // Failed runs keep their exact allocations until an operator explicitly
+        // clears them. Restarting never credits, releases or reissues a plate.
+        return { failedCount: commandIds.length, commandIds, printerIds };
+      }).immediate();
+    },
+    listFdmBridgeCommands({ shop, bridgeId, workerId }) {
+      const tenant = normalizeShop(shop), bridge = required(bridgeId, 'bridge ID'), worker = required(workerId, 'worker ID');
+      const connection = bridgeRow(tenant, bridge);
+      if (!connection || connection.revokedAt) throw error('The bridge connection is not authorized.', 'FDM_BRIDGE_UNAUTHORIZED', 401);
+      return db.prepare(`SELECT c.* FROM fdm_commands c JOIN fdm_runs r ON r.shop=c.shop AND r.id=c.runId
+        WHERE c.shop=? AND c.bridgeId=? AND c.workerId=? AND r.state != 'cleared'
+        AND c.status IN ('claimed','sent','unknown','running') ORDER BY c.createdAt,c.rowid`)
+        .all(tenant, bridge, worker).map(commandDetails);
+    },
+    validateFdmCommandForStart(args) {
+      const command = ownedCommand(args), blockReason = startBlock(command);
+      if (blockReason) throw error(blockReason, 'FDM_START_BLOCKED');
+      return commandDetails(command);
+    },
+    markFdmCommand({ shop, id, workerId, status, jobKey, error: message }) {
+      const tenant = normalizeShop(shop), commandId = required(id, 'command ID'), worker = required(workerId, 'worker ID');
+      if (!['sent', 'running', 'failed', 'unknown'].includes(status)) throw error('Invalid command result.', 'FDM_INVALID', 400);
+      return db.transaction(() => {
+        const command = db.prepare('SELECT * FROM fdm_commands WHERE shop=? AND id=?').get(tenant, commandId);
+        if (!command) throw error('Print command not found.', 'FDM_NOT_FOUND', 404);
+        if (command.workerId !== worker || command.status === 'pending') throw error('This worker does not own the print command.', 'FDM_COMMAND_OWNER');
+        const run = runRow(tenant, command.runId);
+        if (TERMINAL_RUNS.has(run.state)) return readCommand(command);
+        if (status === 'sent' && ['running', 'paused', 'unknown'].includes(run.state)) {
+          // A late send acknowledgement may identify the printer's filename,
+          // but cannot establish that an uncertain command actually started.
+          if (run.state === 'unknown' && text(jobKey, 255)) db.prepare('UPDATE fdm_runs SET jobKey=? WHERE shop=? AND id=?')
+            .run(text(jobKey, 255), tenant, run.id);
+          return readCommand(command);
+        }
+        const timestamp = time(), nextKey = text(jobKey, 255) || run.jobKey;
+        db.prepare('UPDATE fdm_commands SET status=?,updatedAt=?,error=? WHERE shop=? AND id=?')
+          .run(status, timestamp, safeErrorText(message) || null, tenant, commandId);
+        db.prepare('UPDATE fdm_runs SET state=?,jobKey=?,startedAt=COALESCE(startedAt,?),finishedAt=?,error=? WHERE shop=? AND id=?')
+          .run(status, nextKey, status === 'running' ? timestamp : null, status === 'failed' ? timestamp : null,
+            safeErrorText(message) || null, tenant, run.id);
+        if (status === 'failed') db.prepare('UPDATE fdm_printers SET cycleId=?,updatedAt=? WHERE shop=? AND id=?').run(createId(), timestamp, tenant, command.printerId);
+        return readCommand(db.prepare('SELECT * FROM fdm_commands WHERE shop=? AND id=?').get(tenant, commandId));
+      }).immediate();
+    },
+    resolveFdmUnknownRun({ shop, printerId, runId, resolution, goodQuantity, userId }) {
+      const tenant = normalizeShop(shop), printerKey = required(printerId, 'printer ID'), key = required(runId, 'run ID');
+      const operator = text(userId);
+      if (!operator || !['not_started', 'printed'].includes(resolution)) throw error('An operator and explicit print outcome are required.', 'FDM_INVALID', 400);
+      return db.transaction(() => {
+        const row = printerRow(tenant, printerKey), run = runRow(tenant, key);
+        if (!row || !run || run.printerId !== printerKey) throw error('Printer run not found.', 'FDM_NOT_FOUND', 404);
+        const count = resolution === 'not_started' ? 0 : Number(goodQuantity);
+        if ((resolution === 'not_started' && goodQuantity != null && Number(goodQuantity) !== 0)
+          || !whole(count) || count > decode(run.recipeJson).quantityPerPlate || resolution === 'printed' && goodQuantity == null) {
+          throw error('Confirm the exact good quantity from zero to the plate quantity.', 'FDM_GOOD_QUANTITY_REQUIRED', 400);
+        }
+        if (run.reconciledAt) {
+          if (run.reconciliationResolution !== resolution || run.reconciledGoodQuantity !== count) throw error('This uncertain run has already been reconciled.');
+          return { run: readRun(run), printer: readPrinter(row), replayed: true };
+        }
+        if (run.state !== 'unknown' || activeRun(tenant, printerKey)?.id !== key) throw error('Only the current uncertain printer run can be reconciled.');
+        const status = decode(row.statusJson);
+        if (!fresh(status) || !(status.state === 'idle' || ['finished', 'failed'].includes(status.state) && status.jobKey === run.jobKey)) {
+          throw error('Confirm the printer is freshly idle, or that its stopped job matches this run, before reconciling it.', 'FDM_PRINTER_UNAVAILABLE');
+        }
+        const timestamp = time(), state = resolution === 'printed' ? 'finished' : 'failed';
+        db.prepare(`UPDATE fdm_runs SET state=?,finishedAt=?,reconciledAt=?,reconciledBy=?,reconciliationResolution=?,reconciledGoodQuantity=?
+          WHERE shop=? AND id=?`).run(state, timestamp, timestamp, operator, resolution, count, tenant, key);
+        db.prepare('UPDATE fdm_commands SET status=?,updatedAt=? WHERE shop=? AND runId=?').run(state, timestamp, tenant, key);
+        db.prepare('UPDATE fdm_printers SET cycleId=?,updatedAt=? WHERE shop=? AND id=?').run(createId(), timestamp, tenant, printerKey);
+        return { run: readRun(runRow(tenant, key)), printer: readPrinter(printerRow(tenant, printerKey)), replayed: false };
+      }).immediate();
+    },
+    getFdmReservations({ shop }) {
+      const tenant = normalizeShop(shop);
+      const rows = db.prepare(`SELECT DISTINCT a.queueItemId,r.id AS runId,r.printerId,r.state
+        FROM fdm_run_allocations a JOIN fdm_runs r ON r.shop=a.shop AND r.id=a.runId
+        WHERE a.shop=? AND r.state != 'cleared'`).all(tenant);
+      const result = {};
+      for (const row of rows) {
+        if (!result[row.queueItemId]) result[row.queueItemId] = { runIds: [], printerIds: [], managed: true };
+        result[row.queueItemId].runIds.push(row.runId);
+        if (!result[row.queueItemId].printerIds.includes(row.printerId)) result[row.queueItemId].printerIds.push(row.printerId);
+      }
+      return result;
+    },
+    getFdmProgress({ shop, id }) {
+      const tenant = normalizeShop(shop);
+      const row = db.prepare("SELECT * FROM print_queue_items WHERE shop=? AND id=? AND queueKey='fdm' AND removedAt IS NULL").get(tenant, Number(id));
+      return row ? cardProgress(tenant, row) : null;
+    },
+    completeFdmManualRework({ shop, id, userId }) {
+      const tenant = normalizeShop(shop), key = Number(id), operator = text(userId);
+      if (!operator) throw error('An operator is required to confirm rework completion.', 'FDM_INVALID', 400);
+      return db.transaction(() => {
+        const row = db.prepare("SELECT * FROM print_queue_items WHERE shop=? AND id=? AND queueKey='fdm' AND removedAt IS NULL")
+          .get(tenant, key);
+        if (!row) throw error('FDM queue card not found.', 'FDM_NOT_FOUND', 404);
+        const progress = cardProgress(tenant, row);
+        if (progress.complete && progress.components.some(part => part.manualGood > 0)) return { progress, replayed: true };
+        if (!progress.manualReworkCompletionAllowed) throw error('Only outstanding rework parts can be confirmed after all printer allocations are cleared and ordinary parts are complete.', 'FDM_REWORK_NOT_READY');
+        const timestamp = time();
+        for (const part of progress.components.filter(part => part.outstanding > 0)) {
+          db.prepare(`INSERT INTO fdm_manual_rework_completions(shop,queueItemId,componentKey,sku,quantity,completedBy,completedAt)
+            VALUES(?,?,?,?,?,?,?)`).run(tenant, key, part.componentKey, part.sku, part.outstanding, operator, timestamp);
+        }
+        db.prepare("UPDATE print_queue_items SET stageKey='complete',completedAt=?,updatedAt=? WHERE shop=? AND id=?")
+          .run(timestamp, timestamp, tenant, key);
+        return { progress: cardProgress(tenant, { ...row, stageKey: 'complete' }), replayed: false };
+      }).immediate();
+    },
+    assertFdmQueueItemUnallocated({ shop, id }) {
+      const tenant = normalizeShop(shop);
+      const exists = db.prepare(`SELECT 1 FROM fdm_run_allocations a JOIN fdm_runs r ON r.shop=a.shop AND r.id=a.runId
+        WHERE a.shop=? AND a.queueItemId=? AND (r.state != 'cleared' OR a.goodQuantity > 0) LIMIT 1`).get(tenant, Number(id));
+      const manual = db.prepare('SELECT 1 FROM fdm_manual_rework_completions WHERE shop=? AND queueItemId=? LIMIT 1').get(tenant, Number(id));
+      if (exists || manual) throw error('This FDM card has allocated or completed print quantities. Reconcile its printer work before changing the card.', 'FDM_QUEUE_ALLOCATED');
+    },
+  };
+}
+
+module.exports = { createFdmDispatchStore };

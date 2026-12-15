@@ -1,0 +1,204 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { Journal, FdmBridge, cloudClient, privateJson, acquireBridgeLock } = require('../bridge');
+
+function fixture(t, options = {}) {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fdm-bridge-'));
+  fs.chmodSync(stateDir, 0o700);
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  const config = { stateDir, printingEnabled: true, slicer: { nativeSlicingEnabled: false } };
+  const journal = new Journal(stateDir), events = [], results = [], requests = [], logs = [];
+  const command = { id: 'command-one', runId: 'run-one', printerId: 'printer-one', clearanceJobKey: 'prior-run',
+    recipe: { sourceFileName: 'ready.gcode.3mf', plateIndex: 1, quantityPerPlate: 4,
+      nozzleMm: .4, material: 'PLA', filamentSlots: [{ amsId: 0, slotId: 0 }] },
+    printer: { model: 'H2S', nozzleMm: .4, material: 'PLA' }, run: { state: 'queued' } };
+  let starts = 0, prepares = 0, inspections = 0;
+  const driver = {
+    config: { model: 'H2S', developerModeConfirmed: true, filamentSlots: [{ amsId: 0, slotId: 0 }] },
+    status: { state: 'idle', jobKey: 'prior-run', nozzleMm: .4, material: 'PLA' },
+    async freshStatus() { events.push('status'); return { ...this.status, observedAt: new Date().toISOString() }; },
+    assertReady(status, owned) {
+      events.push('assertReady');
+      assert.equal(owned.id, command.id);
+      if (!['idle', 'finished', 'failed'].includes(status.state) || status.jobKey !== owned.clearanceJobKey
+        || status.material !== 'PLA' || status.nozzleMm !== owned.recipe.nozzleMm) throw new Error('Printer capabilities changed');
+    },
+    async upload(file, name) {
+      events.push('upload'); assert.equal(fs.readFileSync(file, 'utf8'), 'verified archive');
+      assert.equal(name, 'airtac-run-one.gcode.3mf'); await options.onUpload?.({ config, driver });
+    },
+    async start(payload) {
+      events.push('start'); starts++;
+      const saved = JSON.parse(fs.readFileSync(journal.file, 'utf8'));
+      assert.equal(saved.commands[command.id].phase, 'start_intent', 'start intent must be fsynced before LAN send');
+      assert.equal(payload.print.subtask_name, command.runId);
+      if (options.startError) throw new Error('Transport disconnected after accepting bytes');
+      driver.status = { ...driver.status, state: 'printing', jobKey: command.runId };
+    },
+  };
+  const claimed = options.claimed || [];
+  const cloud = {
+    async request(endpoint, body) {
+      requests.push({ endpoint, body });
+      if (endpoint === '/api/fdm/bridge/commands/claim') {
+        const durable = JSON.parse(fs.readFileSync(journal.file, 'utf8'));
+        assert.equal(durable.workerId, journal.value.workerId, 'worker identity must exist before claiming');
+        events.push('claim'); return { command: claimed.shift() || null };
+      }
+      if (endpoint.startsWith('/api/fdm/bridge/commands?')) return { commands: options.recoverCommands || [] };
+      if (endpoint.endsWith('/result')) { results.push(body); events.push(`result:${body.status}`); return { success: true }; }
+      if (endpoint.endsWith('/validate')) {
+        events.push('validate'); await options.onValidate?.({ config, driver });
+        if (options.validationError) throw new Error('Bed clearance expired');
+        return { command };
+      }
+      if (endpoint.includes('/printers/')) return { success: true };
+      return { command };
+    },
+    async download(endpoint, destination) {
+      events.push('download'); fs.writeFileSync(destination, 'source archive');
+      if (options.downloadError) throw new Error('Download unavailable');
+    },
+  };
+  const prepare = async ({ outputPath }) => {
+    events.push('prepare'); prepares++; if (options.prepareError) throw new Error('Bad prepared file');
+    fs.writeFileSync(outputPath, 'verified archive');
+    return { filePath: outputPath, sha256: crypto.createHash('sha256').update('verified archive').digest('hex'), profileFingerprint: 'b'.repeat(64), platePath: 'Metadata/plate_1.gcode' };
+  };
+  const inspect = async () => { events.push('inspect'); inspections++; return { hasGcode: options.hasGcode !== false }; };
+  const bridge = new FdmBridge({ config, journal, cloud, drivers: new Map([[command.printerId, driver]]), prepare, inspect,
+    log: text => logs.push(text) });
+  return { stateDir, config, journal, bridge, command, driver, cloud, events, results, requests, logs,
+    get starts() { return starts; }, get prepares() { return prepares; }, get inspections() { return inspections; } };
+}
+
+test('journal identity survives restarts and private configuration/state permissions are enforced', t => {
+  const f = fixture(t), again = new Journal(f.stateDir);
+  assert.equal(again.value.workerId, f.journal.value.workerId);
+  assert.equal(fs.statSync(f.journal.file).mode & 0o777, 0o600);
+  fs.chmodSync(f.journal.file, 0o644);
+  assert.throws(() => new Journal(f.stateDir), /private regular file/);
+  const configFile = path.join(f.stateDir, 'config.json'); fs.writeFileSync(configFile, '{}', { mode: 0o600 });
+  const linked = path.join(f.stateDir, 'linked.json'); fs.symlinkSync(configFile, linked);
+  assert.throws(() => privateJson(linked), /private regular file/);
+});
+
+test('a second bridge cannot touch the journal, and releasing an old lock cannot delete its replacement', t => {
+  const f = fixture(t), release = acquireBridgeLock(f.stateDir);
+  f.journal.record(f.command, 'start_intent');
+  const saved = fs.readFileSync(f.journal.file, 'utf8');
+  assert.throws(() => { acquireBridgeLock(f.stateDir); new Journal(f.stateDir); }, /lock already exists/);
+  assert.equal(fs.readFileSync(f.journal.file, 'utf8'), saved);
+  release();
+  const replacement = acquireBridgeLock(f.stateDir);
+  release();
+  assert.equal(fs.existsSync(path.join(f.stateDir, 'bridge.lock')), true);
+  replacement();
+});
+
+test('polling without explicit cleared-bed commands reports status without preparing or starting prints', async t => {
+  const f = fixture(t);
+  await f.bridge.tick(); await f.bridge.tick();
+  assert.equal(f.starts, 0); assert.equal(f.prepares, 0); assert.equal(f.inspections, 0);
+  assert.equal(f.requests.filter(item => item.endpoint.endsWith('/claim')).length, 2);
+});
+
+test('preparing one printer does not stop another printer claiming its explicit next job', async t => {
+  const first = { id: 'first', printerId: 'printer-one' }, second = { id: 'second', printerId: 'printer-two' };
+  const f = fixture(t, { claimed: [first, second] });
+  f.bridge.drivers.set('printer-two', f.driver);
+  const started = [], releases = [];
+  f.bridge.execute = async command => { started.push(command.id); await new Promise(resolve => releases.push(resolve)); };
+  await f.bridge.tick(); await f.bridge.tick();
+  assert.deepEqual(started, ['first', 'second']);
+  assert.equal(f.bridge.inFlight.size, 2);
+  releases.forEach(resolve => resolve());
+  await Promise.all(f.bridge.inFlight.values());
+});
+
+test('disabled printing never claims or starts a command, including a string false setting', async t => {
+  const f = fixture(t);
+  for (const setting of [false, 'false', undefined]) {
+    f.config.printingEnabled = setting; await f.bridge.tick();
+    assert.equal(f.starts, 0); assert.equal(f.requests.filter(item => item.endpoint.endsWith('/claim')).length, 0);
+  }
+});
+
+test('an explicit command checks native-disabled files, uploads, revalidates and fsyncs intent before one LAN start', async t => {
+  const f = fixture(t); await f.bridge.execute(f.command);
+  assert.equal(f.starts, 1); assert.equal(f.prepares, 1); assert.equal(f.inspections, 1);
+  assert.deepEqual(f.events, ['status', 'assertReady', 'download', 'inspect', 'prepare', 'upload', 'status', 'validate', 'assertReady',
+    'start', 'result:sent', 'status']);
+  assert.equal(f.journal.value.commands[f.command.id].phase, 'observed');
+  await f.bridge.execute(f.command);
+  assert.equal(f.starts, 1); assert.equal(f.results.at(-1).status, 'unknown');
+});
+
+test('native slicing stays disabled unless exactly true; unsliced input cannot reach preparation or the printer', async t => {
+  const f = fixture(t, { hasGcode: false }); f.config.slicer.nativeSlicingEnabled = 'false';
+  await f.bridge.execute(f.command);
+  assert.equal(f.inspections, 1); assert.equal(f.prepares, 0); assert.equal(f.starts, 0);
+  assert.equal(f.results.at(-1).status, 'failed'); assert.match(f.results.at(-1).error, /needs slicing/);
+});
+
+for (const [label, options] of [['download', { downloadError: true }], ['preparation', { prepareError: true }],
+  ['cloud clearance', { validationError: true }], ['fresh nozzle', { onUpload: ({ driver }) => { driver.status.nozzleMm = .6; } }]]) {
+  test(`${label} failure before intent is failed and never sends a start command`, async t => {
+    const f = fixture(t, options); await f.bridge.execute(f.command);
+    assert.equal(f.starts, 0); assert.equal(f.results.at(-1).status, 'failed');
+    assert.equal(f.journal.value.commands[f.command.id].phase, 'failed');
+  });
+}
+
+for (const [label, onValidate] of [['global printing', ({ config }) => { config.printingEnabled = false; }],
+  ['Developer Mode', ({ driver }) => { driver.config.developerModeConfirmed = false; }]]) {
+  test(`${label} switched off after upload is rechecked before start intent`, async t => {
+    const f = fixture(t, { onValidate }); await f.bridge.execute(f.command);
+    assert.equal(f.starts, 0); assert.equal(f.results.at(-1).status, 'failed');
+    assert.equal(f.journal.value.commands[f.command.id].phase, 'failed');
+  });
+}
+
+test('uncertain LAN sends stay unknown and are never replayed by execute, polling or recovery', async t => {
+  const f = fixture(t, { startError: true }); await f.bridge.execute(f.command);
+  assert.equal(f.starts, 1); assert.equal(f.journal.value.commands[f.command.id].phase, 'unknown');
+  await f.bridge.execute(f.command); await f.bridge.tick();
+  assert.equal(f.starts, 1); assert.equal(f.results.at(-1).status, 'unknown');
+});
+
+test('restart recovery distinguishes preparation from durable intent and never starts recovered work', async t => {
+  const base = { printerId: 'printer-one', runId: 'run-recovery', run: { state: 'queued' } };
+  const commands = ['preparing', 'start_intent', 'sent', 'unknown', 'missing', 'running'].map((phase, index) =>
+    ({ ...base, id: `recovery-${index}`, phase, run: { state: phase === 'running' ? 'running' : 'queued' } }));
+  const f = fixture(t, { recoverCommands: commands });
+  for (const command of commands) if (command.phase !== 'missing') f.journal.record(command, command.phase);
+  await f.bridge.recover();
+  assert.deepEqual(f.results.map(result => result.status), ['failed', 'unknown', 'unknown', 'unknown', 'unknown']);
+  assert.equal(f.journal.value.commands[commands[0].id].phase, 'failed'); assert.equal(f.starts, 0); assert.equal(f.prepares, 0);
+  assert.equal(f.journal.value.commands[commands[5].id].phase, 'running');
+});
+
+test('the bridge refuses to resend an intent whose cloud acknowledgement was lost', async t => {
+  const f = fixture(t); f.journal.record(f.command, 'start_intent');
+  await f.bridge.execute(f.command);
+  assert.equal(f.starts, 0); assert.equal(f.prepares, 0); assert.equal(f.results[0].status, 'unknown');
+});
+
+test('cloud credentials are scoped to a trusted origin and redirects are never followed', async () => {
+  const token = `fdmb_${'a'.repeat(43)}`, calls = [];
+  const cloud = cloudClient({ appUrl: 'https://scan.example/', token }, async (url, options) => {
+    calls.push({ url: String(url), options });
+    return { ok: true, json: async () => ({ success: true }) };
+  });
+  await cloud.request('/api/fdm/bridge/config');
+  assert.equal(calls[0].options.redirect, 'error'); assert.equal(calls[0].options.headers.Authorization, `Bearer ${token}`);
+  await assert.rejects(cloud.request('https://other.example/collect'), /origin|endpoint/i);
+  assert.equal(calls.length, 1);
+  assert.throws(() => cloudClient({ appUrl: 'http://scan.example/', token }), /HTTPS/);
+  assert.throws(() => cloudClient({ appUrl: 'https://scan.example/path', token }), /origin/);
+});

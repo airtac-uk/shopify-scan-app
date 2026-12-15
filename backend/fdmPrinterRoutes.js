@@ -1,0 +1,141 @@
+const express = require('express');
+
+function driveFileId(value) {
+  let url;
+  try { url = new URL(value); } catch (_) { return null; }
+  if (url.protocol !== 'https:' || url.username || url.password
+    || !['drive.google.com', 'docs.google.com'].includes(url.hostname)) return null;
+  const id = url.pathname.match(/^\/file\/d\/([A-Za-z0-9_-]+)(?:\/|$)/)?.[1] || url.searchParams.get('id');
+  return /^[A-Za-z0-9_-]{10,200}$/.test(id || '') ? id : null;
+}
+
+function createFdmPrinterRouter({ store, resolveAuth, openFile, refreshQueue = async () => {} }) {
+  const router = express.Router();
+  const fail = (res, error) => {
+    const status = Number.isInteger(error.status) && error.status >= 400 && error.status <= 599 ? error.status : 500;
+    return res.status(status).json({ success: false,
+      error: status < 500 ? error.message : 'The FDM operation could not be completed.',
+      code: /^FDM_[A-Z_]+$/.test(error.code || '') ? error.code : undefined });
+  };
+  const invalid = (message, status = 400) => Object.assign(new Error(message), { status });
+  function employee(req, res, next) {
+    try {
+    const origin = req.get('origin');
+    if (req.method !== 'GET' && origin) {
+      let host;
+      try { host = new URL(origin).host; } catch (_) { return fail(res, invalid('Invalid request origin.', 403)); }
+      if (host !== req.get('host')) return fail(res, invalid('Use the app to control printers.', 403));
+    }
+    const auth = resolveAuth(req, res, { requireUser: req.method !== 'GET' });
+    if (!auth) return;
+    req.fdmAuth = auth; next();
+    } catch (error) { fail(res, error); }
+  }
+  function bridge(req, res, next) {
+    try {
+    const token = /^Bearer (\S{20,200})$/.exec(req.get('authorization') || '')?.[1];
+    const auth = token && store.authenticateFdmBridge(token);
+    if (!auth) return fail(res, invalid('Bridge authentication required.', 401));
+    req.fdmAuth = auth; next();
+    } catch (error) { fail(res, error); }
+  }
+  const wrap = callback => async (req, res) => { try { await callback(req, res); } catch (error) { fail(res, error); } };
+  router.get('/api/fdm/printers', employee, wrap(async (req, res) => {
+    await refreshQueue(req.fdmAuth);
+    res.set('Cache-Control', 'no-store');
+    res.json({ success: true, ...store.getFdmDashboard(req.fdmAuth), bridges: store.listFdmBridges(req.fdmAuth) });
+  }));
+  router.post('/api/fdm/printers', employee, wrap(async (req, res) => {
+    const printer = store.saveFdmPrinter({ ...req.body, shop: req.fdmAuth.shop });
+    res.json({ success: true, printer });
+  }));
+  router.post('/api/fdm/recipes', employee, wrap(async (req, res) => {
+    if (!driveFileId(req.body?.sourceFileUrl)) throw invalid('Choose a Google Drive model file link.');
+    const recipe = store.saveFdmRecipe({ ...req.body, shop: req.fdmAuth.shop });
+    res.json({ success: true, recipe });
+  }));
+  router.post('/api/fdm/queue/:id/rework-complete', employee, wrap(async (req, res) => {
+    await refreshQueue({ ...req.fdmAuth, force: true });
+    const result = store.completeFdmManualRework({ shop: req.fdmAuth.shop, id: req.params.id, userId: req.fdmAuth.userId });
+    res.json({ success: true, ...result });
+  }));
+  router.post('/api/fdm/bridges', employee, wrap(async (req, res) => {
+    const result = store.createFdmBridge({ shop: req.fdmAuth.shop, id: req.body?.id, name: req.body?.name });
+    res.set('Cache-Control', 'no-store');
+    res.json({ success: true, ...result, bridgeId: result.bridge.id });
+  }));
+  router.delete('/api/fdm/bridges/:id', employee, wrap(async (req, res) => {
+    store.revokeFdmBridge({ shop: req.fdmAuth.shop, id: req.params.id });
+    res.json({ success: true });
+  }));
+  router.post('/api/fdm/printers/:id/clear-next', employee, wrap(async (req, res) => {
+    await refreshQueue({ ...req.fdmAuth, force: true });
+    const result = store.requestFdmClearAndNext({ shop: req.fdmAuth.shop, userId: req.fdmAuth.userId,
+      printerId: req.params.id, expectedCycle: req.body?.expectedCycle, idempotencyKey: req.body?.idempotencyKey,
+      goodQuantity: req.body?.goodQuantity });
+    res.json({ success: true, ...result });
+  }));
+  router.post('/api/fdm/printers/:id/reconcile', employee, wrap(async (req, res) => {
+    const result = store.resolveFdmUnknownRun({ shop: req.fdmAuth.shop, userId: req.fdmAuth.userId,
+      printerId: req.params.id, runId: req.body?.runId, resolution: req.body?.resolution,
+      goodQuantity: req.body?.goodQuantity });
+    res.json({ success: true, ...result });
+  }));
+  router.get('/api/fdm/bridge/config', bridge, wrap(async (req, res) => {
+    const { printers } = store.getFdmDashboard(req.fdmAuth);
+    res.set('Cache-Control', 'no-store');
+    res.json({ success: true, bridgeId: req.fdmAuth.bridgeId,
+      printers: printers.filter(printer => printer.bridgeId === req.fdmAuth.bridgeId) });
+  }));
+  router.post('/api/fdm/bridge/printers/:id/status', bridge, wrap(async (req, res) => {
+    const dashboard = store.getFdmDashboard(req.fdmAuth);
+    if (!dashboard.printers.some(printer => printer.id === req.params.id && printer.bridgeId === req.fdmAuth.bridgeId)) {
+      throw invalid('Printer not found for this bridge.', 404);
+    }
+    res.json({ success: true, ...store.reportFdmPrinter({ shop: req.fdmAuth.shop,
+      printerId: req.params.id, status: req.body?.status }) });
+  }));
+  router.post('/api/fdm/bridge/commands/claim', bridge, wrap(async (req, res) => {
+    await refreshQueue(req.fdmAuth);
+    res.json({ success: true, command: store.claimFdmCommand({ ...req.fdmAuth, workerId: req.body?.workerId }) });
+  }));
+  router.post('/api/fdm/bridge/restart', bridge, wrap(async (req, res) => {
+    res.json({ success: true, ...store.failFdmBridgePendingCommands({ ...req.fdmAuth, workerId: req.body?.workerId }) });
+  }));
+  router.get('/api/fdm/bridge/commands', bridge, wrap(async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    res.json({ success: true, commands: store.listFdmBridgeCommands({ ...req.fdmAuth, workerId: req.query.workerId }) });
+  }));
+  function owned(req) {
+    return store.getFdmBridgeCommand({ ...req.fdmAuth, id: req.params.id,
+      workerId: req.body?.workerId || req.query.workerId });
+  }
+  router.get('/api/fdm/bridge/commands/:id', bridge, wrap(async (req, res) => {
+    const command = owned(req);
+    res.set('Cache-Control', 'no-store'); res.json({ success: true, command });
+  }));
+  router.post('/api/fdm/bridge/commands/:id/validate', bridge, wrap(async (req, res) => {
+    await refreshQueue({ ...req.fdmAuth, force: true });
+    const command = store.validateFdmCommandForStart({ ...req.fdmAuth, id: req.params.id, workerId: req.body?.workerId });
+    res.json({ success: true, command });
+  }));
+  router.post('/api/fdm/bridge/commands/:id/result', bridge, wrap(async (req, res) => {
+    owned(req);
+    const command = store.markFdmCommand({ shop: req.fdmAuth.shop, id: req.params.id,
+      workerId: req.body?.workerId, status: req.body?.status, jobKey: req.body?.jobKey, error: req.body?.error });
+    res.json({ success: true, command });
+  }));
+  router.get('/api/fdm/bridge/commands/:id/file', bridge, wrap(async (req, res) => {
+    const command = owned(req), id = driveFileId(command.recipe?.sourceFileUrl);
+    if (!id || !['claimed'].includes(command.status)) throw invalid('This print file is not available.', 409);
+    const source = await openFile({ fileId: id });
+    res.set('Cache-Control', 'no-store');
+    res.set('Content-Type', 'application/octet-stream');
+    if (source.size) res.set('Content-Length', String(source.size));
+    source.body.on('error', () => res.destroy());
+    req.on('aborted', () => source.body.destroy());
+    source.body.pipe(res);
+  }));
+  return router;
+}
+module.exports = { createFdmPrinterRouter, driveFileId };
