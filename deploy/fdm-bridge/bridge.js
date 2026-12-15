@@ -154,6 +154,7 @@ class FdmBridge {
     try {
       if (!driver || this.config.printingEnabled !== true || driver.config.developerModeConfirmed !== true) throw new Error('Enable and pair this local printer before starting work.');
       const owned = (await this.cloud.request(`${this.endpoint(command)}?workerId=${encodeURIComponent(this.workerId)}`)).command;
+      if (owned.canStart === false) throw Object.assign(new Error(owned.blockReason || 'The queued print is no longer eligible.'), { code: 'FDM_START_BLOCKED' });
       const initial = await this.report(command.printerId, driver);
       driver.assertReady(initial, owned);
       if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(command.runId)) throw new Error('Invalid print run identity.');

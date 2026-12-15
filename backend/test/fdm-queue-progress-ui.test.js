@@ -15,12 +15,13 @@ function fixture(queue = 'fdm', items = [item()]) {
       classList: { toggle() {}, add() {}, remove() {} }, setAttribute() {}, addEventListener() {} });
     return elements.get(id);
   };
-  const state = { items: clone(items) };
+  const state = { items: clone(items), handler: null };
   const context = vm.createContext({ console, URL, URLSearchParams, Map, Set,
     document: { body: { dataset: { printQueueKey: queue } }, getElementById: element, querySelectorAll: () => [], addEventListener() {} },
     window: { location: { origin: 'http://queue.fixture' }, localStorage: { getItem: () => '[]', setItem() {} }, setTimeout() {} },
     fetch: async (url, options = {}) => {
       calls.push({ url, method: options.method || 'GET', ...(options.body ? { body: JSON.parse(options.body) } : {}) });
+      if (state.handler) return state.handler(url, options);
       return { ok: true, json: async () => ({ success: true, items: clone(state.items), projects: [], requirements: [] }) };
     },
   });
@@ -76,6 +77,18 @@ test('completed printer-managed cards retain Put Away while their printed counts
   assert.doesNotMatch(html, /data-print-delete-id|data-print-quantity-input-id/);
 });
 
+test('manual USB stages do not invent automatic printed counts or show completed work as still needed', () => {
+  const value = item({ stageKey: 'complete', fdmLookahead: { managed: true, lookahead: true },
+    fdmProgress: { required: 4, good: 0, reserved: 0, remaining: 4 } });
+  const f = fixture('fdm', [value]), complete = f.card(value);
+  assert.match(complete, /Manually marked complete · 4 required/);
+  assert.doesNotMatch(complete, /Printed 0|4 still needed/);
+  assert.match(complete, /draggable="true"|data-print-put-away-id="1"/);
+  const printing = f.card({ ...value, stageKey: 'in_build' });
+  assert.match(printing, /Manual print in progress · 4 required/);
+  assert.doesNotMatch(printing, /Printed 0|4 still needed/);
+});
+
 test('SLS manual approval and dragging are unaffected by FDM-only metadata and protections', () => {
   const value = item({ fdmReservation: { managed: true }, fdmProgress: { required: 4, good: 1, reserved: 2 } });
   const f = fixture('sls', [value]);
@@ -124,4 +137,87 @@ test('completed manual rework is reported separately from physically printed uni
   assert.match(html, /REWORKED: 2 \/ 2 reworked/);
   assert.doesNotMatch(html, /Printed 6 \/ 6|data-fdm-rework-complete/);
   assert.match(html, /data-print-put-away-id="1"/);
+});
+
+test('lookahead-owned FDM targets retain manual USB stages but protect exact quantities and deletion', async () => {
+  const value = item({ fdmLookahead: { managed: true, lookahead: true, activeRequiredQuantity: 4,
+    remainingAllowed: 4, excessQuantity: 0, redundant: false, canCloseRemainder: false, printedQuantity: 0 } });
+  const f = fixture('fdm', [value]), html = f.card(value);
+  assert.match(html, /Order lookahead/);
+  assert.match(html, /draggable="true"/);
+  assert.doesNotMatch(html, /data-print-delete-id|data-print-quantity-input-id|data-fdm-lookahead-close/);
+  await f.run('movePrintItem(1, "in_build")');
+  await f.run('movePrintItem(1, "complete")');
+  const stagePosts = f.calls.filter(call => call.method === 'POST');
+  assert.equal(stagePosts.length, 2);
+  assert.ok(stagePosts.every(call => call.url === '/api/print-queue/1/stage'));
+  assert.deepEqual(stagePosts.map(call => call.body.stageKey), ['in_build', 'complete']);
+  const before = f.calls.length;
+  await f.run('updatePrintItemQuantity(1, 7); removePrintItem(1)');
+  assert.equal(f.calls.length, before);
+  assert.match(f.element('printQueueStatus').textContent, /Order lookahead manages this job/);
+});
+
+test('lookahead cards with real reserved or printed quantities still use printer-managed stage protection', async () => {
+  for (const progress of [{ reserved: 2, good: 0 }, { reserved: 0, good: 1 }]) {
+    const value = item({ fdmLookahead: { managed: true, lookahead: true }, fdmProgress: progress });
+    const f = fixture('fdm', [value]);
+    assert.match(f.card(value), /draggable="false"/);
+    await f.run('movePrintItem(1, "complete")');
+    assert.equal(f.calls.length, 0);
+  }
+});
+
+test('closing an unused lookahead remainder is explicit, sent once and preserves the printed parts for put-away', async () => {
+  const value = item({ quantity: 10, fdmLookahead: { managed: true, lookahead: true,
+    activeRequiredQuantity: 0, remainingAllowed: 0, excessQuantity: 6, redundant: true,
+    canCloseRemainder: true, printedQuantity: 4 },
+    fdmProgress: { required: 10, good: 4, reserved: 0, remaining: 6 } });
+  const f = fixture('fdm', [value]), html = f.card(value);
+  assert.match(html, /No further units are required by the current orders/);
+  assert.match(html, /Already printed parts stay recorded/);
+  assert.match(html, /4 units are already printed.*Close the unused remainder/);
+  assert.match(html, /data-fdm-lookahead-close="1"[^>]*>Close unused remainder/);
+  f.state.items = [{ ...value, quantity: 4, stageKey: 'complete',
+    fdmLookahead: { ...value.fdmLookahead, canCloseRemainder: false },
+    fdmProgress: { required: 4, good: 4, reserved: 0, remaining: 0 } }];
+  await f.run('Promise.all([closeFdmLookaheadRemainder(1), closeFdmLookaheadRemainder(1)])');
+  assert.deepEqual(f.calls.filter(call => call.method !== 'GET'), [{
+    url: '/api/fdm/lookahead/queue/1/close', method: 'POST', body: {},
+  }]);
+  assert.match(f.element('printQueueStatus').textContent, /Unused remainder closed.*ready to put away/);
+  const completed = f.run('renderQueueCard(printQueueItems[0])');
+  assert.match(completed, /Printed 4 \/ 4 required|data-print-put-away-id="1"/);
+  assert.doesNotMatch(completed, /data-fdm-lookahead-close/);
+});
+
+test('ordinary excess notes do not expose closure unless the server allows it, and SLS never uses lookahead metadata', async () => {
+  const value = item({ fdmLookahead: { managed: true, lookahead: true, excessQuantity: 2,
+    printedQuantity: 2, canCloseRemainder: false } });
+  const html = fixture().card(value);
+  assert.match(html, /2 unprinted units are no longer needed/);
+  assert.doesNotMatch(html, /data-fdm-lookahead-close/);
+  for (const [queue, entry] of [
+    ['fdm', value], ['fdm', item()],
+    ['fdm', { ...value, stageKey: 'complete', fdmLookahead: { ...value.fdmLookahead, canCloseRemainder: true } }],
+    ['sls', { ...value, fdmLookahead: { ...value.fdmLookahead, canCloseRemainder: true } }],
+  ]) {
+    const f = fixture(queue, [entry]); await f.run('closeFdmLookaheadRemainder(1)');
+    assert.equal(f.calls.length, 0);
+    assert.doesNotMatch(f.card(entry), /data-fdm-lookahead-close/);
+    if (queue === 'sls') assert.doesNotMatch(f.card(entry), /Order lookahead|fdm-lookahead-card-note/);
+  }
+});
+
+test('a rejected close leaves the printed target intact and displays the server reason without inventing completion', async () => {
+  const value = item({ quantity: 10, fdmLookahead: { managed: true, lookahead: true,
+    canCloseRemainder: true, printedQuantity: 4, excessQuantity: 6 },
+    fdmProgress: { good: 4, required: 10, reserved: 0, remaining: 6 } });
+  const f = fixture('fdm', [value]);
+  f.state.handler = async () => ({ ok: false, json: async () => ({ success: false, error: 'A printer has reserved this part. Refresh the queue.' }) });
+  await f.run('closeFdmLookaheadRemainder(1)');
+  assert.match(f.element('printQueueStatus').textContent, /A printer has reserved this part/);
+  assert.equal(f.run('printQueueItems[0].quantity'), 10);
+  assert.equal(f.run('printQueueItems[0].stageKey'), 'needs_printed');
+  assert.equal(f.calls.length, 1);
 });

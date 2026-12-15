@@ -67,7 +67,7 @@ function getShopify() {
  * @param {object} sessionData - { shop, accessToken, isOnline?, id? }
  */
 function shopifyClient(sessionData) {
-  console.log('Creating Shopify client for session:', sessionData);
+  console.log('Creating Shopify client for shop:', sessionData?.shop || '(missing shop)');
 
   const shopifyApiInstance = getShopify();
   if (!sessionData?.shop || !sessionData?.accessToken) {

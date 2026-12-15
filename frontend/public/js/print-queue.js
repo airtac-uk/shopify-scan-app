@@ -1232,6 +1232,24 @@ function isPrinterManagedFdmItem(item) {
     || Number(item?.fdmProgress?.reserved) > 0 || Number(item?.fdmProgress?.good) > 0);
 }
 
+function isLookaheadManagedFdmTarget(item) {
+  return PRINT_QUEUE_KEY === 'fdm' && item?.fdmLookahead?.managed === true;
+}
+
+function renderFdmLookaheadCard(item) {
+  if (PRINT_QUEUE_KEY !== 'fdm' || item.fdmLookahead?.lookahead !== true) return '';
+  const lookahead = item.fdmLookahead;
+  const count = value => Math.max(0, Math.floor(Number(value) || 0));
+  const printed = count(lookahead.printedQuantity), excess = count(lookahead.excessQuantity);
+  if (!lookahead.redundant && !excess && lookahead.canCloseRemainder !== true) return '';
+  const note = lookahead.redundant
+    ? 'No further units are required by the current orders.'
+    : `${excess} unprinted ${excess === 1 ? 'unit is' : 'units are'} no longer needed by the current orders.`;
+  const canClose = lookahead.canCloseRemainder === true && item.stageKey !== 'complete';
+  return `<div class="fdm-lookahead-card-note"><p>${escapeHtml(note)} Already printed parts stay recorded.</p>
+    ${canClose ? `<p>${printed} ${printed === 1 ? 'unit is' : 'units are'} already printed. Close the unused remainder to put ${printed === 1 ? 'it' : 'them'} away.</p><button type="button" class="print-queue-put-away-btn" data-fdm-lookahead-close="${escapeHtmlAttribute(item.id)}" ${printQueueLoading ? 'disabled' : ''}>Close unused remainder</button>` : ''}</div>`;
+}
+
 function renderFdmQueueProgress(item) {
   if (PRINT_QUEUE_KEY !== 'fdm' || !item.fdmProgress) return '';
   const progress = item.fdmProgress;
@@ -1242,7 +1260,14 @@ function renderFdmQueueProgress(item) {
   const good = count(progress.good), reserved = count(progress.reserved);
   const remaining = progress.remaining != null ? count(progress.remaining) : Math.max(0, required - good - reserved);
   const manualGood = parts.reduce((sum, part) => sum + count(part.manualGood), 0);
-  return `<div class="fdm-queue-progress"><p><strong>${manualGood > 0 ? 'Completed' : 'Printed'} ${good} / ${required} required</strong>${manualGood > 0 ? ` · ${Math.max(0, good - manualGood)} printed · ${manualGood} reworked` : ''} · ${reserved} reserved · ${remaining} still needed</p>
+  const manualStage = good === 0 && reserved === 0 && !item.fdmReservation?.managed;
+  const manualComplete = manualStage && item.stageKey === 'complete';
+  const manualPrinting = manualStage && item.stageKey === 'in_build';
+  const heading = manualComplete ? `Manually marked complete · ${required} required`
+    : manualPrinting ? `Manual print in progress · ${required} required`
+      : `${manualGood > 0 ? 'Completed' : 'Printed'} ${good} / ${required} required`;
+  return `<div class="fdm-queue-progress"><p><strong>${heading}</strong>${manualComplete || manualPrinting ? ''
+    : `${manualGood > 0 ? ` · ${Math.max(0, good - manualGood)} printed · ${manualGood} reworked` : ''} · ${reserved} reserved · ${remaining} still needed`}</p>
     <a href="/fdm_printers.html">${isPrinterManagedFdmItem(item) ? 'Tracked by printer dashboard' : 'Open printer dashboard'}</a>
     ${parts.length > 1 ? `<ul class="fdm-queue-progress__parts">${parts.map(part => `<li>${escapeHtml(part.sku || part.title || 'Uploaded part')}: ${count(part.good)} / ${count(part.required)} ${part.isRework || count(part.manualGood) > 0 ? 'reworked' : 'printed'} · ${count(part.reserved)} reserved</li>`).join('')}</ul>` : ''}
     ${progress.manualReworkCompletionAllowed === true && item.stageKey !== 'complete'
@@ -1253,6 +1278,14 @@ function blockPrinterManagedFdmAction(item) {
   if (!isPrinterManagedFdmItem(item)) return false;
   setStatus('This job has printer-managed quantities. Use the printer dashboard to finish or resolve its print; completed jobs can still be put away.', 'info');
   return true;
+}
+
+function blockManagedFdmTargetAction(item) {
+  if (isLookaheadManagedFdmTarget(item)) {
+    setStatus('Order lookahead manages this job’s required quantities. You can move unallocated work through Printing and Complete; quantity and deletion are managed by lookahead.', 'info');
+    return true;
+  }
+  return blockPrinterManagedFdmAction(item);
 }
 
 function renderQueueCard(item) {
@@ -1268,6 +1301,7 @@ function renderQueueCard(item) {
   const itemId = String(item.id);
   const isChildrenExpanded = expandedPrintChildItemIds.has(itemId);
   const printerManaged = isPrinterManagedFdmItem(item);
+  const targetManaged = printerManaged || isLookaheadManagedFdmTarget(item);
   const rootSku = String(item.rootSku || '').trim();
   const sku = String(item.sku || '').trim();
   const childItems = Array.isArray(item.childItems) ? item.childItems : [];
@@ -1278,7 +1312,7 @@ function renderQueueCard(item) {
   const quantityBadgeClass = isComplete
     ? 'print-queue-card__qty print-queue-card__qty--location'
     : 'print-queue-card__qty';
-  const quantityControl = isComplete || item.savedBuild || printerManaged
+  const quantityControl = isComplete || item.savedBuild || targetManaged
     ? `<span class="${quantityBadgeClass}" title="${escapeHtmlAttribute(quantityBadgeLabel)}">${escapeHtml(quantityBadgeLabel)}</span>`
     : `
         <div class="print-queue-card__quantity" aria-label="Requested quantity">
@@ -1352,7 +1386,7 @@ function renderQueueCard(item) {
         </button>
       `
     : '';
-  const deleteButton = item.savedBuild || printerManaged ? '' : `
+  const deleteButton = item.savedBuild || targetManaged ? '' : `
     <button
       type="button"
       class="print-queue-delete-btn"
@@ -1364,7 +1398,7 @@ function renderQueueCard(item) {
       &times;
     </button>
   `;
-  const deleteConfirm = isDeletePending && !item.savedBuild && !printerManaged
+  const deleteConfirm = isDeletePending && !item.savedBuild && !targetManaged
     ? `
         <div class="print-queue-card__remove-confirm">
           <button
@@ -1448,6 +1482,7 @@ function renderQueueCard(item) {
         </div>
       </div>
       <div class="print-queue-card__meta">
+        ${PRINT_QUEUE_KEY === 'fdm' && item.fdmLookahead?.lookahead === true ? '<span class="print-queue-lookahead-badge">Order lookahead</span>' : ''}
         ${manualCad ? '<span title="Download and prepare this CAD file in your slicer. Upload a prepared FORM file to use automatic PreForm builds.">STEP/STP · Manual preparation</span>' : ''}
         ${item.isRework ? '<span class="print-queue-rework-badge">REWORK · Excluded from PreForm</span>' : ''}
         <span>${escapeHtml(typeLabel)}</span>
@@ -1459,6 +1494,7 @@ function renderQueueCard(item) {
       </div>
       ${childRows}
       ${renderFdmQueueProgress(item)}
+      ${renderFdmLookaheadCard(item)}
       ${item.savedBuild ? `<p class="print-build-reservation"><a href="/print_build.html?project=${encodeURIComponent(item.savedBuild.projectId)}">${item.savedBuild.approved ? 'Builds approved — move through the queue' : 'Saved in a build — review or top up'}</a></p>` : ''}
       ${item.notes ? `<p class="print-queue-card__notes">${escapeHtml(item.notes)}</p>` : ''}
       ${deleteConfirm}
@@ -1698,7 +1734,7 @@ async function updatePrintItemQuantity(itemId, quantity) {
   }
 
   const existingItem = printQueueItems.find((item) => String(item.id) === String(normalizedId));
-  if (blockPrinterManagedFdmAction(existingItem)) return;
+  if (blockManagedFdmTargetAction(existingItem)) return;
   if (existingItem && Number(existingItem.quantity) === safeQuantity) {
     return;
   }
@@ -1753,6 +1789,29 @@ async function completeFdmRework(itemId) {
   }
 }
 
+async function closeFdmLookaheadRemainder(itemId) {
+  const normalizedId = Number(itemId);
+  const item = printQueueItems.find(entry => Number(entry.id) === normalizedId);
+  if (PRINT_QUEUE_KEY !== 'fdm' || !Number.isInteger(normalizedId) || normalizedId <= 0 || printQueueLoading
+    || item?.stageKey === 'complete' || item?.fdmLookahead?.lookahead !== true || item?.fdmLookahead?.canCloseRemainder !== true) return;
+  setLoading(true);
+  renderBoard();
+  setStatus('Closing the unused order lookahead remainder…', 'info');
+  try {
+    const response = await fetch(`/api/fdm/lookahead/queue/${encodeURIComponent(normalizedId)}/close`, {
+      method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify({}),
+    });
+    await readJsonResponse(response, 'Failed to close the unused remainder');
+    setLoading(false);
+    await fetchPrintQueue({ silent: true, includeCatalog: false });
+    setStatus('Unused remainder closed. The printed parts are ready to put away.', 'success');
+  } catch (err) {
+    setLoading(false);
+    renderBoard();
+    setStatus(`Error: ${err.message}`, 'error');
+  }
+}
+
 async function putAwayPrintItem(itemId, { secondaryLocations = [] } = {}) {
   const normalizedId = Number(itemId);
   if (!Number.isInteger(normalizedId) || normalizedId <= 0 || printQueueLoading) {
@@ -1793,7 +1852,7 @@ async function removePrintItem(itemId) {
   if (!Number.isInteger(normalizedId) || normalizedId <= 0 || printQueueLoading) {
     return;
   }
-  if (blockPrinterManagedFdmAction(printQueueItems.find(item => Number(item.id) === normalizedId))) return;
+  if (blockManagedFdmTargetAction(printQueueItems.find(item => Number(item.id) === normalizedId))) return;
 
   setLoading(true);
   setStatus('Removing print job...', 'info');
@@ -1960,6 +2019,13 @@ function bindBoardEvents(board) {
 
   board.addEventListener('click', (event) => {
     const target = event.target instanceof Element ? event.target : null;
+    const lookaheadClose = target?.closest('[data-fdm-lookahead-close]');
+    if (lookaheadClose) {
+      event.preventDefault();
+      event.stopPropagation();
+      closeFdmLookaheadRemainder(lookaheadClose.getAttribute('data-fdm-lookahead-close'));
+      return;
+    }
     const reworkComplete = target?.closest('[data-fdm-rework-complete]');
     if (reworkComplete) {
       event.preventDefault();

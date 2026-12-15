@@ -71,6 +71,19 @@ const { createPreformProjectRouter, serializePreformProject, prepareAndSavePrefo
 const { createPrintUploadRouter } = require('./printUploadRoutes');
 const { createFdmPrinterRouter } = require('./fdmPrinterRoutes');
 const { openFdmDriveFile } = require('./fdmDriveFiles');
+const { createFdmLookaheadService, fetchFdmUnpickedOrders } = require('./fdmLookaheadService');
+const { startFdmLookaheadScheduler } = require('./fdmLookaheadScheduler');
+const fdmLookaheadService = createFdmLookaheadService({
+  store: sessionsStore,
+  fetchOrders: ({ shop }) => {
+    const session = sessionsStore.get(shop);
+    if (!session) throw new Error('Shop session unavailable.');
+    return fetchFdmUnpickedOrders({ client: shopifyClient(session), verifyAccessScope: true });
+  },
+  fetchSheet: ({ force }) => fetchPickListSheet({ force }),
+  getTrackers: ({ shop }) => sessionsStore.getFdmLookaheadOrderTrackers({ shop }),
+  getAwaitingParts: ({ shop }) => sessionsStore.getAwaitingPartsSummary({ shop, typeGroup: 'FDM' }).items,
+});
 const {
   getShipmentRatesDetailed,
   getShipmentById,
@@ -5764,6 +5777,7 @@ router.get('/api/print-queue', async (req, res) => {
     });
     const reservations = sessionsStore.getPrintBuildReservations({ shop: auth.shop });
     const fdmReservations = queueKey === 'fdm' ? sessionsStore.getFdmReservations({ shop: auth.shop }) : {};
+    const fdmLookaheadAllowances = queueKey === 'fdm' ? sessionsStore.getFdmLookaheadQueueAllowances({ shop: auth.shop }) : {};
 
     return res.json({
       success: true,
@@ -5773,6 +5787,7 @@ router.get('/api/print-queue', async (req, res) => {
       items: itemsWithAwaitingParts.map((item) => {
         const fdmProgress = queueKey === 'fdm' ? sessionsStore.getFdmProgress({ shop: auth.shop, id: item.id }) : null;
         return { ...item, savedBuild: reservations[item.id] || null,
+          ...(queueKey === 'fdm' ? { fdmLookahead: fdmLookaheadAllowances[item.id] || null } : {}),
           ...(fdmProgress ? { fdmProgress: { ...fdmProgress,
             required: fdmProgress.components.reduce((sum, part) => sum + part.required, 0) },
           fdmReservation: fdmReservations[item.id] || (fdmProgress.good > 0
@@ -8632,6 +8647,7 @@ router.get('/track/:token', (req, res) => {
 
 router.use(createPrintUploadRouter({ store: sessionsStore, resolveAuth: resolveAuthenticatedRequest, service: { getPrintUploadFolders, uploadPrintModelToDrive } }));
 router.use(createFdmPrinterRouter({ store: sessionsStore, resolveAuth: resolveAuthenticatedRequest, openFile: openFdmDriveFile,
+  lookahead: fdmLookaheadService,
   refreshQueue: async ({ shop, force = false }) => {
     const sheet = await fetchPickListSheet({ force });
     sessionsStore.syncFdmReworkFlags({ shop, skuMap: sheet.skuMap });
@@ -8645,4 +8661,10 @@ router.use(createPreformProjectRouter({
     sendPreformArtifact, isRemotePreformManifest, completePreformWorkerRequest },
 }));
 
+let fdmLookaheadScheduler = null;
+router.startFdmLookahead = () => {
+  if (!fdmLookaheadScheduler) fdmLookaheadScheduler = startFdmLookaheadScheduler({ service: fdmLookaheadService,
+    listShops: () => sessionsStore.list().filter(session => session.accessToken).map(session => session.shop) });
+  return fdmLookaheadScheduler;
+};
 module.exports = router;

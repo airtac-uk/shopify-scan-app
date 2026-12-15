@@ -55,7 +55,8 @@ function recipeMappings(value) {
 }
 
 function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.randomUUID,
-  telemetryMaxAgeMs = 90000, commandMaxAgeMs = 120000, getAwaitingParts = null } = {}) {
+  telemetryMaxAgeMs = 90000, commandMaxAgeMs = 120000, getAwaitingParts = null,
+  getLookaheadDemand = null, getLookaheadQueueAllowance = null, getLookaheadQueueAllowances = null } = {}) {
   db.exec(`CREATE TABLE IF NOT EXISTS fdm_printers (
     shop TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, model TEXT NOT NULL,
     nozzleMm REAL NOT NULL, material TEXT NOT NULL, bridgeId TEXT NOT NULL, enabled INTEGER NOT NULL,
@@ -217,7 +218,17 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
   }
   function candidates(shop, printer) {
     const progress = activeCards(shop).map(row => cardProgress(shop, row));
-    const targets = progress.flatMap(card => card.components.filter(part => !part.isRework && part.remaining > 0));
+    const lookaheadAllowances = getLookaheadQueueAllowances?.({ shop });
+    const targets = progress.flatMap(card => {
+      // A manual move to Printing claims this card outside the printer bridge.
+      // Native runs already have reserved/credited ledger quantities instead.
+      if (card.stageKey === 'in_build' && card.good === 0 && card.reserved === 0) return [];
+      const allowance = lookaheadAllowances ? lookaheadAllowances[card.queueItemId]
+        : getLookaheadQueueAllowance?.({ shop, id: card.queueItemId });
+      return card.components.map(part => allowance && part.componentKey === 'root'
+        ? { ...part, remaining: Math.min(part.remaining, Math.max(0, Number(allowance.remainingAllowed) || 0)) } : part)
+        .filter(part => !part.isRework && part.remaining > 0);
+    });
     let awaiting = [];
     if (typeof getAwaitingParts === 'function') {
       const loaded = getAwaitingParts({ shop });
@@ -244,9 +255,23 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
       if (part.sourceType === 'custom') continue;
       covered.set(part.sku, (covered.get(part.sku) || 0) + part.good);
     }
+    const forecast = new Map();
+    const futureRows = getLookaheadDemand?.({ shop }) || [];
+    for (const row of Array.isArray(futureRows) ? futureRows : futureRows.items || []) {
+      const sku = upper(row.sku || row.partSku), quantity = Number(row.priorityQuantity ?? row.quantity ?? row.totalQuantity);
+      const date = text(row.oldestOrderAt || row.createdAt || row.oldestOpenAt);
+      if (!sku || !whole(quantity) || !quantity) continue;
+      const previous = forecast.get(sku);
+      forecast.set(sku, { quantity: (previous?.quantity || 0) + quantity,
+        net: row.priorityQuantity != null,
+        date: previous && previous.date < date ? previous.date : date });
+    }
     const needsAwaitedUnits = sku => waiting.has(sku) && waiting.get(sku).quantity > (covered.get(sku) || 0);
-    const rank = part => part.sourceType === 'custom' ? 0 : needsAwaitedUnits(part.sku) ? 1 : 2;
-    const priorityDate = part => rank(part) === 1 ? waiting.get(part.sku).date || part.createdAt : part.createdAt;
+    const needsForecastUnits = sku => forecast.has(sku) && (forecast.get(sku).net ? forecast.get(sku).quantity > 0
+      : forecast.get(sku).quantity > Math.max(0, (covered.get(sku) || 0) - (waiting.get(sku)?.quantity || 0)));
+    const rank = part => part.sourceType === 'custom' ? 0 : needsAwaitedUnits(part.sku) ? 1 : needsForecastUnits(part.sku) ? 2 : 3;
+    const priorityDate = part => rank(part) === 1 ? waiting.get(part.sku).date || part.createdAt
+      : rank(part) === 2 ? forecast.get(part.sku).date || part.createdAt : part.createdAt;
     targets.sort((a, b) => rank(a) - rank(b)
       || String(priorityDate(a)).localeCompare(String(priorityDate(b)))
       || a.queueItemId - b.queueItemId || Number(a.componentKey !== 'root') - Number(b.componentKey !== 'root')
@@ -321,6 +346,17 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
     if (!fresh(status) || !['idle', 'finished', 'failed'].includes(status.state)) return 'The printer must report a fresh idle or stopped state before starting.';
     if ((status.jobKey || null) !== run.clearanceJobKey) return 'Printer bed activity changed after the operator confirmed clearance.';
     if (!compatible(decode(run.recipeJson), printer)) return 'The current material or nozzle no longer matches this recipe.';
+    for (const allocation of allocations(command.shop, command.runId)) {
+      const allowance = getLookaheadQueueAllowance?.({ shop: command.shop, id: allocation.queueItemId });
+      if (allowance) {
+        const card = db.prepare('SELECT * FROM print_queue_items WHERE shop=? AND id=?').get(command.shop, allocation.queueItemId);
+        const part = card && cardProgress(command.shop, card).components.find(entry => entry.componentKey === allocation.componentKey);
+        const committed = Number(allowance.committedRequiredQuantity ?? allowance.activeRequiredQuantity);
+        if (!part || !Number.isFinite(committed) || committed < part.good + part.reserved) {
+          return 'Order demand changed after this plate was queued. Check the lookahead and confirm the printer bed again.';
+        }
+      }
+    }
     return null;
   }
   function commandDetails(command) {

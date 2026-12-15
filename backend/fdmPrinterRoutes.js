@@ -9,7 +9,7 @@ function driveFileId(value) {
   return /^[A-Za-z0-9_-]{10,200}$/.test(id || '') ? id : null;
 }
 
-function createFdmPrinterRouter({ store, resolveAuth, openFile, refreshQueue = async () => {} }) {
+function createFdmPrinterRouter({ store, resolveAuth, openFile, refreshQueue = async () => {}, lookahead = null }) {
   const router = express.Router();
   const fail = (res, error) => {
     const status = Number.isInteger(error.status) && error.status >= 400 && error.status <= 599 ? error.status : 500;
@@ -40,6 +40,29 @@ function createFdmPrinterRouter({ store, resolveAuth, openFile, refreshQueue = a
     } catch (error) { fail(res, error); }
   }
   const wrap = callback => async (req, res) => { try { await callback(req, res); } catch (error) { fail(res, error); } };
+  function lookaheadStatus(shop) {
+    if (!lookahead) throw invalid('Order lookahead is unavailable.', 503);
+    const { parts, orders, ...status } = lookahead.getStatus({ shop });
+    return status;
+  }
+  router.get('/api/fdm/lookahead', employee, wrap(async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    res.json({ success: true, status: lookaheadStatus(req.fdmAuth.shop) });
+  }));
+  router.post('/api/fdm/lookahead/refresh', employee, wrap(async (req, res) => {
+    if (!lookahead) throw invalid('Order lookahead is unavailable.', 503);
+    // The accepted scan continues after the browser disconnects. GET status
+    // reconnects to it; only a complete snapshot may alter queue quantities.
+    lookahead.refresh({ shop: req.fdmAuth.shop, userId: req.fdmAuth.userId, force: true }).catch(() => {});
+    res.set('Cache-Control', 'no-store');
+    res.status(202).json({ success: true, status: lookaheadStatus(req.fdmAuth.shop) });
+  }));
+  router.post('/api/fdm/lookahead/queue/:id/close', employee, wrap(async (req, res) => {
+    if (!lookahead) throw invalid('Order lookahead is unavailable.', 503);
+    await lookahead.refresh({ shop: req.fdmAuth.shop, userId: req.fdmAuth.userId, force: true });
+    const result = store.closeFdmLookaheadRemainder({ shop: req.fdmAuth.shop, id: req.params.id, userId: req.fdmAuth.userId });
+    res.json({ success: true, ...result });
+  }));
   router.get('/api/fdm/printers', employee, wrap(async (req, res) => {
     await refreshQueue(req.fdmAuth);
     res.set('Cache-Control', 'no-store');

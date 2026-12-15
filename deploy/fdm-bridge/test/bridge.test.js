@@ -146,6 +146,16 @@ test('native slicing stays disabled unless exactly true; unsliced input cannot r
   assert.equal(f.results.at(-1).status, 'failed'); assert.match(f.results.at(-1).error, /needs slicing/);
 });
 
+test('an order that becomes ineligible before preparation never downloads, slices or starts', async t => {
+  const f = fixture(t);
+  f.command.canStart = false; f.command.blockReason = 'Order demand changed.';
+  await f.bridge.execute(f.command);
+  assert.equal(f.starts, 0); assert.equal(f.prepares, 0);
+  assert.equal(f.events.includes('download'), false);
+  assert.equal(f.results.at(-1).status, 'failed');
+  assert.equal(f.results.at(-1).error, 'Order demand changed.');
+});
+
 for (const [label, options] of [['download', { downloadError: true }], ['preparation', { prepareError: true }],
   ['cloud clearance', { validationError: true }], ['fresh nozzle', { onUpload: ({ driver }) => { driver.status.nozzleMm = .6; } }]]) {
   test(`${label} failure before intent is failed and never sends a start command`, async t => {

@@ -6,6 +6,7 @@
   <title>FDM Print Queue</title>
   <link rel="stylesheet" href="css/style.css?v=upload-feedback-20261214" />
   <link rel="stylesheet" href="/css/fdm-printers.css?v=fdm-printers-20261215" />
+  <link rel="stylesheet" href="/css/fdm-lookahead.css?v=fdm-lookahead-20261215" />
   <script type="importmap">
     {
       "imports": {
@@ -30,6 +31,11 @@
       <h1>FDM Print Queue</h1>
       <p>FDM print jobs with STL and 3MF files from Google Drive.</p>
     </header>
+
+    <section id="fdmLookaheadPanel" class="fdm-lookahead" aria-labelledby="fdmLookaheadTitle">
+      <div class="fdm-lookahead__content"><h2 id="fdmLookaheadTitle">Order lookahead</h2><p id="fdmLookaheadSummary" class="fdm-lookahead__summary">Checks unpicked orders for required FDM parts.</p><p id="fdmLookaheadUpdated" class="fdm-lookahead__updated">Waiting for the first completed scan.</p><p id="fdmLookaheadMessage" class="fdm-lookahead__message" role="status" aria-live="polite" hidden></p><p id="fdmLookaheadHistoryWarning" class="fdm-lookahead__warning" hidden></p><p class="fdm-lookahead__help">Exact order quantities; existing print work is counted. Shelf stock counts are not deducted.</p></div>
+      <button id="fdmLookaheadRefresh" type="button">Refresh lookahead</button>
+    </section>
 
     <section class="print-queue-controls">
       <div>
@@ -90,8 +96,9 @@
   <script src="/js/employee-shell.js"></script>
   <script src="js/secondary-locations.js?v=request-clears-overstock-20261214"></script>
   <script src="js/preform-task-progress.js?v=build-progress-20261214"></script>
-  <script src="js/print-queue.js?v=fdm-printer-progress-20261215"></script>
+  <script src="js/print-queue.js?v=fdm-lookahead-20261215"></script>
   <script src="js/print-file-drop.js?v=upload-feedback-20261214"></script>
   <script src="/js/fdm-printers.js?v=fdm-printers-20261215"></script>
+  <script src="/js/fdm-lookahead.js?v=fdm-lookahead-20261215"></script>
 </body>
 </html>

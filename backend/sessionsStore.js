@@ -11,6 +11,7 @@ const { createPreformTaskStore } = require('./preformTasks');
 const { createPrintQueueUploadStore } = require('./printQueueUploads');
 const { createSecondaryLocationStore } = require('./secondaryLocations');
 const { createFdmDispatchStore } = require('./fdmDispatchStore');
+const { createFdmLookaheadStore } = require('./fdmLookaheadStore');
 
 function resolveSessionDbPath() {
   const configuredPath = String(process.env.SESSION_DB || '').trim();
@@ -42,12 +43,25 @@ const printQueueUploadStore = createPrintQueueUploadStore(db);
 const secondaryLocationStore = createSecondaryLocationStore(db);
 const fdmDispatchStore = createFdmDispatchStore(db, {
   getAwaitingParts: ({ shop }) => module.exports.getAwaitingPartsSummary({ shop, typeGroup: 'FDM' }).items,
+  getLookaheadDemand: (args) => module.exports.getFdmLookaheadDemand(args),
+  getLookaheadQueueAllowance: (args) => module.exports.getFdmLookaheadQueueAllowance(args),
+  getLookaheadQueueAllowances: (args) => module.exports.getFdmLookaheadQueueAllowances(args),
+});
+const fdmLookaheadStore = createFdmLookaheadStore(db, {
+  createQueueItems: (args) => module.exports.addPrintQueueItems(args),
 });
 console.log('Better-SQLite3 DB connected at', dbPath);
 
 function normalizePrintQueueKey(value) {
   const normalized = String(value || '').trim().toLowerCase();
   return normalized === 'fdm' ? 'fdm' : 'sls';
+}
+
+function assertFdmLookaheadTargetEditable({ shop, id }) {
+  if (fdmLookaheadStore.isFdmLookaheadQueueItem({ shop, id })) {
+    throw Object.assign(new Error('Order lookahead manages this card’s required quantity. Refresh the lookahead after changing the order, or close an unused remainder when offered.'),
+      { code: 'FDM_LOOKAHEAD_MANAGED', status: 409 });
+  }
 }
 
 function normalizeOrderFlowExceptionStack(value) {
@@ -1280,6 +1294,7 @@ function addKnownUsersFromColumn(users, { table, column, shop = null } = {}) {
 }
 
 module.exports = {
+  ...fdmLookaheadStore,
   ...fdmDispatchStore,
   ...secondaryLocationStore,
   ...printOrientationRequestStore,
@@ -3392,6 +3407,7 @@ module.exports = {
   },
 
   updatePrintQueueItemQuantity({ shop, id, quantity }) {
+    assertFdmLookaheadTargetEditable({ shop, id });
     fdmDispatchStore.assertFdmQueueItemUnallocated({ shop, id });
     preformProjectStore.assertPrintQueueItemUnreserved({ shop, id });
     const normalizedShop = String(shop || '').trim();
@@ -3513,6 +3529,7 @@ module.exports = {
 
   removePrintQueueItem({ shop, id, removedBy = null, removedAt = null } = {}) {
     return db.transaction(() => {
+      assertFdmLookaheadTargetEditable({ shop, id });
       fdmDispatchStore.assertFdmQueueItemUnallocated({ shop, id });
       preformProjectStore.assertPrintQueueItemUnreserved({ shop, id });
       const normalizedShop = String(shop || '').trim();
@@ -3710,6 +3727,11 @@ module.exports = {
     `).all(normalizedShop, safeLimit);
 
     return rows.map(buildOrderTrackerRecord).filter(Boolean);
+  },
+
+  getFdmLookaheadOrderTrackers({ shop }) {
+    return db.prepare(`SELECT orderId,barcode,orderNumber,currentStageKey,currentStageIsTerminal,workflowStatus
+      FROM order_trackers WHERE shop=?`).all(String(shop || '').trim());
   },
 
   getOrderPageSummary({ shop, staff, now = new Date() }) {

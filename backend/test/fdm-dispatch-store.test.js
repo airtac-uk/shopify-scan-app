@@ -21,8 +21,10 @@ function fixture(t) {
     stageKey TEXT DEFAULT 'needs_printed',childItemsJson TEXT DEFAULT '[]',customFileName TEXT,customFileUrl TEXT,
     notes TEXT,createdBy TEXT,createdAt TEXT,updatedAt TEXT,completedAt TEXT,putAwayAt TEXT,removedAt TEXT,isRework INTEGER DEFAULT 0
   );`);
-  let timestamp = Date.parse('2026-12-15T12:00:00Z'), sequence = 0, awaiting = [];
-  const options = { now: () => new Date(timestamp), createId: () => `id-${++sequence}`, getAwaitingParts: () => awaiting };
+  let timestamp = Date.parse('2026-12-15T12:00:00Z'), sequence = 0, awaiting = [], lookahead = [];
+  const allowances = new Map();
+  const options = { now: () => new Date(timestamp), createId: () => `id-${++sequence}`, getAwaitingParts: () => awaiting,
+    getLookaheadDemand: () => lookahead, getLookaheadQueueAllowance: ({ id }) => allowances.get(Number(id)) || null };
   const store = createFdmDispatchStore(db, options);
   const card = (sku = 'A', quantity = 4, extra = {}) => {
     const value = { sku, quantity, title: `Part ${sku}`, createdAt: new Date(timestamp).toISOString(), ...extra };
@@ -59,8 +61,47 @@ function fixture(t) {
     bridge: (id = 'bridge-1', name = 'Workshop') => store.createFdmBridge({ shop, id, name }),
     row: id => db.prepare('SELECT * FROM print_queue_items WHERE id=?').get(id),
     progress: id => store.getFdmProgress({ shop, id }),
-    advance: ms => { timestamp += ms; }, setAwaiting: rows => { awaiting = rows; } };
+    advance: ms => { timestamp += ms; }, setAwaiting: rows => { awaiting = rows; },
+    setLookahead: rows => { lookahead = rows; }, setAllowance: (id, value) => allowances.set(id, value) };
 }
+
+test('waiting orders outrank unpicked lookahead, which outranks ordinary stock', t => {
+  const f = fixture(t);
+  f.card('A', 2); f.card('B', 2); f.card('C', 2);
+  ['A', 'B', 'C'].forEach(sku => f.recipe(`recipe-${sku}`, { sku }));
+  ['p1', 'p2', 'p3'].forEach(id => { f.printer(id); f.report('idle', {}, id); });
+  f.setAwaiting([{ sku: 'B', quantity: 2, createdAt: '2026-12-14' }]);
+  f.setLookahead([{ sku: 'C', quantity: 2, oldestOrderAt: '2026-12-13' }]);
+  assert.deepEqual(['p1', 'p2', 'p3'].map(id => f.clear({}, id).run.recipe.sku), ['B', 'C', 'A']);
+});
+
+test('manually moving a card to Printing keeps other idle printers from selecting it automatically', t => {
+  const f = fixture(t); f.printer(); f.recipe(); f.recipe('b', { sku: 'B' });
+  f.card('A', 2, { stageKey: 'in_build' }); f.card('B', 2);
+  f.setLookahead([{ sku: 'A', quantity: 2, priorityQuantity: 0 }]); f.report('idle');
+  assert.equal(f.clear().run.recipe.sku, 'B');
+});
+
+test('awaited and unpicked quotas share printed coverage without dropping later unpicked units', t => {
+  const f = fixture(t); f.card('A', 6); f.card('B', 2);
+  f.recipe(); f.recipe('b', { sku: 'B' });
+  ['p1', 'p2', 'p3', 'p4'].forEach(id => { f.printer(id); f.report('idle', {}, id); });
+  f.setAwaiting([{ sku: 'A', quantity: 2, createdAt: '2026-12-11' }]);
+  f.setLookahead([{ sku: 'A', quantity: 4, oldestOrderAt: '2026-12-12' }, { sku: 'B', quantity: 2, oldestOrderAt: '2026-12-13' }]);
+  assert.deepEqual(['p1', 'p2', 'p3', 'p4'].map(id => f.clear({}, id).run.recipe.sku), ['A', 'A', 'A', 'B']);
+});
+
+test('cancelled lookahead work is excluded from selection and from a claimed plate before LAN issue', t => {
+  const f = fixture(t); f.printer(); f.recipe();
+  f.store.createFdmBridge({ shop, id: 'bridge-1', name: 'Test bridge' });
+  const id = f.card('A', 10);
+  f.setAllowance(id, { activeRequiredQuantity: 0, remainingAllowed: 0, excessQuantity: 10 });
+  f.report('idle'); assert.equal(f.clear().run, null);
+  f.setAllowance(id, { activeRequiredQuantity: 2, remainingAllowed: 2, excessQuantity: 8 });
+  f.clear(); const command = f.claim(); assert.ok(command);
+  f.setAllowance(id, { activeRequiredQuantity: 0, remainingAllowed: 0, excessQuantity: 0 });
+  assert.throws(() => f.store.validateFdmCommandForStart({ shop, bridgeId: 'bridge-1', id: command.id, workerId: command.workerId }), /Order demand changed/);
+});
 
 test('configuration requires explicit model, nozzle and material and stores only public recipe fields', t => {
   const f = fixture(t);

@@ -2,6 +2,8 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { EventEmitter } = require('node:events');
 const { Readable, Writable } = require('node:stream');
+const http = require('node:http');
+const express = require('express');
 const Database = require('better-sqlite3');
 const { createFdmDispatchStore } = require('../fdmDispatchStore');
 const { createFdmPrinterRouter, driveFileId } = require('../fdmPrinterRoutes');
@@ -14,7 +16,7 @@ const recipe = extra => ({ id: 'recipe-a', sku: 'TEST-A', title: 'Test prepared 
   quantityPerPlate: 2, compatibleModels: ['X1C'], nozzleMm: .4, material: 'PLA Basic',
   processProfile: 'fixture-process', filamentProfile: 'fixture-filament', plateIndex: 1, enabled: true, ...extra });
 
-function fixture(t) {
+function fixture(t, { lookahead = null, refreshQueue } = {}) {
   const db = new Database(':memory:'); t.after(() => db.close());
   db.exec(`CREATE TABLE print_queue_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,shop TEXT,queueKey TEXT DEFAULT 'fdm',sourceType TEXT DEFAULT 'catalog',
@@ -25,7 +27,7 @@ function fixture(t) {
   let sequence = 0, clock = Date.parse('2026-12-15T12:00:00Z');
   const store = createFdmDispatchStore(db, { now: () => new Date(clock), createId: () => `fixture-${++sequence}` });
   const opened = [], authChecks = [], state = { openError: null, authError: null };
-  const router = createFdmPrinterRouter({ store,
+  const router = createFdmPrinterRouter({ store, lookahead, refreshQueue,
     resolveAuth(req, res, options) {
       authChecks.push({ method: req.method, requireUser: options.requireUser });
       if (state.authError) throw state.authError;
@@ -87,6 +89,29 @@ function fixture(t) {
     return { token: connection.token, queued: queued.data, headers: { authorization: `Bearer ${connection.token}` } };
   }
   return { db, store, router, call, state, opened, authChecks, bridge, printer, report, card, setup };
+}
+
+async function httpFixture(t, options) {
+  const f = fixture(t, options), app = express();
+  app.use(express.json());
+  app.use((req, _res, next) => {
+    const tenant = req.get('x-fixture-shop');
+    if (tenant) req.auth = { shop: tenant, userId: req.get('x-fixture-user') || undefined };
+    next();
+  });
+  app.use(f.router);
+  const server = http.createServer(app);
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections?.(); }));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  async function request(method, endpoint, { auth = { shop, userId: 'Operator A' }, headers = {}, body } = {}) {
+    const response = await fetch(`${origin}${endpoint}`, { method,
+      headers: { ...(auth ? { 'x-fixture-shop': auth.shop, ...(auth.userId ? { 'x-fixture-user': auth.userId } : {}) } : {}),
+        ...(method === 'GET' ? {} : { 'Content-Type': 'application/json', origin }), ...headers },
+      body: method === 'GET' ? undefined : JSON.stringify(body || {}) });
+    return { status: response.status, headers: Object.fromEntries(response.headers), data: await response.json() };
+  }
+  return { ...f, request, origin };
 }
 
 test('employee reads and mutations require app authentication, and mutations require an employee identity', async t => {
@@ -258,4 +283,79 @@ test('Drive link parsing accepts supported IDs without opening arbitrary remote 
   assert.equal(driveFileId(`https://docs.google.com/open?id=${fileId}`), fileId);
   for (const url of ['https://drive.google.com.evil.fixture/file/d/abcdefghijk/view',
     'https://example.com/?id=abcdefghijk', 'file:///tmp/fixture.3mf', 'http://127.0.0.1/private']) assert.equal(driveFileId(url), null);
+});
+
+test('HTTP lookahead status is authenticated, scoped and summary-only without mutating orders, queue or printer commands', async t => {
+  const reads = [], scans = [];
+  const lookahead = { getStatus(args) { reads.push(args); return { state: 'idle', lastScannedAt: '2026-12-15T12:00:00Z',
+    orderCount: 3, requiredQuantity: 12, historyScope: 'last_60_days', historyWarning: 'Older orders are outside the approved Shopify history scope.',
+    orders: [{ id: 'private-order', customer: { email: 'private-fixture@example.invalid' } }],
+    parts: [{ orderId: 'private-order', sku: 'PRIVATE-SKU' }] }; }, refresh(args) { scans.push(args); return Promise.resolve(); } };
+  const f = await httpFixture(t, { lookahead }); f.card();
+  const before = f.db.prepare('SELECT COUNT(*) AS n FROM print_queue_items').get().n;
+  assert.equal((await f.request('GET', '/api/fdm/lookahead', { auth: null })).status, 401);
+  const response = await f.request('GET', '/api/fdm/lookahead', { body: { shop: otherShop } });
+  assert.equal(response.status, 200); assert.equal(response.headers['cache-control'], 'no-store');
+  assert.equal(response.data.status.orderCount, 3); assert.equal(response.data.status.requiredQuantity, 12);
+  assert.equal(response.data.status.historyScope, 'last_60_days');
+  assert.deepEqual(reads, [{ shop }]); assert.deepEqual(scans, []);
+  assert.doesNotMatch(JSON.stringify(response.data), /private-order|private-fixture|PRIVATE-SKU|"orders"|"parts"/);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM print_queue_items').get().n, before);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM fdm_commands').get().n, 0);
+});
+
+test('HTTP forced refresh requires an employee and same origin, and returns 202 while its accepted scan continues independently', async t => {
+  let finish, finished = false, status = { state: 'idle' };
+  const scans = [];
+  const lookahead = { getStatus: () => status, refresh(args) {
+    scans.push(args); status = { state: 'running' };
+    return new Promise(resolve => { finish = () => { finished = true; status = { state: 'idle', orderCount: 4 }; resolve(); }; });
+  } };
+  const f = await httpFixture(t, { lookahead });
+  assert.equal((await f.request('POST', '/api/fdm/lookahead/refresh', { auth: null })).status, 401);
+  assert.equal((await f.request('POST', '/api/fdm/lookahead/refresh', { auth: { shop } })).status, 401);
+  assert.equal((await f.request('POST', '/api/fdm/lookahead/refresh', { headers: { origin: 'https://foreign.fixture' } })).status, 403);
+  assert.equal(scans.length, 0);
+  const accepted = await f.request('POST', '/api/fdm/lookahead/refresh', { body: { shop: otherShop, userId: 'Forged', force: false } });
+  assert.equal(accepted.status, 202); assert.equal(accepted.data.status.state, 'running');
+  assert.equal(accepted.headers['cache-control'], 'no-store'); assert.equal(finished, false);
+  assert.deepEqual(scans, [{ shop, userId: 'Operator A', force: true }]);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM fdm_commands').get().n, 0);
+  finish(); await Promise.resolve(); assert.equal(finished, true);
+});
+
+test('HTTP GET reconnects to an accepted scan and observes its later completion without submitting a second scan', async t => {
+  let finish, status = { state: 'idle', lastScannedAt: '2026-12-15T11:00:00Z' }, scans = 0;
+  const lookahead = { getStatus: () => status, refresh() { scans++; status = { ...status, state: 'running' };
+    return new Promise(resolve => { finish = () => { status = { state: 'idle', lastScannedAt: '2026-12-15T12:00:00Z',
+      orderCount: 7, requiredQuantity: 22, addedQuantity: 8 }; resolve(); }; }); } };
+  const f = await httpFixture(t, { lookahead });
+  assert.equal((await f.request('POST', '/api/fdm/lookahead/refresh')).status, 202);
+  const reconnect = await f.request('GET', '/api/fdm/lookahead');
+  assert.equal(reconnect.data.status.state, 'running'); assert.equal(scans, 1);
+  finish(); await Promise.resolve();
+  const completed = await f.request('GET', '/api/fdm/lookahead');
+  assert.equal(completed.data.status.state, 'idle'); assert.equal(completed.data.status.requiredQuantity, 22);
+  assert.equal(completed.data.status.lastScannedAt, '2026-12-15T12:00:00Z'); assert.equal(scans, 1);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM fdm_commands').get().n, 0);
+});
+
+test('HTTP unused-remainder closure waits for forced refresh and binds shop, card and operator to the authenticated request', async t => {
+  const events = []; let release, started;
+  const began = new Promise(resolve => { started = resolve; });
+  const lookahead = { getStatus: () => ({ state: 'idle' }), refresh(args) {
+    events.push({ action: 'refresh', ...args }); started(); return new Promise(resolve => { release = resolve; });
+  } };
+  const f = await httpFixture(t, { lookahead });
+  f.store.closeFdmLookaheadRemainder = args => { events.push({ action: 'close', ...args }); return { closed: true, printedQuantity: 4 }; };
+  const pending = f.request('POST', '/api/fdm/lookahead/queue/25/close', { body: { shop: otherShop, id: 999, userId: 'Forged' } });
+  await began;
+  assert.deepEqual(events, [{ action: 'refresh', shop, userId: 'Operator A', force: true }]);
+  release(); const closed = await pending;
+  assert.equal(closed.status, 200); assert.equal(closed.data.printedQuantity, 4);
+  assert.deepEqual(events[1], { action: 'close', shop, id: '25', userId: 'Operator A' });
+  lookahead.refresh = async () => { throw new Error('Incomplete upstream scan'); };
+  assert.equal((await f.request('POST', '/api/fdm/lookahead/queue/25/close')).status, 500);
+  assert.equal(events.filter(event => event.action === 'close').length, 1, 'a failed scan cannot close stale quantities');
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM fdm_commands').get().n, 0);
 });
