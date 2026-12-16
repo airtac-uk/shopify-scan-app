@@ -1,4 +1,5 @@
 const express = require('express');
+const { inspectFdmRecipeFile } = require('./fdmRecipeInspection');
 
 function driveFileId(value) {
   let url;
@@ -9,7 +10,8 @@ function driveFileId(value) {
   return /^[A-Za-z0-9_-]{10,200}$/.test(id || '') ? id : null;
 }
 
-function createFdmPrinterRouter({ store, resolveAuth, openFile, refreshQueue = async () => {}, lookahead = null }) {
+function createFdmPrinterRouter({ store, resolveAuth, openFile, refreshQueue = async () => {}, lookahead = null,
+  inspectRecipe = inspectFdmRecipeFile }) {
   const router = express.Router();
   const fail = (res, error) => {
     const status = Number.isInteger(error.status) && error.status >= 400 && error.status <= 599 ? error.status : 500;
@@ -77,6 +79,16 @@ function createFdmPrinterRouter({ store, resolveAuth, openFile, refreshQueue = a
     const recipe = store.saveFdmRecipe({ ...req.body, shop: req.fdmAuth.shop });
     res.json({ success: true, recipe });
   }));
+  router.post('/api/fdm/recipes/:id/inspect', employee, wrap(async (req, res) => {
+    const recipe = store.getFdmDashboard(req.fdmAuth).recipes.find(entry => entry.id === req.params.id);
+    if (!recipe) throw invalid('Recipe not found.', 404);
+    const fileId = driveFileId(recipe.sourceFileUrl);
+    if (!fileId) throw invalid('Choose a Google Drive model file link.');
+    const inspection = await inspectRecipe({ recipe, fileId, openFile });
+    const saved = store.saveFdmRecipeInspection({ shop: req.fdmAuth.shop, recipeId: recipe.id,
+      recipeRevision: recipe.revision, sourceFileUrl: recipe.sourceFileUrl, plateIndex: recipe.plateIndex, ...inspection });
+    res.set('Cache-Control', 'no-store'); res.json({ success: true, inspection: saved });
+  }));
   router.post('/api/fdm/queue/:id/rework-complete', employee, wrap(async (req, res) => {
     await refreshQueue({ ...req.fdmAuth, force: true });
     const result = store.completeFdmManualRework({ shop: req.fdmAuth.shop, id: req.params.id, userId: req.fdmAuth.userId });
@@ -95,8 +107,30 @@ function createFdmPrinterRouter({ store, resolveAuth, openFile, refreshQueue = a
     await refreshQueue({ ...req.fdmAuth, force: true });
     const result = store.requestFdmClearAndNext({ shop: req.fdmAuth.shop, userId: req.fdmAuth.userId,
       printerId: req.params.id, expectedCycle: req.body?.expectedCycle, idempotencyKey: req.body?.idempotencyKey,
-      goodQuantity: req.body?.goodQuantity });
+      goodQuantity: req.body?.goodQuantity, reviewId: req.body?.reviewId, bedClear: req.body?.bedClear });
     res.json({ success: true, ...result });
+  }));
+  router.post('/api/fdm/printers/:id/clear-finished', employee, wrap(async (req, res) => {
+    await refreshQueue({ ...req.fdmAuth, force: true });
+    const result = store.requestFdmClearAndNext({ shop: req.fdmAuth.shop, userId: req.fdmAuth.userId,
+      printerId: req.params.id, expectedCycle: req.body?.expectedCycle, idempotencyKey: req.body?.idempotencyKey,
+      goodQuantity: req.body?.goodQuantity, bedClear: req.body?.bedClear, clearOnly: true });
+    res.json({ success: true, ...result });
+  }));
+  router.get('/api/fdm/printers/:id/next-review', employee, wrap(async (req, res) => {
+    const review = store.getFdmNextJobReview({ shop: req.fdmAuth.shop, printerId: req.params.id });
+    res.set('Cache-Control', 'no-store'); res.json({ success: true, review });
+  }));
+  router.post('/api/fdm/printers/:id/next-review', employee, wrap(async (req, res) => {
+    await refreshQueue({ ...req.fdmAuth, force: true });
+    const review = store.saveFdmNextJobReview({ shop: req.fdmAuth.shop, userId: req.fdmAuth.userId, printerId: req.params.id,
+      expectedCycle: req.body?.expectedCycle, expectedFingerprint: req.body?.expectedFingerprint,
+      queueItemId: req.body?.queueItemId, componentKey: req.body?.componentKey, recipeId: req.body?.recipeId,
+      colour: req.body?.colour, colourHex: req.body?.colourHex, quantity: req.body?.quantity,
+      variantKey: req.body?.variantKey, materialConfirmed: req.body?.materialConfirmed,
+      mode: req.body?.mode, filamentSlot: req.body?.filamentSlot, filamentSlotVerified: req.body?.filamentSlotVerified,
+      singleColourPlateConfirmed: req.body?.singleColourPlateConfirmed, filamentRouting: req.body?.filamentRouting });
+    res.set('Cache-Control', 'no-store'); res.json({ success: true, review });
   }));
   router.post('/api/fdm/printers/:id/reconcile', employee, wrap(async (req, res) => {
     const result = store.resolveFdmUnknownRun({ shop: req.fdmAuth.shop, userId: req.fdmAuth.userId,

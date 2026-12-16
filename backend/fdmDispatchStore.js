@@ -1,5 +1,6 @@
 const crypto = require('node:crypto');
 const { canReworkSheetRow } = require('./printQueueService');
+const { availableFeeds, suggestSlots } = require('./fdmFilamentRouting');
 
 const MODELS = new Set(['H2S', 'H2D', 'X1C']);
 const TELEMETRY_STATES = new Set(['idle', 'printing', 'paused', 'finished', 'failed', 'offline']);
@@ -33,6 +34,17 @@ function nozzle(value) {
 function material(value) {
   const raw = upper(value), result = /^PLA[\s_-]+BASIC$/.test(raw) ? 'PLA' : raw;
   if (!result || result.length > 80) throw error('Enter the configured material.', 'FDM_INVALID', 400);
+  return result;
+}
+function colourHex(value) {
+  const result = String(value || '').trim().replace(/^#/, '').toUpperCase();
+  if (!/^[0-9A-F]{6}(?:FF)?$/.test(result)) throw error('Choose a verified filament colour.', 'FDM_INVALID', 400);
+  const rgb = result.slice(0, 6);
+  return `#${rgb === '161616' ? '000000' : rgb}`;
+}
+function colourLabel(value) {
+  const result = String(value || '').trim();
+  if (!result || result.length > 80 || /[\x00-\x1f\x7f]/.test(result)) throw error('Choose the filament colour explicitly.', 'FDM_INVALID', 400);
   return result;
 }
 function recipeMappings(value) {
@@ -99,6 +111,16 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
     shop TEXT NOT NULL,queueItemId INTEGER NOT NULL,componentKey TEXT NOT NULL,sku TEXT NOT NULL,
     quantity INTEGER NOT NULL CHECK(quantity > 0),completedBy TEXT NOT NULL,completedAt TEXT NOT NULL,
     PRIMARY KEY(shop,queueItemId,componentKey)
+  );
+  CREATE TABLE IF NOT EXISTS fdm_next_job_reviews (
+    shop TEXT NOT NULL,id TEXT NOT NULL,printerId TEXT NOT NULL,cycleId TEXT NOT NULL,
+    reviewJson TEXT NOT NULL,createdAt TEXT NOT NULL,consumedAt TEXT,runId TEXT,
+    PRIMARY KEY(shop,id)
+  );
+  CREATE TABLE IF NOT EXISTS fdm_recipe_inspections (
+    shop TEXT NOT NULL,recipeId TEXT NOT NULL,id TEXT NOT NULL,recipeRevision INTEGER NOT NULL,
+    sourceFileUrl TEXT NOT NULL,plateIndex INTEGER NOT NULL,inspectionJson TEXT NOT NULL,createdAt TEXT NOT NULL,
+    PRIMARY KEY(shop,recipeId)
   );
   CREATE INDEX IF NOT EXISTS fdm_allocations_card ON fdm_run_allocations(shop,queueItemId);
   CREATE INDEX IF NOT EXISTS fdm_commands_bridge ON fdm_commands(shop,bridgeId,status,createdAt);`);
@@ -169,7 +191,8 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
   }
   function cardTargets(row) {
     const root = { queueItemId: row.id, componentKey: 'root', sku: upper(row.sku), quantity: Number(row.quantity),
-      isRework: Boolean(row.isRework), sourceType: row.sourceType, title: row.title, createdAt: row.createdAt };
+      isRework: Boolean(row.isRework), sourceType: row.sourceType, title: row.title, createdAt: row.createdAt,
+      customFileUrl: row.customFileUrl || '', customFileName: row.customFileName || '' };
     const children = decode(row.childItemsJson || '[]');
     return [root, ...(Array.isArray(children) ? children : []).map((child, index) => ({ queueItemId: row.id,
       componentKey: `child:${index}:${upper(child.sku)}`, sku: upper(child.sku), quantity: Number(child.quantity),
@@ -209,7 +232,13 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
     AND removedAt IS NULL AND putAwayAt IS NULL AND stageKey IN ('needs_printed','in_build')
     ORDER BY createdAt,id`).all(shop);
   const readRecipes = shop => db.prepare('SELECT * FROM fdm_recipes WHERE shop = ? ORDER BY createdAt,id').all(shop)
-    .map(row => ({ ...decode(row.recipeJson), revision: row.revision, createdAt: row.createdAt, updatedAt: row.updatedAt }));
+    .map(row => {
+      const recipe = { ...decode(row.recipeJson), revision: row.revision, createdAt: row.createdAt, updatedAt: row.updatedAt };
+      const inspected = db.prepare('SELECT * FROM fdm_recipe_inspections WHERE shop=? AND recipeId=?').get(shop, row.id);
+      if (inspected && inspected.recipeRevision === row.revision && inspected.sourceFileUrl === recipe.sourceFileUrl
+        && inspected.plateIndex === recipe.plateIndex) recipe.inspection = { ...decode(inspected.inspectionJson), id: inspected.id, createdAt: inspected.createdAt };
+      return recipe;
+    });
   function recipeMatches(recipe, target) {
     if (!recipe.enabled || !recipe.processProfile || !recipe.filamentProfile || target.isRework || target.remaining <= 0) return false;
     return recipe.queueItemId != null ? Number(recipe.queueItemId) === target.queueItemId && target.componentKey === 'root'
@@ -221,9 +250,32 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
     return recipe.compatibleModels.includes(printer.model)
       && positive(observed.nozzleMm) && Math.abs(recipe.nozzleMm - observed.nozzleMm) < 1e-6
       && Boolean(observed.material) && recipe.material === observed.material
-      && Boolean(recipe.processProfile && recipe.filamentProfile);
+      && Boolean(recipe.processProfile && recipe.filamentProfile) && loadedColourMatches(recipe, observed);
   }
-  function candidates(shop, printer) {
+  function loadedColourMatches(recipe, status) {
+    if (recipe.mode === 'single_colour' || recipe.mode === 'multi_colour') {
+      const feeds = availableFeeds(status, clock());
+      return Array.isArray(recipe.filamentRouting) && recipe.filamentRouting.length > 0
+        && recipe.filamentRouting.every(route => feeds.some(feed => feed.verified && feed.amsId === route.amsId
+          && feed.slotId === route.slotId && feed.material === route.material && feed.colourHex === route.colourHex));
+    }
+    let expected;
+    try { expected = colourHex(recipe.colourHex || '#000000'); } catch (_) { return false; }
+    if (recipe.colour && !recipe.colourHex && !/^black$/i.test(recipe.colour)) return false;
+    if (Array.isArray(recipe.filamentSlots) && recipe.filamentSlots.length) {
+      const feeds = Array.isArray(status.filamentFeeds) ? status.filamentFeeds : [];
+      if (feeds.length) return recipe.filamentSlots.every(slot => {
+        const feed = feeds.find(entry => entry.amsId === slot.amsId && entry.slotId === slot.slotId);
+        return feed?.material === recipe.material && feed.colourHex === expected;
+      });
+      if (recipe.reviewId || recipe.colourHex) return false;
+    }
+    if (status.colourHex) return status.colourHex === expected;
+    // Older independently queued black jobs remain compatible with old status
+    // reports. Reviewed jobs always require verified colour telemetry.
+    return !recipe.reviewId && !recipe.colourHex && (!recipe.colour || /^black$/i.test(recipe.colour));
+  }
+  function dispatchTargets(shop) {
     const progress = activeCards(shop).map(row => cardProgress(shop, row));
     const lookaheadAllowances = getLookaheadQueueAllowances?.({ shop });
     const requestSources = getPrintRequestSources?.({ shop }) || {};
@@ -263,16 +315,26 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
       if (card.stageKey === 'in_build' && card.good === 0 && card.reserved === 0) return [];
       const allowance = lookaheadAllowances ? lookaheadAllowances[card.queueItemId]
         : getLookaheadQueueAllowance?.({ shop, id: card.queueItemId });
-      return card.components.map(part => ({ ...part,
+      return card.components.map(part => {
+        const supplied = requestSources instanceof Map ? requestSources.get(part.queueItemId) : requestSources[part.queueItemId];
+        const sources = (Array.isArray(supplied) ? supplied : []).filter(source => upper(source?.sku) === part.sku
+          && (!source.componentKey || source.componentKey === part.componentKey));
+        return { ...part, requestSources: sources,
+        requiresReview: sources.some(source => source.active !== false && source.orderId),
         ...(allowance && part.componentKey === 'root'
           ? { remaining: Math.min(part.remaining, Math.max(0, Number(allowance.remainingAllowed) || 0)) } : {}),
-        requestPriority: priority(part, allowance) }))
+        requestPriority: priority(part, allowance) };
+      })
         .filter(part => !part.isRework && part.remaining > 0);
     });
     targets.sort((a, b) => a.requestPriority.rank - b.requestPriority.rank
       || String(a.requestPriority.date).localeCompare(String(b.requestPriority.date))
       || a.queueItemId - b.queueItemId || Number(a.componentKey !== 'root') - Number(b.componentKey !== 'root')
       || a.componentKey.localeCompare(b.componentKey));
+    return targets;
+  }
+  function candidates(shop, printer) {
+    const targets = dispatchTargets(shop).filter(target => !target.requiresReview);
     const recipes = readRecipes(shop).filter(recipe => compatible(recipe, printer));
     for (const first of targets) {
       for (const recipe of recipes.filter(entry => recipeMatches(entry, first))) {
@@ -292,6 +354,134 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
       }
     }
     return null;
+  }
+  function colourProgress(shop, target) {
+    const totals = new Map();
+    for (const row of db.prepare(`SELECT r.recipeJson,r.state,a.quantity,a.goodQuantity FROM fdm_run_allocations a
+      JOIN fdm_runs r ON r.shop=a.shop AND r.id=a.runId WHERE a.shop=? AND a.queueItemId=? AND a.componentKey=?`)
+      .all(shop, target.queueItemId, target.componentKey)) {
+      const recipe = decode(row.recipeJson);
+      if (!recipe?.colourHex) continue;
+      const hex = colourHex(recipe.colourHex), entry = totals.get(hex) || { colour: recipe.colour || hex, colourHex: hex, good: 0, reserved: 0 };
+      entry.good += row.goodQuantity;
+      if (row.state !== 'cleared') entry.reserved += row.quantity;
+      totals.set(hex, entry);
+    }
+    return [...totals.values()];
+  }
+  function matchingSources(sources, queueItemId, componentKey, sku) {
+    const supplied = sources instanceof Map ? sources.get(queueItemId) : sources[queueItemId];
+    return (Array.isArray(supplied) ? supplied : []).filter(source => upper(source?.sku) === sku
+      && (!source.componentKey || source.componentKey === componentKey));
+  }
+  function sourceSignature(sources) {
+    const values = sources.map(source => ({ orderId: source.orderId || '', sku: upper(source.sku),
+      componentKey: source.componentKey || 'root', active: source.active !== false,
+      variants: (Array.isArray(source.variants) ? source.variants : []).map(variant => ({ variantId: variant.variantId || '',
+        variantTitle: variant.variantTitle || '', context: variant.context || '', sourceSku: upper(variant.sourceSku),
+        sourceTitle: variant.sourceTitle || '', quantity: Number(variant.quantity) }))
+        .sort((a, b) => encode(a).localeCompare(encode(b))) })).sort((a, b) => encode(a).localeCompare(encode(b)));
+    return crypto.createHash('sha256').update(encode(values)).digest('hex');
+  }
+  function variantChoices(shop, target) {
+    const choices = new Map(), allSources = getPrintRequestSources?.({ shop }) || {};
+    const active = target.requestSources.filter(source => source.active !== false && source.orderId);
+    for (const source of active) for (const variant of Array.isArray(source.variants) ? source.variants : []) {
+      const count = Number(variant.quantity);
+      if (!whole(count) || count < 1) return { variantChoices: [], variantBlockReason: 'Ordered variant quantities could not be verified. Check the order before printing.' };
+      const id = crypto.createHash('sha256').update(encode([source.orderId, target.sku, variant.variantId || '', variant.variantTitle || '',
+        variant.context || '', upper(variant.sourceSku)])).digest('hex');
+      const existing = choices.get(id);
+      if (existing) existing.required = Math.max(existing.required, count);
+      else choices.set(id, { key: id, orderId: source.orderId, orderNumber: source.orderNumber || source.orderId,
+        variantId: variant.variantId || '', variantTitle: variant.variantTitle || '', context: variant.context || '',
+        sourceSku: upper(variant.sourceSku), sourceTitle: variant.sourceTitle || '', required: count, good: 0, reserved: 0, remaining: count });
+    }
+    if (!choices.size) return { variantChoices: [], variantBlockReason: null };
+    let unattributed = false;
+    for (const row of db.prepare(`SELECT r.recipeJson,r.state,a.queueItemId,a.componentKey,a.quantity,a.goodQuantity
+      FROM fdm_run_allocations a JOIN fdm_runs r ON r.shop=a.shop AND r.id=a.runId WHERE a.shop=? AND a.sku=?`)
+      .all(shop, target.sku)) {
+      const recipe = decode(row.recipeJson), selected = recipe?.selectedVariant;
+      const reserved = row.state !== 'cleared' ? row.quantity : 0;
+      if (!row.goodQuantity && !reserved) continue;
+      const choice = selected && choices.get(selected.key);
+      if (choice && selected.orderId === choice.orderId && selected.sku === target.sku) {
+        choice.good += row.goodQuantity; choice.reserved += reserved;
+      } else if (selected?.key && selected.orderId && selected.sku === target.sku) {
+        // Another separately attributed variant does not consume this colour
+        // and is not unknown legacy output for the same order.
+        continue;
+      } else {
+        const linked = matchingSources(allSources, row.queueItemId, row.componentKey, target.sku);
+        if (linked.some(source => active.some(order => order.orderId === source.orderId))) unattributed = true;
+      }
+    }
+    for (const choice of choices.values()) choice.remaining = Math.max(0, choice.required - choice.good - choice.reserved);
+    return { variantChoices: [...choices.values()], variantBlockReason: unattributed
+      ? 'Earlier printed or reserved units have no matching variant attribution. Check and reconcile those parts before printing more variants.' : null };
+  }
+  function nextReview(shop, printer) {
+    const target = dispatchTargets(shop)[0] || null, status = decode(printer.statusJson);
+    const filamentFeeds = fresh(status) ? availableFeeds(status, clock()) : [];
+    const variantTitles = [...new Set((target?.requestSources || []).filter(source => source.active !== false)
+      .flatMap(source => source.variants || []).map(variant => variant.variantTitle).filter(Boolean))];
+    const requestedColour = variantTitles.length === 1 ? variantTitles[0] : target?.sku || '';
+    const colourMatch = suggestSlots({ name: requestedColour }, filamentFeeds);
+    const recipes = target ? readRecipes(shop).filter(recipe => recipeMatches(recipe, target)
+      && recipe.compatibleModels.includes(printer.model) && recipe.nozzleMm === printer.nozzleMm && recipe.material === printer.material) : [];
+    for (const recipe of recipes) {
+      const definitions = recipe.inspection?.filamentDefinitions || [];
+      recipe.filamentSuggestions = definitions.map(definition => ({ filamentIndex: definition.filamentIndex,
+        ...suggestSlots({ colourHex: definition.colourHex, name: `File filament ${definition.filamentIndex}` }, filamentFeeds) }));
+      const used = definitions.find(definition => definition.used === true) || definitions[0];
+      recipe.colourMatch = colourMatch.suggestedSlots.length || variantTitles.length
+        ? colourMatch : suggestSlots({ colourHex: used?.colourHex, name: requestedColour }, filamentFeeds);
+    }
+    const colours = new Map();
+    if (fresh(status)) {
+      const observed = [...(Array.isArray(status.filamentFeeds) ? status.filamentFeeds : []),
+        { material: status.material, colourHex: status.colourHex }];
+      for (const feed of observed) if (feed.material === printer.material && feed.colourHex) {
+        const hex = colourHex(feed.colourHex); colours.set(hex, { name: hex === '#000000' ? 'Black' : hex, hex });
+      }
+    }
+    const targetInfo = target ? { queueItemId: target.queueItemId, componentKey: target.componentKey, sku: target.sku,
+      title: target.title, remaining: target.remaining, required: target.required, requestSources: target.requestSources,
+      sourceType: target.sourceType, customFileUrl: target.customFileUrl || '', customFileName: target.customFileName || '',
+      colourProgress: colourProgress(shop, target), ...variantChoices(shop, target) } : null;
+    for (const variant of targetInfo?.variantChoices || []) {
+      variant.colourMatch = suggestSlots({ name: variant.variantTitle }, filamentFeeds);
+    }
+    const fingerprint = crypto.createHash('sha256').update(encode({ printer: { id: printer.id, cycleId: printer.cycleId,
+      model: printer.model, nozzleMm: printer.nozzleMm, material: printer.material, bridgeId: printer.bridgeId },
+      target: targetInfo && { ...targetInfo, colourProgress: undefined, variantChoices: undefined, variantBlockReason: undefined },
+      recipes: recipes.map(recipe => [recipe.id, recipe.revision, recipe.inspection?.id || null]) })).digest('hex');
+    const currentRun = activeRun(shop, printer.id);
+    return { printerId: printer.id, cycleId: printer.cycleId, fingerprint, target: targetInfo, recipes,
+      activeRun: readRun(currentRun), canClearOnly: Boolean(currentRun && ['finished', 'failed'].includes(currentRun.state)),
+      colours: [...colours.values()], filamentFeeds, colourMatch, printerBlockReason: printerBlock(printer) };
+  }
+  function reviewedCandidate(shop, printer, reviewId, cycle) {
+    const row = db.prepare('SELECT * FROM fdm_next_job_reviews WHERE shop=? AND id=? AND printerId=? AND cycleId=?')
+      .get(shop, reviewId, printer.id, cycle);
+    if (!row || row.consumedAt) throw error('Review the next job again before confirming the bed.', 'FDM_REVIEW_STALE');
+    const review = decode(row.reviewJson), current = nextReview(shop, printer);
+    if (review.fingerprint !== current.fingerprint || !current.target || current.target.queueItemId !== review.queueItemId
+      || current.target.componentKey !== review.componentKey) throw error('The next job changed. Review its recipe and colour again.', 'FDM_REVIEW_STALE');
+    if (!review.recipe?.reviewedRequest || current.target.variantChoices.length && !review.recipe.selectedVariant) {
+      throw error('This saved review needs current request and variant details. Review the next job again.', 'FDM_REVIEW_STALE');
+    }
+    const recipe = current.recipes.find(entry => entry.id === review.recipe.id && entry.revision === review.recipe.revision);
+    if (!recipe || !compatible(review.recipe, printer)) throw error('The selected recipe, loaded material or colour changed. Review the job again.', 'FDM_REVIEW_STALE');
+    if (review.quantity > current.target.remaining) throw error('The remaining quantity changed. Review the job again.', 'FDM_REVIEW_STALE');
+    if (current.target.variantBlockReason) throw error(current.target.variantBlockReason, 'FDM_REVIEW_VARIANT');
+    if (review.recipe.selectedVariant) {
+      const variant = current.target.variantChoices.find(entry => entry.key === review.recipe.selectedVariant.key);
+      if (!variant || review.quantity > variant.remaining) throw error('The selected variant quantity changed. Review the job again.', 'FDM_REVIEW_VARIANT');
+    }
+    return { reviewId: row.id, recipe: review.recipe, allocations: [{ queueItemId: review.queueItemId,
+      componentKey: review.componentKey, sku: current.target.sku, quantity: review.quantity }] };
   }
   function finishCardProgress(shop, queueItemIds, timestamp) {
     for (const id of new Set(queueItemIds)) {
@@ -323,12 +513,29 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
     return command;
   }
   function allocationBlock(run) {
+    const recipe = decode(run.recipeJson), reviewed = recipe?.reviewedRequest;
+    const sources = recipe?.reviewId ? getPrintRequestSources?.({ shop: run.shop }) || {} : null;
+    if (recipe?.reviewId && !reviewed) return 'This print has no valid reviewed request snapshot. Review its recipe and colour again.';
     for (const allocation of allocations(run.shop, run.id)) {
       const card = db.prepare("SELECT * FROM print_queue_items WHERE shop=? AND id=? AND queueKey='fdm' AND removedAt IS NULL AND putAwayAt IS NULL")
         .get(run.shop, allocation.queueItemId);
       if (!card) return 'An allocated FDM queue card is no longer available.';
       const target = cardTargets(card).find(part => part.componentKey === allocation.componentKey);
       if (!target || target.isRework) return 'An allocated part is now flagged for rework or no longer belongs to this print card.';
+      if (reviewed) {
+        const current = matchingSources(sources, allocation.queueItemId, allocation.componentKey, allocation.sku);
+        if (reviewed.queueItemId !== allocation.queueItemId || reviewed.componentKey !== allocation.componentKey
+          || reviewed.sku !== allocation.sku || reviewed.sourcesSignature !== sourceSignature(current)) {
+          return 'The order or its variants changed while this plate was being prepared. Review its recipe and colour again.';
+        }
+        if (recipe.selectedVariant) {
+          const variants = variantChoices(run.shop, { ...target, requestSources: current });
+          const choice = variants.variantChoices.find(entry => entry.key === recipe.selectedVariant.key);
+          if (variants.variantBlockReason || !choice || choice.good + choice.reserved > choice.required) {
+            return 'The selected order variant is no longer available in this quantity. Review the job again.';
+          }
+        }
+      }
     }
     return null;
   }
@@ -481,6 +688,10 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
         nozzleMm: nozzle(value.nozzleMm), material: material(value.material),
         processProfile: text(value.processProfile, 500), filamentProfile: text(value.filamentProfile, 500), plateIndex,
         enabled: value.enabled !== false, allowOverstock: value.allowOverstock === true, ...recipeMappings(value) };
+      if (value.colour != null || value.colourHex != null) {
+        recipe.colour = colourLabel(value.colour);
+        recipe.colourHex = colourHex(value.colourHex || (/^black$/i.test(recipe.colour) ? '#000000' : ''));
+      }
       return db.transaction(() => {
         if (queueItemId != null) {
           const item = db.prepare("SELECT sourceType FROM print_queue_items WHERE shop = ? AND id = ? AND queueKey = 'fdm' AND removedAt IS NULL").get(tenant, queueItemId);
@@ -491,6 +702,128 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
           ON CONFLICT(shop,id) DO UPDATE SET revision=revision+1,recipeJson=excluded.recipeJson,updatedAt=excluded.updatedAt`)
           .run(tenant, id, encode(recipe), timestamp, timestamp);
         return readRecipes(tenant).find(entry => entry.id === id);
+      }).immediate();
+    },
+    saveFdmRecipeInspection({ shop, recipeId, recipeRevision, sourceFileUrl, plateIndex, sourceSha256, filamentDefinitions }) {
+      const tenant = normalizeShop(shop), id = required(recipeId, 'recipe ID');
+      if (!/^[a-f0-9]{64}$/.test(sourceSha256 || '') || !Array.isArray(filamentDefinitions)
+        || filamentDefinitions.length < 1 || filamentDefinitions.length > 16
+        || filamentDefinitions.some((entry, index) => entry.filamentIndex !== index + 1
+          || entry.material != null && (typeof entry.material !== 'string' || entry.material.length > 80)
+          || entry.colourHex != null && !/^#[a-f0-9]{6}$/i.test(entry.colourHex)
+          || ![true, false, null].includes(entry.used)
+          || entry.extruder != null && ![0, 1].includes(entry.extruder))) {
+        throw error('The file does not provide valid filament definitions.', 'FDM_INSPECTION_INVALID', 422);
+      }
+      return db.transaction(() => {
+        const recipe = readRecipes(tenant).find(entry => entry.id === id);
+        if (!recipe) throw error('Recipe not found.', 'FDM_NOT_FOUND', 404);
+        if (recipe.revision !== recipeRevision || recipe.sourceFileUrl !== sourceFileUrl || recipe.plateIndex !== plateIndex) {
+          throw error('The recipe changed while its file was being read. Inspect it again.', 'FDM_INSPECTION_STALE');
+        }
+        const inspection = { sourceSha256, filamentCount: filamentDefinitions.length,
+          filamentDefinitions: filamentDefinitions.map(entry => ({ filamentIndex: entry.filamentIndex,
+            material: entry.material == null ? null : material(entry.material),
+            colourHex: entry.colourHex == null ? null : colourHex(entry.colourHex), used: entry.used,
+            ...(entry.extruder != null ? { extruder: entry.extruder } : {}) })) };
+        const inspectionId = createId(), at = time();
+        db.prepare(`INSERT INTO fdm_recipe_inspections(shop,recipeId,id,recipeRevision,sourceFileUrl,plateIndex,inspectionJson,createdAt)
+          VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(shop,recipeId) DO UPDATE SET id=excluded.id,
+          recipeRevision=excluded.recipeRevision,sourceFileUrl=excluded.sourceFileUrl,plateIndex=excluded.plateIndex,
+          inspectionJson=excluded.inspectionJson,createdAt=excluded.createdAt`)
+          .run(tenant, id, inspectionId, recipeRevision, sourceFileUrl, plateIndex, encode(inspection), at);
+        return { ...inspection, id: inspectionId, createdAt: at };
+      }).immediate();
+    },
+    getFdmNextJobReview({ shop, printerId }) {
+      const tenant = normalizeShop(shop), printer = printerRow(tenant, required(printerId, 'printer ID'));
+      if (!printer) throw error('Printer not found.', 'FDM_NOT_FOUND', 404);
+      return nextReview(tenant, printer);
+    },
+    saveFdmNextJobReview({ shop, printerId, expectedCycle, expectedFingerprint, queueItemId, componentKey,
+      recipeId, colour, colourHex: selectedHex, quantity, variantKey, materialConfirmed, userId,
+      mode, filamentSlot, filamentSlotVerified, singleColourPlateConfirmed, filamentRouting }) {
+      const tenant = normalizeShop(shop), id = required(printerId, 'printer ID'), cycle = required(expectedCycle, 'bed-clearance cycle');
+      if (materialConfirmed !== true) throw error('Confirm the loaded material and colour before reviewing this print.', 'FDM_REVIEW_CONFIRMATION_REQUIRED', 400);
+      if (mode != null && !['single_colour', 'multi_colour'].includes(mode)) throw error('Choose single-colour or multicolour printing.', 'FDM_INVALID', 400);
+      const label = mode === 'multi_colour' ? 'Multiple colours' : colourLabel(colour);
+      const hex = mode === 'multi_colour' ? null : colourHex(selectedHex), count = Number(quantity), itemId = Number(queueItemId);
+      if (!whole(itemId) || itemId < 1 || !whole(count) || count < 1 || !text(userId)) throw error('Choose a valid next job and print quantity.', 'FDM_INVALID', 400);
+      return db.transaction(() => {
+        const printer = printerRow(tenant, id);
+        if (!printer) throw error('Printer not found.', 'FDM_NOT_FOUND', 404);
+        const preview = nextReview(tenant, printer), target = preview.target;
+        if (preview.cycleId !== cycle || preview.fingerprint !== expectedFingerprint || !target || target.queueItemId !== itemId
+          || target.componentKey !== componentKey) throw error('The next job changed. Refresh its recipe and colour choices.', 'FDM_REVIEW_STALE');
+        const recipe = preview.recipes.find(entry => entry.id === recipeId);
+        if (!recipe) throw error('Choose a compatible prepared recipe for this part.', 'FDM_INVALID', 400);
+        if (count !== recipe.quantityPerPlate || count > target.remaining) {
+          throw error('The prepared plate quantity must fit this request. Save a matching recipe before printing.', 'FDM_REVIEW_QUANTITY', 400);
+        }
+        if (target.variantBlockReason) throw error(target.variantBlockReason, 'FDM_REVIEW_VARIANT', 400);
+        const variant = target.variantChoices.find(entry => entry.key === variantKey);
+        if (target.variantChoices.length && (!variant || count > variant.remaining)) {
+          throw error('Choose the ordered variant and a plate that fits its remaining quantity.', 'FDM_REVIEW_VARIANT', 400);
+        }
+        const choice = mode === 'multi_colour' ? { name: 'Multiple colours' } : preview.colours.find(entry => entry.hex === hex);
+        if (!choice || mode !== 'multi_colour' && choice.name.toLowerCase() !== label.toLowerCase()) {
+          throw error('Choose a colour reported by the verified loaded filament feed, then refresh if it changed.', 'FDM_REVIEW_COLOUR', 400);
+        }
+        const reviewId = createId(), at = time(), selectedRecipe = { ...recipe, colour: choice.name, colourHex: hex, reviewId,
+          reviewedRequest: { queueItemId: itemId, componentKey, sku: target.sku, sourcesSignature: sourceSignature(target.requestSources) },
+          ...(variant ? { selectedVariant: { ...variant, sku: target.sku } } : {}) };
+        // Inspection and routing are server-derived snapshots. The operator
+        // chooses feeds; no colour suggestion can select or confirm a feed.
+        if (mode) {
+          const inspected = recipe.inspection;
+          if (!inspected) throw error('Read this recipe’s file filaments before choosing AMS slots.', 'FDM_INSPECTION_REQUIRED', 400);
+          if (filamentSlotVerified !== true) throw error('Verify the actual filament in every selected AMS slot.', 'FDM_FILAMENT_CONFIRMATION_REQUIRED', 400);
+          if (inspected.filamentDefinitions.some(definition => definition.material !== recipe.material)) {
+            throw error('Every file filament must match this recipe’s material.', 'FDM_FILAMENT_MATERIAL', 400);
+          }
+          const feeds = preview.filamentFeeds.filter(feed => feed.verified && feed.material === recipe.material);
+          const routeFor = (selection, filamentIndex) => {
+            const feed = feeds.find(entry => entry.amsId === selection?.amsId && entry.slotId === selection?.slotId);
+            if (!feed || selection?.colourHex != null && colourHex(selection.colourHex) !== feed.colourHex
+              || selection?.material != null && material(selection.material) !== feed.material) {
+              throw error('A selected AMS slot is empty, stale or has changed material or colour. Refresh and verify it again.', 'FDM_FILAMENT_CHANGED', 400);
+            }
+            return { filamentIndex, amsId: feed.amsId, slotId: feed.slotId, material: feed.material, colourHex: feed.colourHex };
+          };
+          let routing;
+          if (mode === 'single_colour') {
+            if (printer.model === 'H2D') throw error('Use the complete per-filament and extruder mapping for H2D recipes.', 'FDM_MAPPING_REQUIRED', 400);
+            if (singleColourPlateConfirmed !== true) throw error('Confirm that the entire plate should use one colour.', 'FDM_FILAMENT_CONFIRMATION_REQUIRED', 400);
+            routing = inspected.filamentDefinitions.map(definition => routeFor(filamentSlot, definition.filamentIndex));
+            if (routing[0].colourHex !== hex) throw error('The chosen slot colour changed. Refresh and verify it again.', 'FDM_FILAMENT_CHANGED', 400);
+          } else {
+            if (!Array.isArray(filamentRouting) || filamentRouting.length !== inspected.filamentCount
+              || filamentRouting.some((entry, index) => entry?.filamentIndex !== index + 1)) {
+              throw error('Choose an AMS slot for every filament declared in this file.', 'FDM_MAPPING_REQUIRED', 400);
+            }
+            routing = filamentRouting.map(entry => routeFor(entry, entry.filamentIndex));
+            if (printer.model === 'H2D' && (!Array.isArray(recipe.extruderMapping)
+              || recipe.extruderMapping.length !== inspected.filamentCount
+              || recipe.extruderMapping.some((extruder, index) => ![0, 1].includes(extruder)
+                || inspected.filamentDefinitions[index].extruder != null && inspected.filamentDefinitions[index].extruder !== extruder))) {
+              throw error('Confirm the H2D physical extruder mapping for every file filament in its recipe.', 'FDM_MAPPING_REQUIRED', 400);
+            }
+          }
+          Object.assign(selectedRecipe, { mode, sourceSha256: inspected.sourceSha256,
+            filamentDefinitions: inspected.filamentDefinitions, filamentRouting: routing,
+            filamentSlots: routing.map(({ amsId, slotId }) => ({ amsId, slotId })),
+            filamentSlotVerified: true, ...(mode === 'single_colour' ? { singleColourPlateConfirmed: true } : {}) });
+          if (mode === 'multi_colour') delete selectedRecipe.colourHex;
+        }
+        if (!loadedColourMatches(selectedRecipe, decode(printer.statusJson))) {
+          throw error('The selected recipe feed does not report this loaded colour.', 'FDM_REVIEW_COLOUR', 400);
+        }
+        const review = { id: reviewId, printerId: id, cycleId: cycle, fingerprint: preview.fingerprint,
+          queueItemId: itemId, componentKey, quantity: count, colour: choice.name, colourHex: hex,
+          recipe: selectedRecipe, reviewedBy: text(userId), materialConfirmed: true, createdAt: at };
+        db.prepare('INSERT INTO fdm_next_job_reviews(shop,id,printerId,cycleId,reviewJson,createdAt) VALUES(?,?,?,?,?,?)')
+          .run(tenant, reviewId, id, cycle, encode(review), at);
+        return review;
       }).immediate();
     },
     getFdmDashboard({ shop }) {
@@ -524,6 +857,19 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
       if (status.remainingSeconds != null && Number.isFinite(Number(status.remainingSeconds))) normalized.remainingSeconds = Math.max(0, Math.min(2678400, Number(status.remainingSeconds)));
       if (status.material != null) normalized.material = material(status.material);
       if (status.nozzleMm != null) normalized.nozzleMm = nozzle(status.nozzleMm);
+      if (status.colourHex != null) normalized.colourHex = colourHex(status.colourHex);
+      if (status.filamentFeeds != null) {
+        if (!Array.isArray(status.filamentFeeds) || status.filamentFeeds.length > 32 || status.filamentFeeds.some(feed =>
+          !whole(feed?.amsId) || !whole(feed?.slotId) || feed.amsId > 255 || feed.slotId > 255
+          || feed.verified != null && typeof feed.verified !== 'boolean'
+          || feed.observedAt != null && !Number.isFinite(Date.parse(feed.observedAt)))) {
+          throw error('Loaded filament feeds need valid AMS and slot IDs.', 'FDM_INVALID', 400);
+        }
+        normalized.filamentFeeds = status.filamentFeeds.map(feed => ({ amsId: feed.amsId, slotId: feed.slotId,
+          material: feed.material == null ? null : material(feed.material), colourHex: feed.colourHex == null ? null : colourHex(feed.colourHex),
+          ...(typeof feed.verified === 'boolean' ? { verified: feed.verified } : {}),
+          ...(feed.observedAt != null ? { observedAt: new Date(feed.observedAt).toISOString() } : {}) }));
+      }
       return db.transaction(() => {
         const row = printerRow(tenant, id);
         if (!row) throw error('Printer not found.', 'FDM_NOT_FOUND', 404);
@@ -563,7 +909,7 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
         return { accepted: true, printer: readPrinter(printerRow(tenant, id)) };
       }).immediate();
     },
-    requestFdmClearAndNext({ shop, printerId, expectedCycle, idempotencyKey, userId, goodQuantity }) {
+    requestFdmClearAndNext({ shop, printerId, expectedCycle, idempotencyKey, userId, goodQuantity, reviewId, bedClear, clearOnly = false }) {
       const tenant = normalizeShop(shop), id = required(printerId, 'printer ID'), requestKey = required(idempotencyKey, 'request ID');
       const cycle = required(expectedCycle, 'bed-clearance cycle');
       return db.transaction(() => {
@@ -580,6 +926,17 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
         const blockReason = printerBlock(printer);
         if (blockReason) throw error(blockReason, 'FDM_PRINTER_UNAVAILABLE');
         const timestamp = time(), current = activeRun(tenant, id);
+        let reviewed = null;
+        if (clearOnly === true) {
+          if (bedClear !== true || !current || !['finished', 'failed'].includes(current.state)) {
+            throw error('Confirm the bed is clear after a finished or failed run.', 'FDM_REVIEW_CONFIRMATION_REQUIRED', 400);
+          }
+        } else if (reviewId != null) {
+          if (bedClear !== true) throw error('Confirm that this physical printer bed is clear.', 'FDM_REVIEW_CONFIRMATION_REQUIRED', 400);
+          reviewed = reviewedCandidate(tenant, printer, required(reviewId, 'review ID'), cycle);
+        } else if (dispatchTargets(tenant)[0]?.requiresReview) {
+          throw error('Review the next order request’s recipe and colour before printing.', 'FDM_REVIEW_REQUIRED');
+        }
         if (current) {
           if (current.state === 'failed' && goodQuantity == null && current.reconciledGoodQuantity == null) throw error('Enter how many good parts were recovered from the failed print, including zero.', 'FDM_GOOD_QUANTITY_REQUIRED', 400);
           const count = goodQuantity == null ? current.reconciledGoodQuantity ?? decode(current.recipeJson).quantityPerPlate : Number(goodQuantity);
@@ -597,7 +954,7 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
             .run(timestamp, count, remaining, stockId, tenant, current.id);
           finishCardProgress(tenant, assigned.map(entry => entry.queueItemId), timestamp);
         }
-        const proposed = candidates(tenant, printer);
+        const proposed = clearOnly === true ? null : reviewed || candidates(tenant, printer);
         let run = null, command = null;
         if (proposed) {
           const runId = createId(), commandId = createId();
@@ -612,11 +969,14 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
           finishCardProgress(tenant, proposed.allocations.map(entry => entry.queueItemId), timestamp);
           run = readRun(runRow(tenant, runId));
           command = readCommand(db.prepare('SELECT * FROM fdm_commands WHERE shop = ? AND id = ?').get(tenant, commandId));
+          if (proposed.reviewId) db.prepare('UPDATE fdm_next_job_reviews SET consumedAt=?,runId=? WHERE shop=? AND id=? AND consumedAt IS NULL')
+            .run(timestamp, runId, tenant, proposed.reviewId);
         }
         // A no-work confirmation is also consumed. Work arriving later needs
         // another operator action, never an automatic start from an old click.
         if (!proposed) db.prepare('UPDATE fdm_printers SET cycleId = ?,updatedAt = ? WHERE shop = ? AND id = ?').run(createId(), timestamp, tenant, id);
         const result = { requestId: createId(), cycleId: cycle, run, command,
+          ...(clearOnly === true ? { clearedOnly: true } : {}),
           printer: readPrinter(printerRow(tenant, id)), replayed: false,
           message: proposed ? 'Bed clearance confirmed. One compatible print has been queued.' : 'Bed clearance confirmed. No compatible full plate is waiting.' };
         db.prepare('INSERT INTO fdm_clearance_requests (shop,id,printerId,cycleId,idempotencyKey,resultJson,createdAt) VALUES (?,?,?,?,?,?,?)')

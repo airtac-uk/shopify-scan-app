@@ -28,6 +28,21 @@ const fail = (message, code = 'FDM_PREPARATION_INVALID', status = 422) =>
   Object.assign(new Error(message), { code, status });
 const positive = value => Number.isFinite(Number(value)) && Number(value) > 0;
 const values = value => Array.isArray(value) ? value : value == null ? [] : [value];
+function colourHex(value) {
+  const match = /^#?([0-9a-f]{6})(?:ff)?$/i.exec(String(value || '').trim());
+  if (!match) return null;
+  const colour = `#${match[1].toUpperCase()}`;
+  return colour === '#161616' ? '#000000' : colour;
+}
+function selectedColour(recipe) {
+  if (recipe.mode === 'multi_colour') return null;
+  if (recipe.colourHex == null && !recipe.colour) return null;
+  if (recipe.colourHex == null && /^black$/i.test(String(recipe.colour).trim())) return '#000000';
+  if (typeof recipe.colourHex !== 'string' || !/^#[0-9a-f]{6}$/i.test(recipe.colourHex)) {
+    throw fail('Choose and verify a six-digit filament colour for this job.', 'FDM_COLOUR_REQUIRED');
+  }
+  return colourHex(recipe.colourHex);
+}
 
 function absolute(value, name) {
   if (typeof value !== 'string' || !value.trim() || /[\0\r\n]/.test(value)) throw fail(`${name} is required.`);
@@ -146,7 +161,18 @@ def inspect_file(c):
      if k in md: slice_data[k]=md[k]
     for f in v.iter():
      if local(f.tag)=='filament' and f.attrib.get('type'): slice_materials.append({'id':f.attrib.get('id'), 'type':f.attrib['type'],'color':f.attrib.get('color')})
- models={}; vertex_count=0; expanded_vertices=0; current_bounds=None
+ models={}; vertex_count=0; expanded_vertices=0; current_bounds=None; filament_assignments=[]
+ if model_config is not None:
+  for ob in model_config:
+   if local(ob.tag)!='object': continue
+   if chosen is not None and not any(pair[0]==ob.attrib.get('id') for pair in chosen): continue
+   def collect_assignments(el,path):
+    md=meta(el)
+    relevant={k:v for k,v in md.items() if k in ('extruder','filament_id','filament_index')}
+    if relevant: filament_assignments.append(['settings',path,relevant])
+    for i,child in enumerate(el):
+     if local(child.tag) not in ('metadata','header_item'): collect_assignments(child,path+'/'+local(child.tag)+':'+child.attrib.get('id',str(i)))
+   collect_assignments(ob,'object:'+ob.attrib.get('id',''))
  def get_model(n):
   nonlocal vertex_count
   if n in models: return models[n]
@@ -191,12 +217,15 @@ def inspect_file(c):
      else:
       current_bounds=[[min(current_bounds[0][i],p[i]) for i in range(3)],[max(current_bounds[1][i],p[i]) for i in range(3)]]
      verts.append(p); h.update(json.dumps([round(x,5) for x in p],separators=(',',':')).encode())
-   triangle_count=0; topology=hashlib.sha256()
+   triangle_count=0; topology=hashlib.sha256(); painted=[]
    for ts in children(mesh,'triangles'):
     for tr in children(ts,'triangle'):
      ids=[int(tr.attrib[k]) for k in ('v1','v2','v3')]
      if any(i<0 or i>=len(verts) for i in ids): raise ValueError('Invalid mesh triangle')
      encoded=json.dumps(ids,separators=(',',':')).encode(); h.update(encoded); topology.update(encoded); triangle_count+=1
+     paint={local(k):v for k,v in tr.attrib.items() if local(k) in ('paint_color','pid','p1','p2','p3')}
+     if paint: painted.append([triangle_count,paint])
+   if painted: filament_assignments.append(['triangles',topology.hexdigest(),painted])
    if not verts or not triangle_count: raise ValueError('Empty selected geometry')
    linear=[]
    for basis in ((1.,0.,0.),(0.,1.,0.),(0.,0.,1.)):
@@ -237,6 +266,7 @@ def inspect_file(c):
  if not poses and not info: raise ValueError('Selected plate contains no printable geometry')
  pose_hash=hashlib.sha256(json.dumps(sorted(poses),separators=(',',':')).encode()).hexdigest() if poses else None
  linear_hash=hashlib.sha256(json.dumps(sorted(pose_linears),separators=(',',':')).encode()).hexdigest() if poses else None
+ assignment_hash=hashlib.sha256(json.dumps(sorted(filament_assignments,key=lambda item:json.dumps(item,sort_keys=True)),sort_keys=True,separators=(',',':')).encode()).hexdigest() if filament_assignments else None
  md5=None; headers={}
  if info:
   if info.file_size<1: raise ValueError('Selected G-code is empty')
@@ -256,7 +286,7 @@ def inspect_file(c):
    match=re.search(r'^;\s*'+key+r'\s*=\s*(.+)$',prefix.decode('utf-8','replace'),re.M)
    if match: headers[key]=match.group(1).strip()
  return {'platePath':gcode_path,'hasGcode':bool(info),'gcodeMd5':md5,'project':project,'slice':slice_data,
-  'sliceMaterials':slice_materials,'headers':headers,'poseFingerprint':pose_hash,'poseLinearFingerprint':linear_hash,'instanceCount':len(poses),'instanceBounds':bounds,
+  'sliceMaterials':slice_materials,'headers':headers,'poseFingerprint':pose_hash,'poseLinearFingerprint':linear_hash,'filamentAssignmentFingerprint':assignment_hash,'instanceCount':len(poses),'instanceBounds':bounds,
   '_audit':{'spool':spool,'instances':audit_instances}}
 def compare_audits(first,second):
  a=first['_audit']; b=second['_audit']; tolerance=0.0001
@@ -424,6 +454,14 @@ function applyProfileOverrides(profiles, recipe) {
   for (const overrides of [recipe.processOverrides, recipe.filamentOverrides]) {
     if (overrides != null && (!overrides || typeof overrides !== 'object' || Array.isArray(overrides))) throw fail('Slicer overrides must be an object.', 'FDM_PROFILE_INVALID');
   }
+  const requestedColour = selectedColour(recipe);
+  if (recipe.mode === 'multi_colour' && recipe.filamentOverrides?.filament_colour != null) {
+    throw fail('Map each file filament colour separately for a multicolour job.', 'FDM_PROFILE_INVALID');
+  }
+  if (requestedColour && recipe.filamentOverrides?.filament_colour != null
+    && colourHex(recipe.filamentOverrides.filament_colour) !== requestedColour) {
+    throw fail('The filament profile colour conflicts with the colour selected for this job.', 'FDM_PROFILE_INVALID');
+  }
   const number = (value, min, max, integer = false) => {
     const n = Number(value);
     if (!Number.isFinite(n) || n < min || n > max || (integer && !Number.isSafeInteger(n))) throw fail('A slicer profile override is outside its supported range.', 'FDM_PROFILE_INVALID');
@@ -442,13 +480,22 @@ function applyProfileOverrides(profiles, recipe) {
       return value.toUpperCase();
     } };
   for (const [overrides, rules, targets, array] of [[{ ...DEFAULT_FDM_POLICY.process, ...recipe.processOverrides }, processRules, [profiles.process], false],
-    [{ ...DEFAULT_FDM_POLICY.filament, ...(modelName(profiles.machine.printer_model || profiles.machine.name) === 'H2S' ? DEFAULT_FDM_POLICY.h2sCooling : {}), ...recipe.filamentOverrides }, filamentRules, profiles.filaments, true]]) {
+    [{ ...(recipe.mode === 'multi_colour' ? {} : DEFAULT_FDM_POLICY.filament), ...(modelName(profiles.machine.printer_model || profiles.machine.name) === 'H2S' ? DEFAULT_FDM_POLICY.h2sCooling : {}), ...recipe.filamentOverrides,
+      ...(requestedColour ? { filament_colour: requestedColour } : {}) }, filamentRules, profiles.filaments, true]]) {
     if (overrides == null) continue;
     if (!overrides || typeof overrides !== 'object' || Array.isArray(overrides)) throw fail('Slicer overrides must be an object.', 'FDM_PROFILE_INVALID');
     for (const [key, value] of Object.entries(overrides)) {
       if (!Object.hasOwn(rules, key)) throw fail('This slicer override is not supported.', 'FDM_PROFILE_INVALID');
       const encoded = rules[key](value);
       for (const target of targets) target[key] = array ? [encoded] : encoded;
+    }
+  }
+  if (recipe.mode === 'multi_colour') {
+    if (profiles.filaments.length !== recipe.filamentRouting?.length) throw fail('Supply one trusted profile for every file filament.', 'FDM_MAPPING_REQUIRED');
+    for (let index = 0; index < profiles.filaments.length; index++) {
+      const route = recipe.filamentRouting.find(entry => entry.filamentIndex === index + 1);
+      if (!route || !colourHex(route.colourHex)) throw fail('Map every file filament colour explicitly.', 'FDM_MAPPING_REQUIRED');
+      profiles.filaments[index].filament_colour = [colourHex(route.colourHex)];
     }
   }
   for (const filament of profiles.filaments) if (Number(filament.fan_min_speed?.[0]) > Number(filament.fan_max_speed?.[0])) throw fail('Minimum cooling cannot exceed maximum cooling.', 'FDM_PROFILE_INVALID');
@@ -472,7 +519,9 @@ function validateSpacing(inspection, policy) {
 
 function recipeMapping(recipe) {
   return { filamentMapping: recipe.filamentMapping || null, extruderMapping: recipe.extruderMapping || null,
-    filamentSlots: recipe.filamentSlots || null };
+    filamentSlots: recipe.filamentSlots || null, mode: recipe.mode || null, sourceSha256: recipe.sourceSha256 || null,
+    filamentDefinitions: recipe.filamentDefinitions || null, filamentRouting: recipe.filamentRouting || null,
+    singleColourPlateConfirmed: recipe.singleColourPlateConfirmed === true };
 }
 function expectedConfiguration(recipe, printer) {
   const target = modelName(printer.model || printer.printerModel);
@@ -491,7 +540,7 @@ function expectedConfiguration(recipe, printer) {
   if (!materials.length || materials.some(value => !value) || !loaded.length || materials.some(value => !loaded.includes(value))) {
     throw fail('The recipe material does not match the loaded printer material.', 'FDM_PROFILE_MISMATCH');
   }
-  return { model, nozzle, materials };
+  return { model, nozzle, materials, colourHex: selectedColour(recipe) };
 }
 function validateCompatibility(inspection, expected) {
   const candidates = [inspection.project.printer_model, ...values(inspection.project.printer_settings_id),
@@ -514,16 +563,86 @@ function filamentMetadata(inspection) {
   const headerMaterials = String(inspection.headers.filament_type || '').split(/[;,]+/).filter(Boolean).map(materialName);
   const ids = inspection.sliceMaterials.map(item => Number(item.id));
   const provenIds = ids.length && ids.every(id => Number.isSafeInteger(id) && id >= 1 && id <= 16);
-  const filamentCount = Math.max(projectMaterials.length, values(inspection.project.filament_settings_id).length,
+  const filamentCount = Math.max(projectMaterials.length, values(inspection.project.filament_settings_id).length, values(inspection.project.filament_colour).length,
     headerMaterials.length, provenIds ? Math.max(...ids) : inspection.sliceMaterials.length);
   if (!Number.isSafeInteger(filamentCount) || filamentCount < 1 || filamentCount > 16) throw fail('The file filament count is missing or unsupported.', 'FDM_MAPPING_REQUIRED');
-  const colours = values(inspection.project.filament_colour).length ? values(inspection.project.filament_colour)
-    : String(inspection.headers.filament_colour || '').split(/[;,]+/).filter(Boolean);
+  const headerColours = String(inspection.headers.filament_colour || '').split(/[;,]+/).filter(Boolean);
+  const colours = (values(inspection.project.filament_colour).length ? values(inspection.project.filament_colour)
+    : headerColours.length ? headerColours : provenIds ? Array.from({ length: filamentCount }, (_, index) =>
+      inspection.sliceMaterials.find(item => Number(item.id) === index + 1)?.color) : []).map(colourHex);
   const declaredMaterials = projectMaterials.length ? projectMaterials : headerMaterials;
-  const allFilamentsBlackPla = colours.length === filamentCount && colours.every(colour => /^#?000000(?:ff)?$/i.test(String(colour).trim()))
+  const allFilamentsSingleColourPla = colours.length === filamentCount && Boolean(colours[0]) && colours.every(colour => colour === colours[0])
     && declaredMaterials.length === filamentCount && declaredMaterials.every(material => material === 'PLA');
+  const allFilamentsBlackPla = allFilamentsSingleColourPla && colours[0] === '#000000';
   return { filamentCount, usedFilamentIndices: provenIds ? [...new Set(ids)].sort((a, b) => a - b) : null,
-    allFilamentsBlackPla };
+    filamentColours: colours.length === filamentCount ? colours : null, allFilamentsSingleColourPla, allFilamentsBlackPla };
+}
+function getFdmFilamentDefinitions(inspection) {
+  const metadata = filamentMetadata(inspection);
+  const projectMaterials = values(inspection.project.filament_type).map(materialName);
+  const headerMaterials = String(inspection.headers.filament_type || '').split(/[;,]+/).filter(Boolean).map(materialName);
+  const extruders = String(inspection.slice.filament_maps || '').split(/[;, ]+/).filter(Boolean).map(Number);
+  return Array.from({ length: metadata.filamentCount }, (_, index) => {
+    const sliced = inspection.sliceMaterials.find(entry => Number(entry.id) === index + 1);
+    const material = projectMaterials[index] || headerMaterials[index] || (sliced?.type ? materialName(sliced.type) : null);
+    const extruder = extruders.length === metadata.filamentCount && [1, 2].includes(extruders[index]) ? extruders[index] - 1 : null;
+    return { filamentIndex: index + 1, material, colourHex: metadata.filamentColours?.[index] || colourHex(sliced?.color),
+      used: metadata.usedFilamentIndices ? metadata.usedFilamentIndices.includes(index + 1) : null,
+      ...(extruder != null ? { extruder } : {}) };
+  });
+}
+function validateFileRouting(recipe, inspection, inputSha256) {
+  if (recipe.mode == null) return;
+  if (!['single_colour', 'multi_colour'].includes(recipe.mode)) throw fail('Choose single-colour or multicolour routing.', 'FDM_MAPPING_REQUIRED');
+  if (!/^[a-f0-9]{64}$/i.test(recipe.sourceSha256 || '') || recipe.sourceSha256.toLowerCase() !== inputSha256) {
+    throw fail('The source file changed after filament inspection. Read its filaments and review the mapping again.', 'FDM_SOURCE_CHANGED');
+  }
+  const definitions = getFdmFilamentDefinitions(inspection), declared = recipe.filamentDefinitions;
+  if (!Array.isArray(declared) || declared.length !== definitions.length || definitions.some((actual, index) => {
+    const expected = declared[index];
+    return !expected || expected.filamentIndex !== actual.filamentIndex || expected.material !== actual.material
+      || (expected.colourHex || null) !== actual.colourHex || expected.used !== actual.used
+      || (expected.extruder ?? null) !== (actual.extruder ?? null);
+  })) throw fail('The inspected file filament definitions changed. Review every file filament again.', 'FDM_SOURCE_CHANGED');
+  if (definitions.some(entry => entry.material !== 'PLA')) throw fail('Every declared file filament must be verified PLA for this workflow.', 'FDM_MAPPING_REQUIRED');
+  const slots = recipe.filamentSlots;
+  const oneFeed = recipe.mode === 'single_colour' && slots?.length === 1;
+  if (!Array.isArray(slots) || (!oneFeed && slots.length !== definitions.length) || slots.some(slot =>
+    !Number.isSafeInteger(slot?.amsId) || slot.amsId < 0 || slot.amsId > 255 || !Number.isSafeInteger(slot?.slotId)
+    || slot.slotId < 0 || slot.slotId > 3 || slot.amsId >= 128 && slot.slotId !== 0)) {
+    throw fail('Map every declared file filament to an explicit feed.', 'FDM_MAPPING_REQUIRED');
+  }
+  if (recipe.mode === 'single_colour') {
+    if (recipe.singleColourPlateConfirmed !== true || slots.some(slot => slot.amsId !== slots[0].amsId || slot.slotId !== slots[0].slotId)) {
+      throw fail('Confirm the whole plate uses one selected feed, or map each filament separately.', 'FDM_MAPPING_REQUIRED');
+    }
+    if (!selectedColour(recipe)) throw fail('Choose the verified whole-plate filament colour.', 'FDM_COLOUR_REQUIRED');
+    return;
+  }
+  const routing = recipe.filamentRouting;
+  if (!Array.isArray(routing) || routing.length !== definitions.length || new Set(routing.map(entry => entry?.filamentIndex)).size !== definitions.length
+    || definitions.some((definition, index) => {
+      const route = routing.find(entry => entry?.filamentIndex === definition.filamentIndex);
+      return !route || route.material !== definition.material || !/^#[0-9a-f]{6}$/i.test(route.colourHex || '')
+        || route.amsId !== slots[index].amsId || route.slotId !== slots[index].slotId;
+    })) throw fail('Map every declared file filament material, colour and feed explicitly.', 'FDM_MAPPING_REQUIRED');
+}
+function validatePreparedRouting(recipe, before, after) {
+  if (recipe.mode == null) return;
+  const original = getFdmFilamentDefinitions(before), prepared = getFdmFilamentDefinitions(after);
+  if (prepared.length !== original.length || prepared.some(entry => entry.material !== 'PLA')) {
+    throw fail('The slicer changed the declared file filament IDs or materials. Review the prepared file.', 'FDM_MAPPING_CHANGED');
+  }
+  const expected = recipe.mode === 'multi_colour'
+    ? prepared.map(entry => colourHex(recipe.filamentRouting.find(route => route.filamentIndex === entry.filamentIndex)?.colourHex))
+    : prepared.map(() => selectedColour(recipe));
+  if (prepared.some((entry, index) => !entry.colourHex || entry.colourHex !== expected[index])) {
+    throw fail('The prepared file does not preserve the reviewed per-filament colours. Review it in Bambu Studio.', 'FDM_MAPPING_CHANGED');
+  }
+  if (recipe.mode === 'multi_colour' && before.filamentAssignmentFingerprint
+    && before.filamentAssignmentFingerprint !== after.filamentAssignmentFingerprint) {
+    throw fail('The slicer changed the saved part or painted filament assignments. Review the prepared file in Bambu Studio.', 'FDM_MAPPING_CHANGED');
+  }
 }
 function validateMapping(recipe, expected, filamentCount, inspection) {
   if (expected.model !== 'H2D') return;
@@ -567,6 +686,7 @@ async function prepareFdmFile({ inputPath, outputPath, recipe = {}, printer = {}
   const spacing = spacingPolicy(slicerConfig);
   if (before.instanceCount) validateSpacing(before, spacing);
   const inputSha256 = await hashFile(input);
+  validateFileRouting(recipe, before, inputSha256);
   if (before.hasGcode) {
     const filamentCount = validateCompatibility(before, expected); validateMapping(recipe, expected, filamentCount, before);
     if (input !== output) {
@@ -575,7 +695,8 @@ async function prepareFdmFile({ inputPath, outputPath, recipe = {}, printer = {}
       try { fs.copyFileSync(input, temporary, fs.constants.COPYFILE_EXCL); fs.renameSync(temporary, output); }
       finally { fs.rmSync(temporary, { force: true }); }
     }
-    return { filePath: output, sha256: inputSha256, platePath: before.platePath, quantityPerPlate,
+    return { filePath: output, sha256: inputSha256, sourceSha256: inputSha256, platePath: before.platePath, quantityPerPlate,
+      filamentDefinitions: getFdmFilamentDefinitions(before),
       ...filamentMetadata(before),
       profileFingerprint: sha(JSON.stringify(stable({ version: VERSION, inputSha256, expected, plateIndex,
         quantityPerPlate, mapping: recipeMapping(recipe), spacing, source: 'prepared-gcode' }))) };
@@ -589,10 +710,12 @@ async function prepareFdmFile({ inputPath, outputPath, recipe = {}, printer = {}
   };
   let filamentReferences = recipe.filamentProfilePaths || references.filaments || (recipe.filamentProfile ? [recipe.filamentProfile] : slicerConfig.filamentProfiles);
   // Bambu projects can retain several filament IDs even when every part will
-  // use the workshop's one black PLA feed. Keep a complete profile entry for
-  // each declared ID; explicit profiles and H2D extruder mappings stay explicit.
-  if (Array.isArray(filamentReferences) && filamentReferences.length === 1 && filamentReferences[0] === '@workshop-default') {
-    filamentReferences = Array(filamentMetadata(before).filamentCount).fill('@workshop-default');
+  // use one explicitly selected PLA colour. Keep a complete profile entry for
+  // each declared ID. Inspected PLA-only jobs can repeat one trusted profile;
+  // their individual colours and physical/extruder mappings remain explicit.
+  if (Array.isArray(filamentReferences) && filamentReferences.length === 1
+    && (filamentReferences[0] === '@workshop-default' || recipe.mode != null)) {
+    filamentReferences = Array(filamentMetadata(before).filamentCount).fill(filamentReferences[0]);
   }
   const profiles = applyProfileOverrides(resolveSlicerProfiles({ profileRoot: slicerConfig.profileRoot,
     machine: reference(recipe.machineProfilePath || references.machine || slicerConfig.machineProfile, 'machine'),
@@ -622,8 +745,10 @@ async function prepareFdmFile({ inputPath, outputPath, recipe = {}, printer = {}
       && cache.sha256 === await hashFile(output)) {
       const cached = await inspectFdmArchive(output, inspectionOptions);
       validateMapping(recipe, expected, validateCompatibility(cached, expected), cached);
+      validatePreparedRouting(recipe, before, cached);
       if (cached.hasGcode && await posesPreserved(before, cached, input, output, inspectionOptions)) {
-        return { filePath: output, sha256: cache.sha256, platePath: cached.platePath, quantityPerPlate, profileFingerprint,
+        return { filePath: output, sha256: cache.sha256, sourceSha256: inputSha256, platePath: cached.platePath, quantityPerPlate, profileFingerprint,
+          filamentDefinitions: getFdmFilamentDefinitions(cached),
           ...filamentMetadata(cached) };
       }
     }
@@ -646,6 +771,7 @@ async function prepareFdmFile({ inputPath, outputPath, recipe = {}, printer = {}
     const after = await inspectFdmArchive(prepared, inspectionOptions);
     if (!after.hasGcode) throw fail('Bambu Studio did not produce G-code for the selected plate.', 'FDM_SLICER_FAILED', 502);
     validateMapping(recipe, expected, validateCompatibility(after, expected), after);
+    validatePreparedRouting(recipe, before, after);
     if (!await posesPreserved(before, after, input, prepared, inspectionOptions)) {
       throw fail('The slicer changed the prepared part positions, orientation or instance count. Review this recipe in Bambu Studio.', 'FDM_PREPARED_POSE_CHANGED');
     }
@@ -655,9 +781,11 @@ async function prepareFdmFile({ inputPath, outputPath, recipe = {}, printer = {}
     const temporary = `${cachePath}-${crypto.randomUUID()}.tmp`;
     fs.writeFileSync(temporary, JSON.stringify({ version: VERSION, sha256, profileFingerprint }), { mode: 0o600 });
     fs.renameSync(temporary, cachePath);
-    return { filePath: output, sha256, platePath: after.platePath, quantityPerPlate, profileFingerprint,
+    return { filePath: output, sha256, sourceSha256: inputSha256, platePath: after.platePath, quantityPerPlate, profileFingerprint,
+      filamentDefinitions: getFdmFilamentDefinitions(after),
       ...filamentMetadata(after) };
   } finally { fs.rmSync(working, { recursive: true, force: true }); }
 }
 
-module.exports = { buildSlicerArgs, prepareFdmFile, resolveSlicerProfiles, inspectFdmArchive, compareFdmPoses, DEFAULT_FDM_POLICY, WORKSHOP_PROFILES };
+module.exports = { buildSlicerArgs, prepareFdmFile, resolveSlicerProfiles, inspectFdmArchive, getFdmFilamentDefinitions,
+  compareFdmPoses, DEFAULT_FDM_POLICY, WORKSHOP_PROFILES };

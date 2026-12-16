@@ -3,6 +3,7 @@ const fdmPrinterUi = {
   error: '', refreshBusy: false, recipeBusy: false, timer: null,
   busyPrinters: new Set(), receipts: new Map(), goodQuantities: new Map(),
   editingMappings: {}, routingRows: [], printerSaveBusy: false, bridgeSaveBusy: false, reconcileQuantities: new Map(),
+  reviews: new Map(), reviewLoads: new Set(), reviewSaves: new Set(), reviewInspections: new Set(), recipeReviewPrinter: null,
 };
 const fdmReceiptStorage = 'fdmPrinters.clearNext.v1';
 const fdmKnownStates = new Set(['idle', 'printing', 'paused', 'finished', 'failed', 'offline']);
@@ -115,12 +116,263 @@ function fdmCanReconcile(printer) {
       && printer.status?.jobKey === printer.activeRun.jobKey);
 }
 
-function fdmRenderPrinters() {
+function fdmReviewSources(target) {
+  const sources = Array.isArray(target?.requestSources) ? target.requestSources : [];
+  return sources.length ? `<div class="fdm-next-review__sources"><strong>Requested for</strong><ul>${sources.map(source => {
+    const variants = (Array.isArray(source.variants) ? source.variants : []).filter(variant => String(variant?.variantTitle || '').trim()
+      && !/^default\s*title$/i.test(String(variant.variantTitle).trim()));
+    return `<li><strong>${fdmEscape(source.orderNumber || source.orderId || 'Order')}</strong> ×${fdmEscape(source.quantity)} · ${source.type === 'awaiting' ? 'Awaiting parts' : 'Unpicked order'}${variants.length ? `<div><span>Order variants</span><ul>${variants.map(variant => `<li>${fdmEscape(variant.variantTitle)} ×${fdmEscape(variant.quantity)}${variant.context === 'parent' && (variant.sourceSku || variant.sourceTitle) ? ` · From ${fdmEscape(variant.sourceSku || variant.sourceTitle)}` : ''}</li>`).join('')}</ul></div>` : ''}</li>`;
+  }).join('')}</ul></div>` : `<p class="print-queue-muted">${target?.sourceType === 'custom' ? 'Uploaded prototype request' : 'Catalogue print request'} · No order variant is recorded. Choose the required colour explicitly.</p>`;
+}
+
+function fdmSelectedReviewRecipe(review) {
+  return (Array.isArray(review?.data?.recipes) ? review.data.recipes : []).find(recipe => String(recipe.id) === String(review.recipeId || ''));
+}
+
+function fdmReviewColourProgress(target) {
+  const rows = Array.isArray(target?.colourProgress) ? target.colourProgress : [];
+  const count = value => Number.isSafeInteger(Number(value)) && Number(value) >= 0 ? Number(value) : 0;
+  return `<div class="fdm-next-review__colours"><strong>This request’s colour progress</strong>${rows.length
+    ? `<ul>${rows.map(row => `<li>${fdmEscape(row.colour || row.colourHex || 'Unspecified colour')}: ${count(row.good)} printed · ${count(row.reserved)} reserved</li>`).join('')}</ul>`
+    : '<p>No printed or reserved colour quantities are recorded yet.</p>'}<p class="print-queue-muted">Order variants show the full order. Compare them with this request’s recorded output before choosing the next colour.</p></div>`;
+}
+
+const fdmFeedKey = feed => `${feed.amsId}:${feed.slotId}`;
+const fdmFeedLabel = feed => feed.slotLabel || (feed.amsId === 255 ? `External spool ${feed.slotId + 1}`
+  : `${feed.amsId < 16 ? `AMS ${feed.amsId + 1}` : `AMS ID ${feed.amsId}`} · Slot ${feed.slotId + 1}`);
+function fdmFeedColourName(review, feed) {
+  return (Array.isArray(review?.data?.colours) ? review.data.colours : []).find(colour => colour.hex === feed.colourHex)?.name
+    || (feed.colourHex === '#000000' ? 'Black' : feed.colourHex);
+}
+function fdmReviewFeeds(review) {
+  const seen = new Set();
+  return (Array.isArray(review?.data?.filamentFeeds) ? review.data.filamentFeeds : []).filter(feed => {
+    const age = Date.now() - Date.parse(feed?.observedAt || '');
+    if (feed?.verified !== true || !/^PLA(?:\s+BASIC)?$/i.test(String(feed.material || ''))
+      || !Number.isSafeInteger(feed.amsId) || feed.amsId < 0 || feed.amsId > 255
+      || !Number.isSafeInteger(feed.slotId) || feed.slotId < 0 || feed.slotId > 255
+      || !/^#[a-f0-9]{6}$/i.test(String(feed.colourHex || '')) || !Number.isFinite(age) || age < -5000 || age > 30000) return false;
+    const key = fdmFeedKey(feed); if (seen.has(key)) return false; seen.add(key); return true;
+  });
+}
+
+function fdmSelectedReviewFeed(review) {
+  return fdmReviewFeeds(review).find(feed => fdmFeedKey(feed) === review.filamentSlotKey);
+}
+
+function fdmReviewColourMatch(review) {
+  const variantMatch = fdmSelectedReviewVariant(review)?.colourMatch;
+  return variantMatch?.requestedColour || variantMatch?.suggestedSlots?.length ? variantMatch
+    : fdmSelectedReviewRecipe(review)?.colourMatch || review?.data?.colourMatch;
+}
+
+function fdmSuggestedReviewFeed(review, feed) {
+  const match = fdmReviewColourMatch(review);
+  return (Array.isArray(match?.suggestedSlots) ? match.suggestedSlots : [])
+    .some(slot => slot.amsId === feed.amsId && slot.slotId === feed.slotId);
+}
+
+function fdmReviewInspection(recipe) {
+  const inspection = recipe?.inspection;
+  return inspection?.id && /^[a-f0-9]{64}$/i.test(String(inspection.sourceSha256 || ''))
+    && Number.isSafeInteger(inspection.filamentCount) && inspection.filamentCount > 0
+    && Array.isArray(inspection.filamentDefinitions) && inspection.filamentDefinitions.length === inspection.filamentCount
+    && inspection.filamentDefinitions.every((definition, index) => definition?.filamentIndex === index + 1)
+    && new Set(inspection.filamentDefinitions.map(definition => definition.filamentIndex)).size === inspection.filamentCount ? inspection : null;
+}
+
+function fdmReviewFilamentRouting(review) {
+  const inspection = fdmReviewInspection(fdmSelectedReviewRecipe(review));
+  if (!inspection) return [];
+  return inspection.filamentDefinitions.map(definition => {
+    const key = review.filamentRouting?.[String(definition.filamentIndex)];
+    const feed = fdmReviewFeeds(review).find(entry => fdmFeedKey(entry) === key);
+    return feed ? { filamentIndex: definition.filamentIndex, amsId: feed.amsId, slotId: feed.slotId,
+      material: feed.material, colourHex: feed.colourHex } : null;
+  });
+}
+
+function fdmFilamentRoutingReady(review) {
+  const inspection = fdmReviewInspection(fdmSelectedReviewRecipe(review)), routing = fdmReviewFilamentRouting(review);
+  return Boolean(inspection && routing.length === inspection.filamentCount && routing.every((route, index) => route
+    && String(route.material).toUpperCase() === String(inspection.filamentDefinitions[index].material).toUpperCase()));
+}
+
+function fdmRenderReviewRouting(review, id, locked) {
+  const recipe = fdmSelectedReviewRecipe(review), inspection = fdmReviewInspection(recipe), feeds = fdmReviewFeeds(review);
+  if (!inspection || review.mode !== 'multi_colour') return '';
+  return `<div class="fdm-next-review__file-routing"><h4>Preserve the file’s filament assignments</h4>${inspection.filamentDefinitions.map(definition => {
+    const hint = (Array.isArray(recipe.filamentSuggestions) ? recipe.filamentSuggestions : []).find(entry => entry.filamentIndex === definition.filamentIndex);
+    return `<label>File filament ${fdmEscape(definition.filamentIndex)} · ${fdmEscape(definition.material || 'Material unknown')} · ${fdmEscape(definition.colourHex || 'Colour unknown')}<select data-fdm-review-field="filamentRoute:${fdmEscape(definition.filamentIndex)}" data-fdm-review-printer="${fdmEscape(id)}" ${locked ? 'disabled' : ''}><option value="">Choose this filament’s AMS slot…</option>${feeds.map(feed => `<option value="${fdmEscape(fdmFeedKey(feed))}" ${review.filamentRouting?.[String(definition.filamentIndex)] === fdmFeedKey(feed) ? 'selected' : ''}>${fdmEscape(fdmFeedLabel(feed))} · ${fdmEscape(feed.name || feed.colourHex)}${hint?.suggestedSlots?.some(slot => slot.amsId === feed.amsId && slot.slotId === feed.slotId) ? ' · Suggested colour match' : ''}</option>`).join('')}</select></label>${hint?.message ? `<p class="fdm-next-review__suggestion">${fdmEscape(hint.message)}</p>` : ''}`;
+  }).join('')}<p>Each original file filament keeps its own assignment. Suggestions do not select or verify a slot.</p></div>`;
+}
+
+function fdmReviewVariants(review) {
+  return (Array.isArray(review?.data?.target?.variantChoices) ? review.data.target.variantChoices : []).filter(variant =>
+    typeof variant?.key === 'string' && variant.key && Number.isSafeInteger(Number(variant.remaining)) && Number(variant.remaining) >= 0);
+}
+
+function fdmSelectedReviewVariant(review) {
+  return fdmReviewVariants(review).find(variant => variant.key === review.variantKey);
+}
+
+function fdmReviewCanSave(review) {
+  const recipe = fdmSelectedReviewRecipe(review), target = review?.data?.target;
+  const variant = fdmSelectedReviewVariant(review);
+  const variantRequired = Array.isArray(target?.variantChoices) && target.variantChoices.length > 0;
+  const feed = fdmSelectedReviewFeed(review);
+  const inspection = fdmReviewInspection(recipe);
+  const h2d = fdmPrinterUi.printers.find(printer => String(printer.id) === String(review?.data?.printerId))?.model === 'H2D';
+  const explicitDualRouting = !h2d || Array.isArray(recipe?.extruderMapping) && recipe.extruderMapping.length === inspection?.filamentCount
+    && recipe.extruderMapping.every((extruder, index) => [0, 1].includes(extruder)
+      && (inspection.filamentDefinitions[index].extruder == null || inspection.filamentDefinitions[index].extruder === extruder));
+  return Boolean(target && recipe && Number.isSafeInteger(Number(recipe.quantityPerPlate)) && Number(recipe.quantityPerPlate) > 0
+    && Number(recipe.quantityPerPlate) <= Number(target.remaining) && review.materialConfirmed === true
+    && !target.variantBlockReason && (!variantRequired || variant && Number(recipe.quantityPerPlate) <= Number(variant.remaining))
+    && inspection && /^PLA(?:[ _-]+BASIC)?$/i.test(String(recipe.material || '')) && explicitDualRouting
+    && review.filamentSlotVerified === true
+    && (review.mode === 'multi_colour' ? fdmFilamentRoutingReady(review) : review.mode === 'single_colour'
+      && !h2d && feed && review.singleColourPlateConfirmed === true && feed.colourHex === review.colourHex && fdmFeedColourName(review, feed) === review.colour)
+    && !review.data.canClearOnly && !review.stale);
+}
+
+function fdmRenderNextReview(printer) {
+  const id = String(printer.id), review = fdmPrinterUi.reviews.get(id), loading = fdmPrinterUi.reviewLoads.has(id);
+  const receipt = fdmPrinterUi.receipts.get(fdmCycleKey(printer));
+  if (receipt?.phase === 'accepted') return `<section class="fdm-next-review"><h3>Request accepted</h3><p>${fdmEscape(receipt.reviewLabel || receipt.message || 'Waiting for updated printer status.')}</p></section>`;
+  if (receipt && receipt.phase !== 'accepted' && receipt.reviewId) {
+    return `<section class="fdm-next-review"><h3>Retry the reviewed request</h3><p>${fdmEscape(receipt.reviewLabel || 'The previously reviewed job and colour will be used.')}</p><label class="fdm-next-review__check"><input type="checkbox" data-fdm-review-field="bedClear" data-fdm-review-printer="${fdmEscape(id)}" ${review?.bedClear ? 'checked' : ''} /> I checked the printer again and the bed is clear.</label></section>`;
+  }
+  const open = `<button type="button" class="fdm-next-review__open" data-fdm-review-open="${fdmEscape(id)}" ${loading ? 'disabled' : ''}>${loading ? 'Loading next request…' : review ? 'Reload next request' : 'Review next job'}</button>`;
+  if (!review?.data) return `${open}${review?.error ? `<p class="fdm-printers-status" data-type="error">${fdmEscape(review.error)}</p>` : ''}`;
+  const { target, printerBlockReason } = review.data;
+  if (!target) return `${open}<section class="fdm-next-review"><h3>No next request</h3><p>No queued FDM request is available. <a href="/fdm_print_queue.html">Open the FDM queue</a> to add work.</p></section>`;
+  const recipes = Array.isArray(review.data.recipes) ? review.data.recipes : [], recipe = fdmSelectedReviewRecipe(review);
+  const variants = fdmReviewVariants(review), variant = fdmSelectedReviewVariant(review);
+  const inspection = fdmReviewInspection(recipe);
+  const feeds = fdmReviewFeeds(review), feed = fdmSelectedReviewFeed(review), saving = fdmPrinterUi.reviewSaves.has(id);
+  const locked = saving || Boolean(review.reviewId) || fdmPrinterUi.reviewInspections.has(id);
+  return `${open}<section class="fdm-next-review" aria-label="Next print review" data-fdm-next-review="${fdmEscape(id)}">
+    <h3>${fdmEscape(target.sku || target.title || 'Uploaded part')}</h3><p>${fdmEscape(target.remaining)} parts still needed · Queue request ${fdmEscape(target.queueItemId)}</p>
+    ${fdmReviewSources(target)}
+    ${fdmReviewColourProgress(target)}
+    ${review.data.canClearOnly ? '<p class="fdm-next-review__warning">Clear the finished plate below first. Its recorded output determines which request and quantity should print next.</p>' : ''}
+    ${printerBlockReason ? `<p class="fdm-next-review__warning">${fdmEscape(printerBlockReason)} Recipe and colour can be reviewed while printer setup is completed.</p>` : ''}
+    ${review.stale ? '<p class="fdm-next-review__warning">The printer cycle changed. Reload the next request and review it again.</p>' : ''}
+    ${target.variantBlockReason ? `<p class="fdm-next-review__warning">${fdmEscape(target.variantBlockReason)}</p>` : ''}
+    ${variants.length ? `<label>1. Choose the ordered variant<select data-fdm-review-field="variantKey" data-fdm-review-printer="${fdmEscape(id)}" ${locked || target.variantBlockReason ? 'disabled' : ''}><option value="">Choose an ordered variant…</option>${variants.map(entry => `<option value="${fdmEscape(entry.key)}" ${entry.key === review.variantKey ? 'selected' : ''} ${Number(entry.remaining) < 1 ? 'disabled' : ''}>${fdmEscape(entry.orderNumber || entry.orderId || '')} · ${fdmEscape(entry.variantTitle || entry.sourceSku || 'Order variant')} · ${fdmEscape(entry.remaining)} still needed</option>`).join('')}</select></label>${variant ? `<p class="fdm-next-review__recipe">${fdmEscape(variant.variantTitle || variant.sourceSku || 'Selected variant')}: ${fdmEscape(variant.required)} ordered · ${fdmEscape(variant.good)} printed · ${fdmEscape(variant.reserved)} reserved · ${fdmEscape(variant.remaining)} still needed${variant.context === 'parent' && (variant.sourceSku || variant.sourceTitle) ? ` · From ${fdmEscape(variant.sourceSku || variant.sourceTitle)}` : ''}</p>` : ''}` : ''}
+    <label>${variants.length ? '2' : '1'}. Choose the recipe<select data-fdm-review-field="recipeId" data-fdm-review-printer="${fdmEscape(id)}" ${locked ? 'disabled' : ''}><option value="">Choose a recipe…</option>${recipes.map(entry => `<option value="${fdmEscape(entry.id)}" ${String(entry.id) === String(review.recipeId) ? 'selected' : ''}>${fdmEscape(entry.title || entry.sku || 'Recipe')} · ${fdmEscape(entry.quantityPerPlate)} per plate · ${fdmEscape(entry.material)}</option>`).join('')}</select></label>
+    ${!recipes.length ? '<p>A prepared file and recipe are needed before this request can print.</p>' : ''}<button type="button" class="fdm-next-review__setup" data-fdm-review-recipe="${fdmEscape(id)}" ${saving ? 'disabled' : ''}>${recipes.length ? 'Create or adjust recipe' : 'Set up recipe for this part'}</button>
+    ${recipe ? `<p class="fdm-next-review__recipe">${fdmEscape(recipe.sourceFileName)} · Plate ${fdmEscape(recipe.plateIndex)} · ${fdmEscape(recipe.quantityPerPlate)} parts · ${fdmEscape(recipe.nozzleMm)} mm · ${fdmEscape(recipe.material)}</p>${Number(recipe.quantityPerPlate) > Number(target.remaining) ? '<p class="fdm-next-review__warning">This plate contains more parts than this request needs. Choose or prepare a smaller plate.</p>' : variant && Number(recipe.quantityPerPlate) > Number(variant.remaining) ? '<p class="fdm-next-review__warning">This plate contains more parts than the selected variant still needs. Choose or prepare a smaller plate.</p>' : ''}` : ''}
+    ${recipe ? `<button type="button" data-fdm-review-inspect="${fdmEscape(id)}" ${locked || fdmPrinterUi.reviewInspections.has(id) ? 'disabled' : ''}>${fdmPrinterUi.reviewInspections.has(id) ? 'Reading file filaments…' : inspection ? 'Reread file filaments' : 'Read file filaments'}</button>${inspection ? `<p>${fdmEscape(inspection.filamentCount)} file filaments found. Choose how this plate should print.</p>` : '<p class="fdm-next-review__warning">Read the prepared file’s filament assignments before confirming a print.</p>'}` : ''}
+    <label>Print mode<select data-fdm-review-field="mode" data-fdm-review-printer="${fdmEscape(id)}" ${locked || !inspection ? 'disabled' : ''}><option value="">Choose how to print this file…</option><option value="single_colour" ${review.mode === 'single_colour' ? 'selected' : ''} ${printer.model === 'H2D' ? 'disabled' : ''}>Entire plate in one colour${printer.model === 'H2D' ? ' · Use full file routing on H2D' : ''}</option><option value="multi_colour" ${review.mode === 'multi_colour' ? 'selected' : ''}>Keep file filaments and map each AMS slot</option></select></label>
+    ${fdmReviewColourMatch(review)?.message ? `<p class="fdm-next-review__suggestion">${fdmEscape(fdmReviewColourMatch(review).message)}</p>` : ''}
+    ${!feeds.length ? '<p class="fdm-next-review__warning">Waiting for verified loaded PLA AMS slots. Load the required filament and reload this request.</p>' : review.mode === 'single_colour' ? `<label>${variants.length ? '3' : '2'}. Choose the AMS slot<select data-fdm-review-field="filamentSlotKey" data-fdm-review-printer="${fdmEscape(id)}" ${locked ? 'disabled' : ''}><option value="">Choose an AMS slot…</option>${feeds.map(entry => `<option value="${fdmEscape(fdmFeedKey(entry))}" ${fdmFeedKey(entry) === review.filamentSlotKey ? 'selected' : ''}>${fdmEscape(fdmFeedLabel(entry))} · ${fdmEscape(entry.name || entry.colourHex)} · ${fdmEscape(entry.material)}${fdmSuggestedReviewFeed(review, entry) ? ' · Suggested colour match' : ''}</option>`).join('')}</select></label>` : ''}
+    ${fdmRenderReviewRouting(review, id, locked)}
+    ${feed ? `<p class="fdm-next-review__recipe">Selected feed: ${fdmEscape(fdmFeedLabel(feed))} · ${fdmEscape(feed.name || feed.colourHex)} (${fdmEscape(feed.colourHex)}).</p>` : ''}
+    ${printer.model === 'H2D' ? `<p class="fdm-next-review__warning">H2D keeps the recipe’s explicit physical extruder for each file filament. Select and verify its current AMS slot in the per-filament review above.</p>${inspection ? `<ul class="fdm-next-review__routing">${inspection.filamentDefinitions.map((definition, index) => `<li>File filament ${fdmEscape(definition.filamentIndex)}: extruder ${fdmEscape(recipe.extruderMapping?.[index] ?? 'not set')}${definition.extruder != null ? ` · File expects extruder ${fdmEscape(definition.extruder)}` : ''}${recipe.filamentSlots?.[index] ? ` · Previous ${fdmEscape(fdmFeedLabel(recipe.filamentSlots[index]))}` : ''}</li>`).join('')}</ul>` : ''}${!Array.isArray(recipe?.extruderMapping) || recipe.extruderMapping.length !== inspection?.filamentCount ? '<p class="fdm-next-review__warning">Edit this recipe and enter its explicit H2D physical extruder mapping.</p>' : ''}` : ''}
+    <label class="fdm-next-review__check"><input type="checkbox" data-fdm-review-field="filamentSlotVerified" data-fdm-review-printer="${fdmEscape(id)}" ${review.filamentSlotVerified ? 'checked' : ''} ${locked || (review.mode === 'multi_colour' ? !fdmFilamentRoutingReady(review) : !feed) ? 'disabled' : ''} /> ${review.mode === 'multi_colour' ? 'I checked every file filament’s AMS assignment and its physical loaded spool.' : 'I checked this physical AMS slot and its loaded filament against the ordered colour.'} A suggestion alone is not confirmation.</label>
+    ${review.mode === 'single_colour' ? `<label class="fdm-next-review__check"><input type="checkbox" data-fdm-review-field="singleColourPlateConfirmed" data-fdm-review-printer="${fdmEscape(id)}" ${review.singleColourPlateConfirmed ? 'checked' : ''} ${locked ? 'disabled' : ''} /> This entire prepared plate prints in one colour. ${printer.model === 'H2D' ? 'Its explicit H2D routing has been checked.' : 'Every file filament may use the selected AMS slot.'}</label>` : ''}
+    <p class="print-queue-muted">Each review prints one recipe plate using the checked filament assignments. Other requests and variants stay separate.</p>
+    <label class="fdm-next-review__check"><input type="checkbox" data-fdm-review-field="materialConfirmed" data-fdm-review-printer="${fdmEscape(id)}" ${review.materialConfirmed ? 'checked' : ''} ${locked ? 'disabled' : ''} /> I checked that the loaded ${fdmEscape(recipe?.material || 'material')} and ${review.mode === 'multi_colour' ? 'every filament assignment' : 'selected colour'} match ${variant ? `the ordered ${fdmEscape(variant.variantTitle || variant.sourceSku || 'variant')}` : 'this request'}.</label>
+    <button type="button" data-fdm-review-save="${fdmEscape(id)}" ${!fdmReviewCanSave(review) || locked ? 'disabled' : ''}>${saving ? 'Saving review…' : review.reviewId ? 'Recipe and colour confirmed' : 'Confirm recipe and colour'}</button>
+    ${review.reviewId ? `<label class="fdm-next-review__check"><input type="checkbox" data-fdm-review-field="bedClear" data-fdm-review-printer="${fdmEscape(id)}" ${review.bedClear ? 'checked' : ''} /> I removed the previous parts and checked the bed is clear.</label><p class="fdm-next-review__ready">Ready for final Clear &amp; Next: ${fdmEscape(target.sku || target.title)}${variant ? ` · ${fdmEscape(variant.variantTitle || variant.sourceSku || 'Selected variant')}` : ''} · ${fdmEscape(recipe?.title)} · ${review.mode === 'multi_colour' ? `${fdmEscape(inspection?.filamentCount)} checked file filament mappings` : `${fdmEscape(review.colour)} ${fdmEscape(recipe?.material)}`} · ${fdmEscape(recipe?.quantityPerPlate)} parts.</p>` : ''}
+    ${review.error ? `<p class="fdm-printers-status" data-type="error" role="status">${fdmEscape(review.error)}</p>` : ''}</section>`;
+}
+
+async function fdmLoadNextReview(printerId) {
+  const id = String(printerId);
+  if (fdmMode() !== 'dashboard' || fdmPrinterUi.reviewLoads.has(id) || fdmPrinterUi.reviewSaves.has(id)) return;
+  fdmPrinterUi.reviewLoads.add(id); fdmRenderPrinters();
+  try {
+    const result = await fdmReadResponse(await fetch(`/api/fdm/printers/${encodeURIComponent(id)}/next-review`, {
+      headers: { Accept: 'application/json' }, cache: 'no-store',
+    }));
+    if (!result.review || String(result.review.printerId) !== id) throw new Error('The next request review was incomplete.');
+    fdmPrinterUi.reviews.set(id, { data: result.review, variantKey: '', recipeId: '', mode: '', filamentRouting: {}, filamentSlotKey: '', colour: '', colourHex: '',
+      filamentSlotVerified: false, singleColourPlateConfirmed: false, materialConfirmed: false,
+      bedClear: false, reviewId: null, stale: false, error: '' });
+  } catch (error) {
+    fdmPrinterUi.reviews.set(id, { error: error.message, bedClear: false });
+  } finally { fdmPrinterUi.reviewLoads.delete(id); fdmRenderPrinters(); }
+}
+
+function fdmChangeReview(printerId, field, value) {
+  const id = String(printerId), review = fdmPrinterUi.reviews.get(id) || {};
+  if (fdmPrinterUi.reviewSaves.has(id) || fdmPrinterUi.reviewInspections.has(id)) return;
+  if (field === 'bedClear') review.bedClear = value === true;
+  else {
+    const routeIndex = /^filamentRoute:(\d+)$/.exec(field)?.[1];
+    if (review.reviewId || !routeIndex && !['mode', 'variantKey', 'recipeId', 'filamentSlotKey', 'filamentSlotVerified', 'singleColourPlateConfirmed', 'materialConfirmed'].includes(field)) return;
+    if (routeIndex) {
+      const chosen = fdmReviewFeeds(review).find(entry => fdmFeedKey(entry) === String(value));
+      review.filamentRouting ||= {}; review.filamentRouting[routeIndex] = chosen ? fdmFeedKey(chosen) : '';
+    }
+    else if (field === 'filamentSlotKey') {
+      const chosen = fdmReviewFeeds(review).find(entry => fdmFeedKey(entry) === String(value));
+      review.filamentSlotKey = chosen ? fdmFeedKey(chosen) : '';
+      review.colour = chosen ? fdmFeedColourName(review, chosen) : ''; review.colourHex = chosen?.colourHex || '';
+    } else review[field] = ['materialConfirmed', 'filamentSlotVerified', 'singleColourPlateConfirmed'].includes(field) ? value === true : String(value).trim();
+    if (field === 'variantKey') { review.recipeId = ''; review.filamentSlotKey = ''; review.colour = ''; review.colourHex = ''; }
+    if (['variantKey', 'recipeId'].includes(field)) review.mode = '';
+    if (['variantKey', 'recipeId', 'mode'].includes(field)) { review.filamentSlotKey = ''; review.filamentRouting = {}; review.colour = ''; review.colourHex = ''; }
+    if (routeIndex || ['variantKey', 'recipeId', 'mode', 'filamentSlotKey'].includes(field)) {
+      review.materialConfirmed = false; review.filamentSlotVerified = false; review.singleColourPlateConfirmed = false;
+    }
+    review.bedClear = false; review.error = '';
+  }
+  fdmPrinterUi.reviews.set(id, review); fdmRenderPrinters();
+}
+
+async function fdmSaveNextReview(printerId) {
+  const id = String(printerId), review = fdmPrinterUi.reviews.get(id), recipe = fdmSelectedReviewRecipe(review);
+  const feed = fdmSelectedReviewFeed(review);
+  if (fdmMode() !== 'dashboard' || !fdmReviewCanSave(review) || fdmPrinterUi.reviewSaves.has(id) || fdmPrinterUi.reviewInspections.has(id) || review.reviewId) return;
+  fdmPrinterUi.reviewSaves.add(id); review.error = ''; fdmRenderPrinters();
+  try {
+    const result = await fdmReadResponse(await fetch(`/api/fdm/printers/${encodeURIComponent(id)}/next-review`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ expectedCycle: review.data.cycleId, expectedFingerprint: review.data.fingerprint,
+        queueItemId: review.data.target.queueItemId, componentKey: review.data.target.componentKey,
+        ...(review.variantKey ? { variantKey: review.variantKey } : {}),
+        recipeId: recipe.id, mode: review.mode, quantity: Number(recipe.quantityPerPlate), filamentSlotVerified: true, materialConfirmed: true,
+        ...(review.mode === 'multi_colour' ? { filamentRouting: fdmReviewFilamentRouting(review) }
+          : { colour: review.colour, colourHex: review.colourHex, filamentSlot: { amsId: feed.amsId, slotId: feed.slotId }, singleColourPlateConfirmed: true }) }),
+    }));
+    if (!result.review?.id) throw new Error('The server did not return a saved review. No print was requested.');
+    review.reviewId = result.review.id; review.bedClear = false;
+  } catch (error) { review.error = error.message; review.reviewId = null; review.bedClear = false; review.stale = error.status === 409; }
+  finally { fdmPrinterUi.reviewSaves.delete(id); fdmRenderPrinters(); }
+}
+
+function fdmConfigureNextRecipe(printerId) {
+  const id = String(printerId), review = fdmPrinterUi.reviews.get(id), recipe = fdmSelectedReviewRecipe(review);
+  if (review?.data?.target) fdmOpenRecipe(recipe || {}, recipe ? null : review.data.target, id);
+}
+
+async function fdmInspectReviewRecipe(printerId) {
+  const id = String(printerId), review = fdmPrinterUi.reviews.get(id), recipe = fdmSelectedReviewRecipe(review);
+  if (fdmMode() !== 'dashboard' || !recipe?.id || review?.reviewId || fdmPrinterUi.reviewInspections.has(id) || fdmPrinterUi.reviewSaves.has(id)) return;
+  fdmPrinterUi.reviewInspections.add(id); review.error = ''; fdmRenderPrinters();
+  try {
+    const result = await fdmReadResponse(await fetch(`/api/fdm/recipes/${encodeURIComponent(recipe.id)}/inspect`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: '{}',
+    }));
+    if (!fdmReviewInspection({ inspection: result.inspection })) throw new Error('The file did not return complete filament definitions. No print was requested.');
+    await fdmLoadNextReview(id);
+    fdmSetMessage('fdmPrintersStatus', 'File filaments read. Review the recipe and its AMS assignments. No print was started.', 'success');
+  } catch (error) { review.error = error.message; }
+  finally { fdmPrinterUi.reviewInspections.delete(id); fdmRenderPrinters(); }
+}
+
+function fdmRenderPrinters({ background = false } = {}) {
   const container = fdmElement('fdmPrinterCards');
   if (!container) return;
   // Keep the iPad's number keyboard and typed value while an operator counts
   // a failed plate. Telemetry still refreshes; every tap rechecks live state.
   const editing = document.activeElement;
+  if (background && String(editing?.tagName || '').toUpperCase() === 'SELECT'
+    && editing.dataset?.fdmReviewField && container.contains?.(editing)) return;
   if (editing?.dataset?.fdmGoodQuantity && container.contains?.(editing)) {
     const printer = fdmPrinterUi.printers.find(entry => String(entry.id) === editing.dataset.fdmGoodQuantity);
     if (printer?.activeRun?.state === 'failed' && String(printer.cycleId) === editing.dataset.fdmCycle
@@ -145,6 +397,11 @@ function fdmRenderPrinters() {
     const progressLabel = `${hasProgress ? `${Math.round(progress)}%` : 'Progress unavailable'}${Number.isFinite(remaining) && remaining > 0 ? ` · about ${Math.ceil(remaining / 60)} min remaining` : ''}`;
     const next = printer.nextJob || printer.nextRun;
     const id = String(printer.id);
+    const review = fdmPrinterUi.reviews.get(id);
+    const canClearOnly = ['finished', 'failed'].includes(run?.state);
+    const reviewReady = Boolean((receipt ? receipt.reviewId : review?.reviewId) && review?.bedClear && !review.stale && !canClearOnly);
+    const dispatchReason = !control.enabled ? control.reason : canClearOnly ? 'Clear the finished plate first, then review the next request.' : !reviewReady
+      ? 'Review the next request, choose its recipe and colour, then confirm the bed is clear.' : control.reason;
     const owner = String(printer.status?.controllerOwner || '').trim();
     const controllerLabel = printer.status?.controllerAvailable === false
       ? owner ? `Controlled by ${owner} · unavailable to this queue` : 'Printer control unavailable'
@@ -157,7 +414,7 @@ function fdmRenderPrinters() {
       ${controllerLabel ? `<p class="fdm-printer-model" data-fdm-controller-status>${fdmEscape(controllerLabel)}</p>` : ''}
       <dl><dt>Current job</dt><dd>${fdmEscape(run ? fdmRunTitle(run) : printer.status?.jobKey || 'No active job')}</dd>${dashboard ? `<dt>Next job</dt><dd>${fdmEscape(next ? fdmRunTitle(next) : 'Next eligible job is selected when you press Clear & Next.')}</dd>` : ''}</dl>
       ${state === 'printing' || state === 'paused' ? `<progress class="fdm-printer-progress" max="100" ${hasProgress ? `value="${progress}"` : ''} aria-label="${fdmEscape(printer.name || printer.model)} print progress"></progress><p class="fdm-printer-progress-text">${fdmEscape(progressLabel)}</p>` : ''}
-      ${dashboard ? `<div class="fdm-printer-action">${partial}<button type="button" data-fdm-clear-next="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}" ${control.enabled ? '' : 'disabled'}>${control.label}</button><p class="fdm-printer-block">${fdmEscape(control.reason)}</p><p class="fdm-printer-request" data-type="${receipt?.phase === 'uncertain' || receipt?.phase === 'retry' ? 'error' : 'info'}" role="status">${fdmEscape(receipt?.phase === 'uncertain' || receipt?.phase === 'retry' ? receipt.message || '' : '')}</p></div>${reconcile}` : ''}
+      ${dashboard ? `${fdmRenderNextReview(printer)}<div class="fdm-printer-action">${partial}${canClearOnly ? `<label class="fdm-next-review__check"><input type="checkbox" data-fdm-review-field="bedClear" data-fdm-review-printer="${fdmEscape(id)}" ${review?.bedClear ? 'checked' : ''} /> I removed the finished parts and checked the bed is clear.</label><button type="button" data-fdm-clear-finished="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}" ${control.enabled && review?.bedClear && (!receipt || receipt.clearOnly) ? '' : 'disabled'}>${receipt?.clearOnly ? 'RETRY CLEAR FINISHED PLATE' : 'Clear finished plate'}</button><p class="fdm-printer-block">Records the parts from this plate. No next print starts.</p>` : ''}<button type="button" data-fdm-clear-next="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}" ${control.enabled && reviewReady ? '' : 'disabled'}>${control.label}</button><p class="fdm-printer-block">${fdmEscape(dispatchReason)}</p><p class="fdm-printer-request" data-type="${receipt?.phase === 'uncertain' || receipt?.phase === 'retry' ? 'error' : 'info'}" role="status">${fdmEscape(receipt?.phase === 'uncertain' || receipt?.phase === 'retry' ? receipt.message || '' : '')}</p></div>${reconcile}` : ''}
     </article>`;
   }).join('');
 }
@@ -200,12 +457,25 @@ async function fdmRefreshPrinters() {
     fdmPrinterUi.runs = Array.isArray(data.runs) ? data.runs : [];
     fdmPrinterUi.unconfiguredItems = Array.isArray(data.unconfiguredItems) ? data.unconfiguredItems : [];
     fdmPrinterUi.bridges = Array.isArray(data.bridges) ? data.bridges : [];
+    for (const [id, review] of fdmPrinterUi.reviews) {
+      const printer = fdmPrinterUi.printers.find(entry => String(entry.id) === id);
+      if (review.data && (!printer || String(printer.cycleId) !== String(review.data.cycleId))) {
+        review.stale = true; review.bedClear = false; review.reviewId = null;
+      }
+      if (review.data?.filamentFeeds && Array.isArray(printer?.status?.filamentFeeds)) {
+        review.data.filamentFeeds = review.data.filamentFeeds.map(feed => {
+          const current = printer.status.filamentFeeds.find(entry => entry.amsId === feed.amsId && entry.slotId === feed.slotId);
+          return current?.verified === true && current.material === feed.material && current.colourHex === feed.colourHex
+            ? { ...feed, verified: true, observedAt: current.observedAt } : { ...feed, verified: false };
+        });
+      }
+    }
     if (fdmElement('fdmBridgeList')) fdmElement('fdmBridgeList').innerHTML = fdmPrinterUi.bridges.filter(bridge => !bridge.revokedAt)
       .map(bridge => `<option value="${fdmEscape(bridge.id)}">${fdmEscape(bridge.name || bridge.id)}</option>`).join('');
     fdmPrinterUi.error = '';
     fdmSetMessage('fdmPrintersUpdated', `Last checked ${new Date().toLocaleTimeString('en-GB')}`);
     fdmSetMessage('fdmPrintersStatus', fdmMode() === 'dashboard'
-      ? 'Status updates automatically. A new print is requested only when you press Clear & Next.'
+      ? 'Review the next request and choose its recipe and colour. Only the final Clear & Next requests a print.'
       : 'Open the printer dashboard to clear a finished plate and request the next job.');
     fdmRenderRecipes();
   } catch (error) {
@@ -214,7 +484,7 @@ async function fdmRefreshPrinters() {
   } finally {
     fdmPrinterUi.refreshBusy = false;
     if (refresh) refresh.disabled = false;
-    fdmRenderPrinters();
+    fdmRenderPrinters({ background: true });
   }
 }
 
@@ -236,6 +506,11 @@ async function fdmClearAndNext(printerId, expectedCycle) {
   if (!control.enabled) { fdmSetMessage('fdmPrintersStatus', control.reason, 'error'); return; }
   const key = fdmCycleKey(printer);
   let receipt = fdmPrinterUi.receipts.get(key);
+  const review = fdmPrinterUi.reviews.get(String(printer.id));
+  if (!(receipt ? receipt.reviewId : review?.reviewId) || review?.bedClear !== true || review.stale
+    || ['finished', 'failed'].includes(printer.activeRun?.state)) {
+    fdmSetMessage('fdmPrintersStatus', 'Choose and confirm the recipe and colour, then confirm the printer bed is clear. No print was requested.', 'error'); return;
+  }
   if (!receipt) {
     const rawGood = String(fdmGoodQuantityValue(printer)).trim();
     let goodQuantity;
@@ -254,7 +529,9 @@ async function fdmClearAndNext(printerId, expectedCycle) {
       fdmSetMessage('fdmPrintersStatus', 'This browser cannot create a safe request receipt. Use a current browser over HTTPS.', 'error'); return;
     }
     receipt = { printerId: String(printer.id), cycleId: String(printer.cycleId), idempotencyKey: window.crypto.randomUUID(),
-      phase: 'pending', ...(goodQuantity != null ? { goodQuantity } : {}) };
+      phase: 'pending', reviewId: review.reviewId,
+      reviewLabel: `${review.data?.target?.sku || review.data?.target?.title || 'Print job'}${fdmSelectedReviewVariant(review) ? ` · ${fdmSelectedReviewVariant(review).variantTitle || 'Selected variant'}` : ''} · ${fdmSelectedReviewRecipe(review)?.title || 'Selected recipe'} · ${review.mode === 'multi_colour' ? 'Checked multi-colour file routing' : `${review.colour} · AMS/slot ${review.filamentSlotKey || 'recipe routing'}`} · ${fdmSelectedReviewRecipe(review)?.quantityPerPlate || ''} parts`.slice(0, 500),
+      ...(goodQuantity != null ? { goodQuantity } : {}) };
     fdmPrinterUi.receipts.set(key, receipt);
   }
   receipt.phase = 'pending'; receipt.message = '';
@@ -267,6 +544,7 @@ async function fdmClearAndNext(printerId, expectedCycle) {
     const data = await fdmReadResponse(await fetch(`/api/fdm/printers/${encodeURIComponent(printer.id)}/clear-next`, {
       method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify({ expectedCycle: receipt.cycleId, idempotencyKey: receipt.idempotencyKey,
+        reviewId: receipt.reviewId, bedClear: true,
         ...(receipt.goodQuantity != null ? { goodQuantity: receipt.goodQuantity } : {}) }),
     }));
     receipt.phase = 'accepted'; receipt.requestId = data.requestId || null;
@@ -274,6 +552,11 @@ async function fdmClearAndNext(printerId, expectedCycle) {
     if (data.printer?.id === printer.id) fdmPrinterUi.printers = fdmPrinterUi.printers.map(entry => entry.id === printer.id ? data.printer : entry);
     fdmSetMessage('fdmPrintersStatus', receipt.message, 'success');
   } catch (error) {
+    if (error.data?.code === 'FDM_REVIEW_STALE' && !error.data?.requestId && !error.data?.command) {
+      fdmPrinterUi.receipts.delete(key); review.reviewId = null; review.stale = true;
+      review.error = `${error.message} Reload the next request and choose its recipe and colour again.`;
+      fdmSetMessage('fdmPrintersStatus', review.error, 'error'); return;
+    }
     receipt.phase = error.data?.requestId || error.data?.command ? 'accepted'
       : Number(error.status) >= 400 && Number(error.status) < 500 ? 'retry' : 'uncertain';
     receipt.requestId = error.data?.requestId || receipt.requestId || null;
@@ -281,8 +564,49 @@ async function fdmClearAndNext(printerId, expectedCycle) {
       ? `The result was not confirmed: ${error.message} Retry uses the same request.` : error.message;
     fdmSetMessage('fdmPrintersStatus', receipt.message, 'error');
   } finally {
-    fdmSaveReceipts(); fdmPrinterUi.busyPrinters.delete(String(printer.id)); fdmRenderPrinters();
+    review.bedClear = false; fdmSaveReceipts(); fdmPrinterUi.busyPrinters.delete(String(printer.id)); fdmRenderPrinters();
   }
+}
+
+async function fdmClearFinishedPlate(printerId, expectedCycle) {
+  const id = String(printerId), printer = fdmPrinterUi.printers.find(entry => String(entry.id) === id);
+  if (fdmMode() !== 'dashboard' || !printer || String(printer.cycleId) !== String(expectedCycle)
+    || !['finished', 'failed'].includes(printer.activeRun?.state) || !fdmPrinterControl(printer).enabled) return;
+  const review = fdmPrinterUi.reviews.get(id);
+  if (review?.bedClear !== true) { fdmSetMessage('fdmPrintersStatus', 'Check that the finished parts are removed and the bed is clear.', 'error'); return; }
+  const key = fdmCycleKey(printer); let receipt = fdmPrinterUi.receipts.get(key);
+  if (receipt && !receipt.clearOnly) return;
+  if (!receipt) {
+    const raw = String(fdmGoodQuantityValue(printer)).trim(), goodQuantity = raw ? Number(raw) : null;
+    const planned = Number(printer.activeRun?.quantity ?? printer.activeRun?.recipe?.quantityPerPlate);
+    if (printer.activeRun.state === 'failed' && (!/^\d+$/.test(raw) || !Number.isSafeInteger(goodQuantity)
+      || goodQuantity < 0 || !Number.isFinite(planned) || goodQuantity > planned)) {
+      fdmSetMessage('fdmPrintersStatus', 'Enter the exact whole number of good parts recovered, including zero.', 'error'); return;
+    }
+    if (typeof window.crypto?.randomUUID !== 'function') return;
+    receipt = { printerId: id, cycleId: String(printer.cycleId), idempotencyKey: window.crypto.randomUUID(),
+      phase: 'pending', clearOnly: true, reviewLabel: 'Clear the finished plate only. No next print starts.',
+      ...(printer.activeRun.state === 'failed' ? { goodQuantity } : {}) };
+    fdmPrinterUi.receipts.set(key, receipt);
+  }
+  receipt.phase = 'pending'; receipt.message = '';
+  if (!fdmSaveReceipts()) { receipt.phase = 'retry'; receipt.message = 'The browser could not save this clearance receipt. No request was sent.'; fdmRenderPrinters(); return; }
+  fdmPrinterUi.busyPrinters.add(id); fdmRenderPrinters();
+  try {
+    const result = await fdmReadResponse(await fetch(`/api/fdm/printers/${encodeURIComponent(id)}/clear-finished`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ expectedCycle: receipt.cycleId, idempotencyKey: receipt.idempotencyKey, bedClear: true,
+        ...(receipt.goodQuantity != null ? { goodQuantity: receipt.goodQuantity } : {}) }),
+    }));
+    receipt.phase = 'accepted'; receipt.requestId = result.requestId || null;
+    receipt.message = 'Finished plate recorded. No next print was started. Reload the next request to review it.';
+    if (result.printer) fdmPrinterUi.printers = fdmPrinterUi.printers.map(entry => String(entry.id) === id ? result.printer : entry);
+    fdmPrinterUi.reviews.delete(id); fdmSetMessage('fdmPrintersStatus', receipt.message, 'success');
+  } catch (error) {
+    receipt.phase = error.data?.requestId ? 'accepted' : Number(error.status) >= 400 && Number(error.status) < 500 ? 'retry' : 'uncertain';
+    receipt.message = `The clearance result was not confirmed: ${error.message} Retry keeps the same clearance request.`;
+    fdmSetMessage('fdmPrintersStatus', receipt.message, 'error');
+  } finally { if (review) review.bedClear = false; fdmSaveReceipts(); fdmPrinterUi.busyPrinters.delete(id); fdmRenderPrinters(); }
 }
 
 async function fdmReconcilePrinter(printerId, runId, resolution) {
@@ -318,8 +642,10 @@ const fdmRecipeFields = {
   filamentProfile: 'fdmRecipeFilament', plateIndex: 'fdmRecipePlate',
 };
 
-function fdmOpenRecipe(recipe = {}, item = null) {
+function fdmOpenRecipe(recipe = {}, item = null, reviewPrinterId = null) {
   if (fdmPrinterUi.recipeBusy || !fdmElement('fdmRecipeForm')) return;
+  fdmPrinterUi.recipeReviewPrinter = reviewPrinterId == null ? null : String(reviewPrinterId);
+  const reviewTarget = reviewPrinterId == null ? null : fdmPrinterUi.reviews.get(String(reviewPrinterId))?.data?.target;
   const custom = item && (item.sourceType === 'custom' || (!item.sku && (item.queueItemId || item.id)));
   const values = item ? { sku: custom ? '' : item.sku || '', title: item.title || item.sku || item.customFileName || '',
     ...(custom ? { queueItemId: item.queueItemId || item.id } : {}),
@@ -341,8 +667,11 @@ function fdmOpenRecipe(recipe = {}, item = null) {
   fdmElement('fdmRecipeEnabled').checked = values.enabled !== false;
   for (const checkbox of document.querySelectorAll('[name="fdmRecipeModel"]')) checkbox.checked = (values.compatibleModels || []).includes(checkbox.value);
   fdmRenderRouting();
-  fdmElement('fdmRecipeTarget').hidden = !values.queueItemId;
-  fdmElement('fdmRecipeTarget').textContent = values.queueItemId ? `Uploaded file job: ${values.title || values.sourceFileName || values.queueItemId}` : '';
+  fdmElement('fdmRecipeTarget').hidden = !values.queueItemId && !reviewTarget;
+  fdmElement('fdmRecipeTarget').textContent = reviewTarget
+    ? `Next request: ${reviewTarget.sku || reviewTarget.title || 'Uploaded part'} · ${reviewTarget.remaining} parts still needed`
+    : values.queueItemId ? `Uploaded file job: ${values.title || values.sourceFileName || values.queueItemId}` : '';
+  if (fdmElement('fdmRecipeRequestSources')) fdmElement('fdmRecipeRequestSources').innerHTML = reviewTarget ? fdmReviewSources(reviewTarget) : '';
   fdmElement('fdmRecipeEditorTitle').textContent = recipe.id ? 'Edit print recipe' : 'Set up a print recipe';
   fdmElement('fdmRecipeEditor').open = true;
   fdmSetMessage('fdmRecipeStatus', '');
@@ -364,11 +693,15 @@ function fdmRoutingPayload(models) {
   if (!models.includes('H2D')) return fdmPrinterUi.editingMappings;
   const rows = fdmPrinterUi.routingRows;
   const integer = (value, maximum) => /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) <= maximum;
-  if (!rows.length || rows.length > 16 || rows.some(row => !integer(row.extruder, 1) || !integer(row.ams, 255) || !integer(row.tray, 255))) {
-    throw new Error('For H2D, enter an explicit extruder, AMS and tray ID for every filament in the prepared file.');
+  if (!rows.length || rows.length > 16 || rows.some(row => !integer(row.extruder, 1))) {
+    throw new Error('For H2D, enter an explicit physical extruder for every filament in the prepared file.');
+  }
+  const savedSlots = rows.some(row => row.ams !== '' || row.tray !== '');
+  if (savedSlots && rows.some(row => !integer(row.ams, 255) || !integer(row.tray, 255))) {
+    throw new Error('Complete every previous AMS and tray default, or leave all of them blank. Current slots are chosen during print review.');
   }
   return { extruderMapping: rows.map(row => Number(row.extruder)),
-    filamentSlots: rows.map(row => ({ amsId: Number(row.ams), slotId: Number(row.tray) })) };
+    ...(savedSlots ? { filamentSlots: rows.map(row => ({ amsId: Number(row.ams), slotId: Number(row.tray) })) } : {}) };
 }
 
 function fdmRecipePayload() {
@@ -407,7 +740,8 @@ async function fdmSaveRecipe(event) {
     await fdmReadResponse(await fetch('/api/fdm/recipes', { method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(payload) }));
     await fdmRefreshPrinters();
-    fdmSetMessage('fdmRecipeStatus', 'Recipe saved. Printing still waits for an operator to press Clear & Next.', 'success');
+    if (fdmPrinterUi.recipeReviewPrinter) await fdmLoadNextReview(fdmPrinterUi.recipeReviewPrinter);
+    fdmSetMessage('fdmRecipeStatus', `Recipe saved.${fdmPrinterUi.recipeReviewPrinter ? ' Return to the next request and choose its recipe and colour.' : ''} Printing still waits for an operator to press Clear & Next.`, 'success');
   } catch (error) { fdmSetMessage('fdmRecipeStatus', error.message, 'error'); }
   finally {
     fdmPrinterUi.recipeBusy = false; fdmElement('fdmRecipeSave').disabled = false;
@@ -519,6 +853,19 @@ function fdmInitializePrinters() {
   fdmReadReceipts();
   fdmElement('fdmPrintersRefresh')?.addEventListener('click', () => fdmRefreshPrinters());
   fdmElement('fdmPrinterCards').addEventListener('click', event => {
+    const inspect = event.target.closest('[data-fdm-review-inspect]');
+    if (inspect && !inspect.disabled) { fdmInspectReviewRecipe(inspect.dataset.fdmReviewInspect); return; }
+    const clearFinished = event.target.closest('[data-fdm-clear-finished]');
+    if (clearFinished && !clearFinished.disabled) { fdmClearFinishedPlate(clearFinished.dataset.fdmClearFinished, clearFinished.dataset.fdmCycle); return; }
+    const reviewOpen = event.target.closest('[data-fdm-review-open]');
+    if (reviewOpen && !reviewOpen.disabled) { fdmLoadNextReview(reviewOpen.dataset.fdmReviewOpen); return; }
+    const reviewSave = event.target.closest('[data-fdm-review-save]');
+    if (reviewSave && !reviewSave.disabled) { fdmSaveNextReview(reviewSave.dataset.fdmReviewSave); return; }
+    const recipeSetup = event.target.closest('[data-fdm-review-recipe]');
+    if (recipeSetup && !recipeSetup.disabled) {
+      fdmConfigureNextRecipe(recipeSetup.dataset.fdmReviewRecipe);
+      return;
+    }
     const reconcile = event.target.closest('[data-fdm-reconcile]');
     if (reconcile && !reconcile.disabled) {
       fdmReconcilePrinter(reconcile.dataset.fdmPrinterId, reconcile.dataset.fdmRun, reconcile.dataset.fdmReconcile);
@@ -541,6 +888,11 @@ function fdmInitializePrinters() {
     if (!input) return;
     const printer = fdmPrinterUi.printers.find(entry => String(entry.id) === input.dataset.fdmGoodQuantity);
     if (printer && String(printer.cycleId) === input.dataset.fdmCycle) fdmPrinterUi.goodQuantities.set(fdmCycleKey(printer), input.value);
+  });
+  fdmElement('fdmPrinterCards').addEventListener('change', event => {
+    const input = event.target.closest('[data-fdm-review-field]');
+    if (input) fdmChangeReview(input.dataset.fdmReviewPrinter, input.dataset.fdmReviewField,
+      input.type === 'checkbox' ? input.checked : input.value);
   });
   fdmElement('fdmPrinterCards').addEventListener('focusout', event => {
     if (event.target.closest('[data-fdm-good-quantity]')) window.setTimeout(fdmRenderPrinters, 0);

@@ -48,10 +48,26 @@ function fixture(t) {
   const report = (state = 'idle', extra = {}, printerId = 'p1') => {
     timestamp++;
     return store.reportFdmPrinter({ shop, printerId, status: { state, observedAt: new Date(timestamp).toISOString(),
-      nozzleMm: .4, material: 'PLA', ...extra } });
+      nozzleMm: .4, material: 'PLA', colourHex: '#000000', ...extra } });
   };
-  const clear = (extra = {}, printerId = 'p1') => store.requestFdmClearAndNext({ shop, printerId,
-    expectedCycle: getPrinter(printerId).cycleId, idempotencyKey: `click-${++sequence}`, userId: 'Operator', ...extra });
+  const review = (extra = {}, printerId = 'p1') => {
+    const preview = store.getFdmNextJobReview({ shop, printerId });
+    return store.saveFdmNextJobReview({ shop, printerId, expectedCycle: preview.cycleId, expectedFingerprint: preview.fingerprint,
+      queueItemId: preview.target?.queueItemId, componentKey: preview.target?.componentKey,
+      recipeId: preview.recipes[0]?.id, colour: 'Black', colourHex: '#000000',
+      quantity: preview.recipes[0]?.quantityPerPlate, variantKey: preview.target?.variantChoices[0]?.key,
+      materialConfirmed: true, userId: 'Operator', ...extra });
+  };
+  const clear = (extra = {}, printerId = 'p1') => {
+    // Tests of order-linked scheduling model the operator's explicit review.
+    // Independent stock/prototype legacy paths remain exercised separately.
+    const preview = store.getFdmNextJobReview({ shop, printerId });
+    const linked = preview.target?.requestSources.some(source => source.active !== false && source.orderId);
+    const selected = linked && extra.reviewId === undefined && extra.clearOnly !== true
+      ? { reviewId: review({}, printerId).id, bedClear: true } : {};
+    return store.requestFdmClearAndNext({ shop, printerId,
+      expectedCycle: getPrinter(printerId).cycleId, idempotencyKey: `click-${++sequence}`, userId: 'Operator', ...selected, ...extra });
+  };
   const claim = (workerId = 'worker-1', bridgeId = 'bridge-1') => store.claimFdmCommand({ shop, bridgeId, workerId });
   const mark = (command, status, extra = {}) => store.markFdmCommand({ shop, id: command.id,
     workerId: command.workerId, status, ...extra });
@@ -59,7 +75,7 @@ function fixture(t) {
     mark(command, 'sent'); report('printing', { jobKey: command.jobKey }, printerId);
     return report(outcome, { jobKey: command.jobKey }, printerId);
   };
-  return { db, store, options, card, printer, recipe, report, clear, claim, mark, complete, dashboard, getPrinter,
+  return { db, store, options, card, printer, recipe, report, clear, review, claim, mark, complete, dashboard, getPrinter,
     bridge: (id = 'bridge-1', name = 'Workshop') => store.createFdmBridge({ shop, id, name }),
     row: id => db.prepare('SELECT * FROM print_queue_items WHERE id=?').get(id),
     progress: id => store.getFdmProgress({ shop, id }),
@@ -213,14 +229,17 @@ test('request priority uses the order age rather than when its queue allocation 
   f.report('idle'); assert.equal(f.clear().run.allocations[0].queueItemId, older);
 });
 
-test('matching native plates allocate actual order requests before unrelated stock and credit them first', t => {
+test('reviewed order plates require a matching quantity and cannot piggyback unrelated same-SKU stock', t => {
   const f = fixture(t); f.printer(); f.recipe('triple', { quantityPerPlate: 3 });
   const stock = f.card('A', 50), order = f.card('A', 1);
   f.setSources(order, [{ type: 'unpicked', quantity: 1 }]); f.report('idle');
+  assert.throws(() => f.clear(), { code: 'FDM_REVIEW_QUANTITY' });
+  f.recipe('triple', { quantityPerPlate: 1 });
   const first = f.clear();
-  assert.deepEqual(first.run.allocations.map(row => [row.queueItemId, row.quantity]), [[order, 1], [stock, 2]]);
-  f.complete(f.claim()); f.clear({ goodQuantity: 1 });
+  assert.deepEqual(first.run.allocations.map(row => [row.queueItemId, row.quantity]), [[order, 1]]);
+  f.complete(f.claim()); f.clear({ goodQuantity: 1, clearOnly: true, bedClear: true });
   assert.equal(f.progress(order).good, 1); assert.equal(f.progress(stock).good, 0);
+  assert.equal(f.progress(stock).reserved, 0);
 });
 
 test('completed goods from another order do not erase a new same-SKU request priority', t => {
@@ -823,4 +842,267 @@ test('manual rework credits and Complete stage are committed atomically', t => {
   assert.equal(f.progress(id).good, 2); assert.equal(f.progress(id).manualReworkCompletionAllowed, true);
   assert.equal(f.row(id).stageKey, 'needs_printed');
   assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM fdm_manual_rework_completions').get().n, 0);
+});
+
+test('next-job review is read-only and exposes the priority target and variant context even before printer or recipe setup', t => {
+  const f = fixture(t); f.printer('p1', { enabled: false }); const id = f.card('A', 3);
+  f.setSources(id, [{ variants: [{ variantTitle: 'Red', quantity: 3, context: 'part' }] }]);
+  const preview = f.store.getFdmNextJobReview({ shop, printerId: 'p1' });
+  assert.equal(preview.target.queueItemId, id);
+  assert.equal(preview.target.remaining, 3);
+  assert.equal(preview.target.requestSources[0].variants[0].variantTitle, 'Red');
+  assert.deepEqual(preview.recipes, []); assert.deepEqual(preview.colours, []);
+  assert.match(preview.printerBlockReason, /disabled/);
+  for (const table of ['fdm_next_job_reviews', 'fdm_runs', 'fdm_commands']) assert.equal(f.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n, 0);
+});
+
+test('order-linked work cannot use the legacy black default without an explicit recipe and colour review', t => {
+  const f = fixture(t); f.printer(); f.recipe(); const id = f.card(); f.setSources(id, [{}]); f.report('idle');
+  assert.throws(() => f.clear({ reviewId: null }), { code: 'FDM_REVIEW_REQUIRED' });
+  assert.throws(() => f.review({ materialConfirmed: false }), { code: 'FDM_REVIEW_CONFIRMATION_REQUIRED' });
+  assert.throws(() => f.review({ colour: 'Red', colourHex: '#FF0000' }), { code: 'FDM_REVIEW_COLOUR' });
+  assert.throws(() => f.review({ colour: '' }), { code: 'FDM_INVALID' });
+  assert.equal(f.dashboard().runs.length, 0);
+  const reviewed = f.review();
+  assert.throws(() => f.clear({ reviewId: reviewed.id, bedClear: false }), { code: 'FDM_REVIEW_CONFIRMATION_REQUIRED' });
+  assert.equal(f.clear({ reviewId: reviewed.id, bedClear: true }).run.recipe.colourHex, '#000000');
+});
+
+test('review choices persist, remain scoped to printer/shop/cycle and produce one immutable single-colour allocation', t => {
+  const f = fixture(t); f.printer(); f.printer('p2'); f.recipe();
+  const first = f.card('A', 4), otherColour = f.card('A', 4);
+  f.setSources(first, [{ variants: [{ variantTitle: 'Black', quantity: 4, context: 'part' }] }]);
+  f.setSources(otherColour, [{ variants: [{ variantTitle: 'Red', quantity: 4, context: 'part' }] }]);
+  f.report('idle'); f.report('idle', {}, 'p2');
+  const reviewed = f.review();
+  const restarted = createFdmDispatchStore(f.db, f.options);
+  assert.throws(() => restarted.requestFdmClearAndNext({ shop, printerId: 'p2', expectedCycle: f.getPrinter('p2').cycleId,
+    idempotencyKey: 'wrong-printer', userId: 'Operator', reviewId: reviewed.id, bedClear: true }), { code: 'FDM_REVIEW_STALE' });
+  const request = restarted.requestFdmClearAndNext({ shop, printerId: 'p1', expectedCycle: reviewed.cycleId,
+    idempotencyKey: 'reviewed-start', userId: 'Operator', reviewId: reviewed.id, bedClear: true });
+  assert.deepEqual(request.run.allocations.map(row => [row.queueItemId, row.quantity]), [[first, 2]]);
+  assert.equal(request.run.recipe.reviewId, reviewed.id);
+  assert.equal(request.run.recipe.colour, 'Black');
+  assert.equal(f.progress(otherColour).reserved, 0);
+  const repeated = restarted.requestFdmClearAndNext({ shop, printerId: 'p1', expectedCycle: reviewed.cycleId,
+    idempotencyKey: 'reviewed-start', userId: 'Operator', reviewId: reviewed.id, bedClear: true });
+  assert.equal(repeated.replayed, true); assert.equal(repeated.run.id, request.run.id);
+  assert.equal(f.db.prepare('SELECT runId FROM fdm_next_job_reviews WHERE id=?').get(reviewed.id).runId, request.run.id);
+});
+
+test('queue, recipe, source variant or loaded-colour changes invalidate an already reviewed job', t => {
+  for (const change of [
+    f => f.db.prepare('UPDATE print_queue_items SET quantity=quantity+1').run(),
+    f => f.recipe('recipe-a', { quantityPerPlate: 1 }),
+    (f, id) => f.setSources(id, [{ variants: [{ variantTitle: 'Tan', quantity: 4 }] }]),
+    f => f.report('idle', { colourHex: '#FF0000' }),
+  ]) {
+    const f = fixture(t); f.printer(); f.recipe(); const id = f.card(); f.setSources(id, [{}]); f.report('idle');
+    const reviewed = f.review(); change(f, id);
+    assert.throws(() => f.clear({ reviewId: reviewed.id, bedClear: true }), { code: 'FDM_REVIEW_STALE' });
+    assert.equal(f.dashboard().runs.length, 0);
+  }
+});
+
+test('wrong or missing fresh filament colour blocks a reviewed command immediately before native start', t => {
+  const f = fixture(t); f.bridge(); f.printer(); f.recipe(); const id = f.card(); f.setSources(id, [{}]); f.report('idle');
+  f.clear(); const command = f.claim();
+  for (const status of [{ colourHex: '#FF0000' }, { colourHex: undefined }]) {
+    f.report('idle', status);
+    assert.throws(() => f.store.validateFdmCommandForStart({ shop, bridgeId: 'bridge-1', id: command.id, workerId: 'worker-1' }), /material or nozzle/);
+  }
+  f.report('idle', { colourHex: '#161616FF' });
+  assert.equal(f.store.validateFdmCommandForStart({ shop, bridgeId: 'bridge-1', id: command.id, workerId: 'worker-1' }).canStart, true);
+});
+
+test('explicit recipe feed mappings require that exact observed feed and cannot borrow another slot’s colour', t => {
+  const f = fixture(t); f.printer(); f.recipe('recipe-a', { filamentSlots: [{ amsId: 0, slotId: 2 }] }); f.card();
+  f.report('idle', { filamentFeeds: [{ amsId: 0, slotId: 1, material: 'PLA', colourHex: '#000000' }] });
+  assert.throws(() => f.review(), { code: 'FDM_REVIEW_COLOUR' });
+  f.report('idle', { filamentFeeds: [{ amsId: 0, slotId: 2, material: 'PLA', colourHex: '#161616FF' }] });
+  const reviewed = f.review(); assert.equal(reviewed.colourHex, '#000000');
+  f.report('idle', { filamentFeeds: [{ amsId: 0, slotId: 2, material: 'PLA', colourHex: '#FF0000' }] });
+  assert.throws(() => f.clear({ reviewId: reviewed.id, bedClear: true }), { code: 'FDM_REVIEW_STALE' });
+});
+
+test('clear-only credits the final finished plate, rotates its cycle and never starts a newly arrived next request', t => {
+  const f = fixture(t); f.printer(); f.recipe(); const id = f.card('A', 2); f.setSources(id, [{}]); f.report('idle');
+  f.clear(); f.complete(f.claim());
+  const before = f.getPrinter().cycleId;
+  const emptyPreview = f.store.getFdmNextJobReview({ shop, printerId: 'p1' });
+  assert.equal(emptyPreview.target, null); assert.equal(emptyPreview.canClearOnly, true);
+  const waiting = f.card('A', 2); f.setSources(waiting, [{}]);
+  const cleared = f.clear({ clearOnly: true, bedClear: true });
+  assert.equal(cleared.run, null); assert.equal(cleared.command, null); assert.equal(cleared.clearedOnly, true);
+  assert.notEqual(cleared.printer.cycleId, before);
+  assert.equal(f.progress(id).good, 2); assert.equal(f.progress(waiting).reserved, 0);
+  assert.equal(f.dashboard().runs.length, 1);
+});
+
+test('failed-print clear-only requires recovered-good quantity and refreshes the remaining colour review afterwards', t => {
+  const f = fixture(t); f.printer(); f.recipe(); const id = f.card('A', 2); f.setSources(id, [{}]); f.report('idle');
+  f.clear(); f.complete(f.claim(), 'failed');
+  assert.throws(() => f.clear({ clearOnly: true, bedClear: true }), { code: 'FDM_GOOD_QUANTITY_REQUIRED' });
+  const cleared = f.clear({ clearOnly: true, bedClear: true, goodQuantity: 0 });
+  assert.equal(cleared.run, null); assert.equal(f.progress(id).remaining, 2);
+  const preview = f.store.getFdmNextJobReview({ shop, printerId: 'p1' });
+  assert.equal(preview.target.remaining, 2); assert.equal(preview.target.colourProgress[0].good, 0);
+  assert.equal(preview.target.colourProgress[0].reserved, 0);
+});
+
+test('same-SKU same-quantity variant changes are rejected both before claim and at final native start validation', t => {
+  for (const beforeClaim of [true, false]) {
+    const f = fixture(t); f.bridge(); f.printer(); f.recipe(); const id = f.card('A', 2);
+    f.setSources(id, [{ variants: [{ variantId: 'colour', variantTitle: 'Black', quantity: 2, context: 'part' }] }]);
+    f.report('idle'); f.clear();
+    const command = beforeClaim ? null : f.claim();
+    f.setSources(id, [{ variants: [{ variantId: 'colour', variantTitle: 'Green', quantity: 2, context: 'part' }] }]);
+    if (beforeClaim) {
+      assert.equal(f.claim(), null);
+      assert.match(f.dashboard().runs[0].error, /variants changed/);
+    } else {
+      assert.throws(() => f.store.validateFdmCommandForStart({ shop, bridgeId: 'bridge-1', id: command.id, workerId: 'worker-1' }), /variants changed/);
+    }
+  }
+});
+
+test('native reservation or request-priority changes do not invalidate the frozen order variant context', t => {
+  const f = fixture(t); f.bridge(); f.printer(); f.recipe(); const id = f.card('A', 4);
+  const variants = [{ variantId: 'black', variantTitle: 'Black', quantity: 4, context: 'part' }];
+  f.setSources(id, [{ type: 'unpicked', variants, priorityQuantity: 4 }]); f.report('idle'); f.clear();
+  f.setSources(id, [{ type: 'awaiting', variants, priorityQuantity: 2 }]);
+  const command = f.claim(); assert.ok(command);
+  assert.equal(f.store.validateFdmCommandForStart({ shop, bridgeId: 'bridge-1', id: command.id, workerId: 'worker-1' }).canStart, true);
+});
+
+test('mixed variants require an explicit choice and cannot consume another colour’s quantity or repeat its reserved units', t => {
+  const f = fixture(t); f.printer(); f.printer('p2'); f.recipe('recipe-a', { quantityPerPlate: 9 }); const id = f.card('A', 9);
+  const variants = ['Green', 'Purple', 'Red'].map(name => ({ variantId: name, variantTitle: name, quantity: 3, context: 'parent', sourceSku: 'COLOURED-PARENT' }));
+  f.setSources(id, [{ orderId: 'colour-order', variants }]);
+  f.report('idle', { colourHex: '#800080' }); f.report('idle', { colourHex: '#800080' }, 'p2');
+  const preview = f.store.getFdmNextJobReview({ shop, printerId: 'p1' });
+  const purple = preview.target.variantChoices.find(choice => choice.variantTitle === 'Purple');
+  assert.equal(purple.required, 3); assert.equal(purple.remaining, 3);
+  assert.throws(() => f.review({ variantKey: null, colour: '#800080', colourHex: '#800080' }), { code: 'FDM_REVIEW_VARIANT' });
+  assert.throws(() => f.review({ variantKey: purple.key, colour: '#800080', colourHex: '#800080' }), { code: 'FDM_REVIEW_VARIANT' });
+  f.recipe('recipe-a', { quantityPerPlate: 3 });
+  const reviewed = f.review({ variantKey: purple.key, colour: '#800080', colourHex: '#800080' });
+  const queued = f.clear({ reviewId: reviewed.id, bedClear: true });
+  assert.equal(queued.run.recipe.selectedVariant.variantTitle, 'Purple');
+  assert.equal(queued.run.allocations[0].quantity, 3);
+  const next = f.store.getFdmNextJobReview({ shop, printerId: 'p2' });
+  assert.equal(next.target.variantChoices.find(choice => choice.key === purple.key).remaining, 0);
+  assert.equal(next.target.variantChoices.find(choice => choice.variantTitle === 'Green').remaining, 3);
+  assert.throws(() => f.review({ variantKey: purple.key, colour: '#800080', colourHex: '#800080' }, 'p2'), { code: 'FDM_REVIEW_VARIANT' });
+});
+
+test('variant reservations follow the same order across separate cards rather than resetting per print request', t => {
+  const f = fixture(t); f.printer(); f.printer('p2'); f.recipe('recipe-a', { quantityPerPlate: 3 });
+  const first = f.card('A', 3), second = f.card('A', 6);
+  const variants = ['Black', 'Red', 'Green'].map(name => ({ variantTitle: name, quantity: 3, context: 'part' }));
+  for (const id of [first, second]) f.setSources(id, [{ orderId: 'same-order', variants }]);
+  f.report('idle'); f.report('idle', {}, 'p2');
+  const key = f.store.getFdmNextJobReview({ shop, printerId: 'p1' }).target.variantChoices.find(choice => choice.variantTitle === 'Black').key;
+  const reviewed = f.review({ variantKey: key }); f.clear({ reviewId: reviewed.id, bedClear: true });
+  const next = f.store.getFdmNextJobReview({ shop, printerId: 'p2' });
+  assert.equal(next.target.queueItemId, second);
+  assert.equal(next.target.variantChoices.find(choice => choice.key === key).reserved, 3);
+  assert.equal(next.target.variantChoices.find(choice => choice.key === key).remaining, 0);
+  assert.throws(() => f.review({ variantKey: key }, 'p2'), { code: 'FDM_REVIEW_VARIANT' });
+});
+
+test('unattributed historical output blocks guessing which ordered variant remains to print', t => {
+  const f = fixture(t); f.printer(); f.recipe(); const id = f.card('A', 4); f.report('idle');
+  f.clear(); f.complete(f.claim()); f.clear({ clearOnly: true, bedClear: true });
+  f.setSources(id, [{ variants: [{ variantTitle: 'Black', quantity: 4, context: 'part' }] }]);
+  const preview = f.store.getFdmNextJobReview({ shop, printerId: 'p1' });
+  assert.match(preview.target.variantBlockReason, /no matching variant attribution/);
+  assert.throws(() => f.review(), { code: 'FDM_REVIEW_VARIANT' });
+});
+
+test('older saved reviews missing a request snapshot or required variant choice are rejected before creating a run', t => {
+  for (const missing of ['reviewedRequest', 'selectedVariant']) {
+    const f = fixture(t); f.printer(); f.recipe(); const id = f.card();
+    f.setSources(id, [{ variants: [{ variantTitle: 'Black', quantity: 4, context: 'part' }] }]); f.report('idle');
+    const reviewed = f.review();
+    const value = JSON.parse(f.db.prepare('SELECT reviewJson FROM fdm_next_job_reviews WHERE id=?').get(reviewed.id).reviewJson);
+    delete value.recipe[missing];
+    f.db.prepare('UPDATE fdm_next_job_reviews SET reviewJson=? WHERE id=?').run(JSON.stringify(value), reviewed.id);
+    assert.throws(() => f.clear({ reviewId: reviewed.id, bedClear: true }), { code: 'FDM_REVIEW_STALE' });
+    assert.equal(f.dashboard().runs.length, 0);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM fdm_commands').get().n, 0);
+  }
+});
+
+function filamentFixture(t) {
+  const f = fixture(t); f.printer(); const recipe = f.recipe(); const id = f.card();
+  const definitions = [{ filamentIndex: 1, material: 'PLA', colourHex: '#000000', used: true },
+    { filamentIndex: 2, material: 'PLA', colourHex: '#00AE42', used: true }];
+  const inspection = () => f.store.saveFdmRecipeInspection({ shop, recipeId: recipe.id, recipeRevision: recipe.revision,
+    sourceFileUrl: recipe.sourceFileUrl, plateIndex: recipe.plateIndex, sourceSha256: 'a'.repeat(64), filamentDefinitions: definitions });
+  const feeds = [{ amsId: 0, slotId: 0, material: 'PLA', colourHex: '#000000', verified: true,
+    observedAt: '2026-12-15T12:00:00.001Z' }, { amsId: 0, slotId: 1, material: 'PLA', colourHex: '#00AE42', verified: true,
+    observedAt: '2026-12-15T12:00:00.001Z' }];
+  f.report('idle', { filamentFeeds: feeds });
+  const single = { mode: 'single_colour', filamentSlot: { amsId: 0, slotId: 0 },
+    filamentSlotVerified: true, singleColourPlateConfirmed: true };
+  return { ...f, id, recipeValue: recipe, definitions, inspection, feeds, single };
+}
+
+test('explicit AMS review requires inspected file identity and separate physical-slot verification', t => {
+  const f = filamentFixture(t);
+  assert.throws(() => f.review(f.single), { code: 'FDM_INSPECTION_REQUIRED' });
+  f.inspection();
+  assert.throws(() => f.review({ ...f.single, filamentSlotVerified: false }), { code: 'FDM_FILAMENT_CONFIRMATION_REQUIRED' });
+  assert.throws(() => f.review({ ...f.single, singleColourPlateConfirmed: false }), { code: 'FDM_FILAMENT_CONFIRMATION_REQUIRED' });
+  const reviewed = f.review(f.single);
+  assert.equal(reviewed.recipe.sourceSha256, 'a'.repeat(64));
+  assert.deepEqual(reviewed.recipe.filamentSlots, [{ amsId: 0, slotId: 0 }, { amsId: 0, slotId: 0 }]);
+  assert.equal(f.dashboard().runs.length, 0, 'review and inspection never queue a print');
+});
+
+test('single-colour review can explicitly choose an alternate verified AMS slot and bind its actual colour', t => {
+  const f = filamentFixture(t); f.inspection();
+  f.setSources(f.id, [{ variants: [{ variantTitle: 'AIRTAC Green', quantity: 4, context: 'part' }] }]);
+  const preview = f.store.getFdmNextJobReview({ shop, printerId: 'p1' });
+  assert.deepEqual(preview.colourMatch.suggestedSlots, [{ amsId: 0, slotId: 1 }]);
+  const reviewed = f.review({ ...f.single, filamentSlot: { amsId: 0, slotId: 1 }, colour: '#00AE42', colourHex: '#00AE42' });
+  assert.ok(reviewed.recipe.filamentRouting.every(route => route.slotId === 1 && route.colourHex === '#00AE42'));
+  assert.equal(reviewed.recipe.selectedVariant.variantTitle, 'AIRTAC Green');
+  assert.throws(() => f.review({ ...f.single, filamentSlot: { amsId: 0, slotId: 1 } }), { code: 'FDM_FILAMENT_CHANGED' });
+});
+
+test('multicolour review preserves one explicit physical route for every file filament', t => {
+  const f = filamentFixture(t); f.inspection();
+  const routing = f.feeds.map((entry, index) => ({ ...entry, filamentIndex: index + 1 }));
+  assert.throws(() => f.review({ mode: 'multi_colour', filamentSlotVerified: true, filamentRouting: routing.slice(0, 1) }), { code: 'FDM_MAPPING_REQUIRED' });
+  const reviewed = f.review({ mode: 'multi_colour', filamentSlotVerified: true, filamentRouting: routing });
+  assert.equal(reviewed.recipe.colour, 'Multiple colours');
+  assert.equal(reviewed.recipe.colourHex, undefined);
+  assert.deepEqual(reviewed.recipe.filamentSlots, [{ amsId: 0, slotId: 0 }, { amsId: 0, slotId: 1 }]);
+  const queued = f.clear({ reviewId: reviewed.id, bedClear: true });
+  assert.deepEqual(queued.run.recipe.filamentRouting.map(route => route.colourHex), ['#000000', '#00AE42']);
+  f.report('idle', { filamentFeeds: f.feeds.map(feed => ({ ...feed, colourHex: '#FF0000' })) });
+  assert.equal(f.claim(), null, 'changed selected spool colour blocks the command before preparation');
+});
+
+test('stale feed evidence and stale recipe inspection cannot authorize a print', t => {
+  const f = filamentFixture(t); f.inspection(); f.advance(30001);
+  assert.throws(() => f.review(f.single), { code: 'FDM_FILAMENT_CHANGED' });
+  f.recipe('recipe-a', { sourceFileName: 'changed.3mf' });
+  assert.equal(f.dashboard().recipes[0].inspection, undefined);
+  assert.throws(() => f.inspection(), { code: 'FDM_INSPECTION_STALE' });
+});
+
+test('output attributed to one separate variant card does not block another colour for the same order', t => {
+  const f = fixture(t); f.printer(); f.recipe();
+  const green = f.card('A', 2), purple = f.card('A', 2);
+  f.setSources(green, [{ orderId: 'same-order', variants: [{ variantId: 'green', variantTitle: 'Green', quantity: 2, context: 'part' }] }]);
+  f.setSources(purple, [{ orderId: 'same-order', variants: [{ variantId: 'purple', variantTitle: 'Purple', quantity: 2, context: 'part' }] }]);
+  f.report('idle'); f.clear(); f.complete(f.claim()); f.clear({ clearOnly: true, bedClear: true });
+  const preview = f.store.getFdmNextJobReview({ shop, printerId: 'p1' });
+  assert.equal(preview.target.queueItemId, purple);
+  assert.equal(preview.target.variantBlockReason, null);
+  assert.equal(preview.target.variantChoices[0].remaining, 2);
+  assert.ok(f.review().id);
 });

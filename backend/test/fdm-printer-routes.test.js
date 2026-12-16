@@ -16,7 +16,7 @@ const recipe = extra => ({ id: 'recipe-a', sku: 'TEST-A', title: 'Test prepared 
   quantityPerPlate: 2, compatibleModels: ['X1C'], nozzleMm: .4, material: 'PLA Basic',
   processProfile: 'fixture-process', filamentProfile: 'fixture-filament', plateIndex: 1, enabled: true, ...extra });
 
-function fixture(t, { lookahead = null, refreshQueue } = {}) {
+function fixture(t, { lookahead = null, refreshQueue, inspectRecipe } = {}) {
   const db = new Database(':memory:'); t.after(() => db.close());
   db.exec(`CREATE TABLE print_queue_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,shop TEXT,queueKey TEXT DEFAULT 'fdm',sourceType TEXT DEFAULT 'catalog',
@@ -27,7 +27,7 @@ function fixture(t, { lookahead = null, refreshQueue } = {}) {
   let sequence = 0, clock = Date.parse('2026-12-15T12:00:00Z');
   const store = createFdmDispatchStore(db, { now: () => new Date(clock), createId: () => `fixture-${++sequence}` });
   const opened = [], authChecks = [], state = { openError: null, authError: null };
-  const router = createFdmPrinterRouter({ store, lookahead, refreshQueue,
+  const router = createFdmPrinterRouter({ store, lookahead, refreshQueue, inspectRecipe,
     resolveAuth(req, res, options) {
       authChecks.push({ method: req.method, requireUser: options.requireUser });
       if (state.authError) throw state.authError;
@@ -90,6 +90,111 @@ function fixture(t, { lookahead = null, refreshQueue } = {}) {
   }
   return { db, store, router, call, state, opened, authChecks, bridge, printer, report, card, setup };
 }
+
+const inspectedFile = () => ({ sourceSha256: 'a'.repeat(64), filamentCount: 1,
+  filamentDefinitions: [{ filamentIndex: 1, material: 'PLA', colourHex: '#161616', used: true }] });
+
+test('recipe inspection requires a same-origin employee and binds trusted recipe/file metadata to the authenticated shop', async t => {
+  const calls = [], f = fixture(t, { inspectRecipe: async input => { calls.push(input); return inspectedFile(); } });
+  f.store.saveFdmRecipe({ shop, ...recipe() }); f.store.saveFdmRecipe({ shop: otherShop, ...recipe({ id: 'foreign' }) });
+  f.card();
+  const route = '/api/fdm/recipes/:id/inspect', params = { id: 'recipe-a' };
+  assert.equal((await f.call('POST', route, { params, auth: null })).status, 401);
+  assert.equal((await f.call('POST', route, { params, auth: { shop } })).status, 401);
+  assert.equal((await f.call('POST', route, { params, headers: { origin: 'https://other.fixture' } })).status, 403);
+  assert.equal((await f.call('POST', route, { params: { id: 'foreign' } })).status, 404);
+  assert.equal(calls.length, 0);
+  const queues = f.db.prepare('SELECT * FROM print_queue_items').all();
+  const result = await f.call('POST', route, { params, body: { shop: otherShop, recipeId: 'foreign', fileId: 'forged', timeoutMs: 9999999 } });
+  assert.equal(result.status, 200); assert.equal(calls.length, 1);
+  assert.equal(calls[0].fileId, fileId); assert.equal(calls[0].recipe.id, 'recipe-a'); assert.equal(typeof calls[0].openFile, 'function');
+  assert.deepEqual(Object.keys(calls[0]).sort(), ['fileId', 'openFile', 'recipe']);
+  assert.equal(result.data.inspection.sourceSha256, 'a'.repeat(64));
+  assert.equal(result.data.inspection.filamentDefinitions[0].colourHex, '#000000');
+  assert.equal(f.db.prepare('SELECT shop FROM fdm_recipe_inspections').get().shop, shop);
+  assert.equal(f.store.getFdmDashboard({ shop }).recipes[0].inspection.id, result.data.inspection.id);
+  assert.deepEqual(f.db.prepare('SELECT * FROM print_queue_items').all(), queues);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM fdm_runs').get().n, 0);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM fdm_commands').get().n, 0);
+  assert.equal(f.opened.length, 0, 'the injected inspector never downloads or starts real hardware');
+});
+
+test('recipe inspection rejects stale revision, source URL and selected plate after an asynchronous file read', async t => {
+  for (const change of ['revision', 'sourceFileUrl', 'plateIndex']) {
+    let release, entered;
+    const ready = new Promise(resolve => { entered = resolve; }), waiting = new Promise(resolve => { release = resolve; });
+    const f = fixture(t, { inspectRecipe: async () => { entered(); await waiting; return inspectedFile(); } });
+    f.store.saveFdmRecipe({ shop, ...recipe() });
+    const pending = f.call('POST', '/api/fdm/recipes/:id/inspect', { params: { id: 'recipe-a' } });
+    await ready;
+    if (change === 'revision') f.store.saveFdmRecipe({ shop, ...recipe({ title: 'Changed prepared file' }) });
+    else {
+      const row = f.db.prepare('SELECT recipeJson FROM fdm_recipes WHERE shop=?').get(shop), value = JSON.parse(row.recipeJson);
+      value[change] = change === 'plateIndex' ? 2 : 'https://drive.google.com/file/d/changed-synthetic-file/view';
+      f.db.prepare('UPDATE fdm_recipes SET recipeJson=? WHERE shop=?').run(JSON.stringify(value), shop);
+    }
+    release();
+    const result = await pending;
+    assert.equal(result.status, 409); assert.equal(result.data.code, 'FDM_INSPECTION_STALE');
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM fdm_recipe_inspections').get().n, 0);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM fdm_commands').get().n, 0);
+  }
+});
+
+test('invalid or failed file inspection cannot persist trusted filament definitions or expose provider errors', async t => {
+  for (const inspectRecipe of [
+    async () => ({ ...inspectedFile(), sourceSha256: 'invalid-sha' }),
+    async () => ({ ...inspectedFile(), filamentDefinitions: [] }),
+    async () => { throw new Error('private-provider-token-123'); },
+  ]) {
+    const f = fixture(t, { inspectRecipe }); f.store.saveFdmRecipe({ shop, ...recipe() });
+    const result = await f.call('POST', '/api/fdm/recipes/:id/inspect', { params: { id: 'recipe-a' } });
+    assert.ok([422, 500].includes(result.status));
+    assert.doesNotMatch(JSON.stringify(result.data), /private-provider-token/);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM fdm_recipe_inspections').get().n, 0);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM fdm_runs').get().n, 0);
+  }
+});
+
+test('next-review routes are read-only on GET and require scoped employee confirmation before storing a choice', async t => {
+  const f = fixture(t); f.bridge(); f.printer(); const id = f.card(); f.store.saveFdmRecipe({ shop, ...recipe() });
+  f.report('printer-a', 'idle', { colourHex: '#161616FF' });
+  assert.equal((await f.call('GET', '/api/fdm/printers/:id/next-review', { auth: null, params: { id: 'printer-a' } })).status, 401);
+  const read = await f.call('GET', '/api/fdm/printers/:id/next-review', { params: { id: 'printer-a' } });
+  assert.equal(read.status, 200); assert.equal(read.data.review.target.queueItemId, id);
+  assert.deepEqual(read.data.review.colours, [{ name: 'Black', hex: '#000000' }]);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM fdm_next_job_reviews').get().n, 0);
+  const preview = read.data.review, body = { expectedCycle: preview.cycleId, expectedFingerprint: preview.fingerprint,
+    queueItemId: id, componentKey: 'root', recipeId: 'recipe-a', colour: 'Black', colourHex: '#000000', quantity: 2,
+    materialConfirmed: true, shop: otherShop, userId: 'Forged' };
+  assert.equal((await f.call('POST', '/api/fdm/printers/:id/next-review', { auth: { shop }, params: { id: 'printer-a' }, body })).status, 401);
+  assert.equal((await f.call('POST', '/api/fdm/printers/:id/next-review', { params: { id: 'printer-a' }, headers: { origin: 'https://other.fixture' }, body })).status, 403);
+  const saved = await f.call('POST', '/api/fdm/printers/:id/next-review', { params: { id: 'printer-a' }, body });
+  assert.equal(saved.status, 200); assert.equal(saved.data.review.reviewedBy, 'Operator A');
+  const record = f.db.prepare('SELECT shop FROM fdm_next_job_reviews').get(); assert.equal(record.shop, shop);
+  const refused = await f.call('POST', '/api/fdm/printers/:id/clear-next', { params: { id: 'printer-a' }, body: {
+    expectedCycle: preview.cycleId, idempotencyKey: 'review-fixture', reviewId: saved.data.review.id, bedClear: false } });
+  assert.equal(refused.status, 400);
+  const started = await f.call('POST', '/api/fdm/printers/:id/clear-next', { params: { id: 'printer-a' }, body: {
+    expectedCycle: preview.cycleId, idempotencyKey: 'review-fixture', reviewId: saved.data.review.id, bedClear: true } });
+  assert.equal(started.status, 200); assert.equal(started.data.run.recipe.colourHex, '#000000');
+  assert.deepEqual(started.data.run.allocations.map(entry => [entry.queueItemId, entry.quantity]), [[id, 2]]);
+});
+
+test('clear-finished route requires bed confirmation and credits output without creating the next print', async t => {
+  const f = fixture(t); await f.setup();
+  const command = f.store.claimFdmCommand({ shop, bridgeId: 'bridge-a', workerId: 'route-worker' });
+  f.store.markFdmCommand({ shop, id: command.id, workerId: 'route-worker', status: 'sent' });
+  f.report('printer-a', 'finished', { jobKey: command.runId });
+  const printer = f.store.getFdmDashboard({ shop }).printers[0];
+  const body = { expectedCycle: printer.cycleId, idempotencyKey: 'clear-only-route', bedClear: false };
+  const refused = await f.call('POST', '/api/fdm/printers/:id/clear-finished', { params: { id: 'printer-a' }, body });
+  assert.equal(refused.status, 400);
+  const cleared = await f.call('POST', '/api/fdm/printers/:id/clear-finished', { params: { id: 'printer-a' }, body: { ...body, bedClear: true } });
+  assert.equal(cleared.status, 200); assert.equal(cleared.data.clearedOnly, true);
+  assert.equal(cleared.data.run, null); assert.equal(cleared.data.command, null);
+  assert.equal(f.store.getFdmDashboard({ shop }).runs.length, 1);
+});
 
 async function httpFixture(t, options) {
   const f = fixture(t, options), app = express();

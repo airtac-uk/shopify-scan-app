@@ -8,26 +8,35 @@ const source = fs.readFileSync(path.join(__dirname, '../../frontend/public/js/fd
 const clone = value => JSON.parse(JSON.stringify(value));
 const timestamp = '2026-12-15T12:00:00.000Z';
 const printer = (overrides = {}) => ({ id: 'test-h2s', name: 'Test H2S', model: 'H2S', nozzleMm: .6,
-  material: 'PETG', bridgeId: 'test-bridge', enabled: true, cycleId: 'test-cycle-1',
+  material: 'PLA', bridgeId: 'test-bridge', enabled: true, cycleId: 'test-cycle-1',
   status: { state: 'finished', observedAt: timestamp, jobKey: 'test-run', progress: 100 },
-  activeRun: { id: 'test-run', state: 'finished', recipe: { title: 'Test prepared part', quantityPerPlate: 5 } },
+  activeRun: { id: 'test-run', state: 'cleared', recipe: { title: 'Test prepared part', quantityPerPlate: 5 } },
   canClearAndNext: true, blockReason: null, ...overrides });
 const recipe = (overrides = {}) => ({ id: 'recipe-1', sku: 'TEST-PART', title: 'Test prepared part',
   sourceFileUrl: 'https://drive.google.com/file/d/test-file/view', sourceFileName: 'test-part.3mf',
-  quantityPerPlate: 5, compatibleModels: ['H2S'], nozzleMm: .6, material: 'PETG',
+  quantityPerPlate: 5, compatibleModels: ['H2S'], nozzleMm: .6, material: 'PLA',
   processProfile: 'test-process', filamentProfile: 'test-filament', plateIndex: 1, enabled: true, ...overrides });
 
-function fixture({ mode = 'dashboard', storage = new Map(), printers = [printer()] } = {}) {
+const inspection = { id: 'inspection-1', sourceSha256: 'a'.repeat(64), filamentCount: 1,
+  filamentDefinitions: [{ filamentIndex: 1, material: 'PLA', colourHex: '#000000', used: true }] };
+const reviewRecipe = (overrides = {}) => recipe({ inspection: clone(inspection), ...overrides });
+const feed = (overrides = {}) => ({ amsId: 0, slotId: 0, material: 'PLA', colourHex: '#000000', name: 'Black',
+  verified: true, observedAt: timestamp, ...overrides });
+const preview = (overrides = {}) => ({ printerId: 'test-h2s', cycleId: 'test-cycle-1', fingerprint: 'test-fingerprint',
+  target: { queueItemId: 17, componentKey: 'root', sku: 'TEST-PART', title: 'Test part', remaining: 10, requestSources: [] },
+  recipes: [reviewRecipe()], filamentFeeds: [feed()], colours: [{ name: 'Black', hex: '#000000' }], printerBlockReason: null, canClearOnly: false, ...overrides });
+
+function fixture({ mode = 'dashboard', storage = new Map(), printers = [printer()], reviewReady = true } = {}) {
   const elements = new Map(), documentEvents = new Map(), timers = [], calls = [];
   const models = ['H2S', 'H2D', 'X1C'].map(value => ({ value, checked: false }));
   const state = { data: { success: true, printers: clone(printers), recipes: [], runs: [], unconfiguredItems: [] },
-    postHandler: null, getError: null, storageFails: false, uuids: 0, confirmed: true, prompts: [] };
+    postHandler: null, getError: null, storageFails: false, uuids: 0, confirmed: true, prompts: [], preview: preview(), previewError: null };
   const element = id => {
     if (mode === 'summary' && /^fdmRecipe|^fdmUnconfigured/.test(id)) return null;
     if (!elements.has(id)) elements.set(id, { id, textContent: '', innerHTML: '', value: '', checked: true,
       hidden: false, disabled: false, dataset: {}, style: {}, listeners: new Map(), attributes: {},
       addEventListener(type, callback) { this.listeners.set(type, callback); },
-      setAttribute(key, value) { this.attributes[key] = value; }, scrollIntoView() {} });
+      setAttribute(key, value) { this.attributes[key] = value; }, contains(node) { return Boolean(node); }, scrollIntoView() {} });
     return elements.get(id);
   };
   const response = (body, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => clone(body) });
@@ -46,17 +55,29 @@ function fixture({ mode = 'dashboard', storage = new Map(), printers = [printer(
       calls.push(call);
       if (call.method === 'GET') {
         if (state.getError) throw new Error(state.getError);
+        if (url.endsWith('/next-review')) {
+          if (state.previewError) throw new Error(state.previewError);
+          return response({ success: true, review: clone(state.preview) });
+        }
         return response(state.data);
       }
       if (state.postHandler) return state.postHandler(call, response);
+      if (url.endsWith('/next-review')) return response({ success: true, review: { id: 'saved-review', printerId: 'test-h2s', cycleId: 'test-cycle-1' } });
+      if (url.endsWith('/clear-finished')) {
+        state.data.printers[0] = { ...state.data.printers[0], cycleId: 'cleared-cycle', activeRun: null };
+        return response({ success: true, clearedOnly: true, run: null, printer: state.data.printers[0] });
+      }
       return response({ success: true, requestId: 'request-1', cycleId: 'test-cycle-1', command: { id: 'command-1' },
         run: { id: 'next-run' }, printer: state.data.printers[0], message: 'One compatible print was queued.' });
     },
   });
   vm.runInContext(source, context);
   const run = code => vm.runInContext(code, context);
+  const approveReview = () => run(`fdmPrinterUi.reviews.set("test-h2s", { data: ${JSON.stringify(state.preview)},
+    recipeId: "recipe-1",mode:"single_colour",filamentSlotKey:"0:0",filamentSlotVerified:true,singleColourPlateConfirmed:true,colour:"Black",colourHex:"#000000",materialConfirmed:true,bedClear:true,reviewId:"review-1",stale:false });`);
   return { state, calls, models, timers, documentEvents, element, storage, context, run,
-    async refresh() { await run('fdmRefreshPrinters()'); },
+    approveReview,
+    async refresh() { await run('fdmRefreshPrinters()'); if (reviewReady && !run('fdmPrinterUi.reviews.has("test-h2s")')) approveReview(); },
     fillRecipe(value = recipe()) {
       run(`fdmOpenRecipe(${JSON.stringify(value)});`);
       return value;
@@ -87,7 +108,8 @@ test('Clear & Next sends one explicit request bound to the displayed printer cyc
   assert.equal(f.calls.filter(call => call.method === 'POST').length, 1);
   const post = f.calls.find(call => call.method === 'POST');
   assert.equal(post.url, '/api/fdm/printers/test-h2s/clear-next');
-  assert.deepEqual(post.body, { expectedCycle: 'test-cycle-1', idempotencyKey: '00000000-0000-4000-8000-000000000001' });
+  assert.deepEqual(post.body, { expectedCycle: 'test-cycle-1', idempotencyKey: '00000000-0000-4000-8000-000000000001',
+    reviewId: 'review-1', bedClear: true });
   finish(); await first;
   assert.match(f.element('fdmPrinterCards').innerHTML, /REQUEST ACCEPTED/);
   await f.run('fdmClearAndNext("test-h2s", "test-cycle-1")');
@@ -100,13 +122,13 @@ test('a timeout survives reload and an explicit retry reuses the original key an
   const first = fixture({ printers: [failed] }); await first.refresh();
   first.run('fdmPrinterUi.goodQuantities.set(fdmCycleKey(fdmPrinterUi.printers[0]), "2");');
   first.state.postHandler = () => { throw new Error('Connection lost'); };
-  await first.run('fdmClearAndNext("test-h2s", "test-cycle-1")');
+  await first.run('fdmClearFinishedPlate("test-h2s", "test-cycle-1")');
   const original = first.calls.find(call => call.method === 'POST').body;
   const reloaded = fixture({ printers: [failed], storage: first.storage });
   reloaded.run('fdmReadReceipts()'); await reloaded.refresh();
   assert.equal(reloaded.calls.length, 1);
   reloaded.run('fdmPrinterUi.goodQuantities.set(fdmCycleKey(fdmPrinterUi.printers[0]), "3");');
-  await reloaded.run('fdmClearAndNext("test-h2s", "test-cycle-1")');
+  await reloaded.run('fdmClearFinishedPlate("test-h2s", "test-cycle-1")');
   assert.deepEqual(reloaded.calls.find(call => call.method === 'POST').body, original);
   assert.equal(original.goodQuantity, 2);
 });
@@ -122,6 +144,7 @@ test('accepted requests stay locked across reload until the next physical cycle,
   assert.equal(second.run('fdmPrinterControl(fdmPrinterUi.printers[0]).enabled'), true);
   await second.run('fdmClearAndNext("test-h2s", "test-cycle-1")');
   assert.ok(second.calls.every(call => call.method === 'GET')), 'a stale displayed button cannot clear a newer cycle';
+  second.approveReview();
   await second.run('fdmClearAndNext("test-h2s", "test-cycle-2")');
   assert.equal(second.calls.find(call => call.method === 'POST').body.expectedCycle, 'test-cycle-2');
 });
@@ -193,11 +216,11 @@ test('failed plates require an explicit whole good quantity including zero, boun
   assert.match(f.element('fdmPrinterCards').innerHTML, /enter 0 if none/);
   for (const value of ['', '-1', '1.5', '6', '1e0']) {
     f.run(`fdmPrinterUi.goodQuantities.set(fdmCycleKey(fdmPrinterUi.printers[0]), ${JSON.stringify(value)});`);
-    await f.run('fdmClearAndNext("test-h2s", "test-cycle-1")');
+    await f.run('fdmClearFinishedPlate("test-h2s", "test-cycle-1")');
     assert.ok(f.calls.every(call => call.method === 'GET'));
   }
   f.run('fdmPrinterUi.goodQuantities.set(fdmCycleKey(fdmPrinterUi.printers[0]), "0");');
-  await f.run('fdmClearAndNext("test-h2s", "test-cycle-1")');
+  await f.run('fdmClearFinishedPlate("test-h2s", "test-cycle-1")');
   assert.equal(f.calls.find(call => call.method === 'POST').body.goodQuantity, 0);
 });
 
@@ -287,7 +310,7 @@ test('H2D recipes cannot guess filament routing or save incomplete AMS and extru
   const f = fixture(); f.fillRecipe(recipe({ compatibleModels: ['H2D'] }));
   await f.run('fdmSaveRecipe()');
   assert.equal(f.calls.length, 0);
-  assert.match(f.element('fdmRecipeStatus').textContent, /explicit extruder, AMS and tray ID/);
+  assert.match(f.element('fdmRecipeStatus').textContent, /explicit physical extruder/);
   f.run('fdmPrinterUi.routingRows = [{extruder:"1",ams:"0",tray:"3"}]');
   await f.run('fdmSaveRecipe()');
   const post = f.calls.find(call => call.method === 'POST');
@@ -362,7 +385,7 @@ test('uncertain starts require explicit reconciliation and never automatically r
   assert.equal(f.calls.filter(call => call.method === 'POST').length, 1);
   assert.match(f.element('fdmPrintersStatus').textContent, /No next job was started/);
   f.state.postHandler = null;
-  await f.run('fdmClearAndNext("test-h2s", "confirmed-cycle")');
+  await f.run('fdmClearFinishedPlate("test-h2s", "confirmed-cycle")');
   assert.equal(f.calls.filter(call => call.method === 'POST').length, 2);
   assert.equal(f.calls.at(-1).body.goodQuantity, undefined,
     'the server keeps the exact reconciled good count rather than the UI replacing it with a full plate');
@@ -379,4 +402,312 @@ test('not-started reconciliation records zero explicitly and requires current id
   assert.deepEqual(f.calls.find(call => call.method === 'POST').body,
     { runId: 'uncertain-run', resolution: 'not_started', goodQuantity: 0 });
   assert.equal(f.calls.filter(call => call.method === 'POST').length, 1);
+});
+
+test('the next request and its full order variants are reviewable before printer setup, without starting or selecting defaults', async () => {
+  const f = fixture({ reviewReady: false, printers: [printer({ enabled: false })] });
+  f.state.preview = preview({ printerBlockReason: 'Enable this printer after setup.', target: {
+    queueItemId: 17, componentKey: 'root', sku: 'COLOURED-PART', title: 'Coloured part', remaining: 7,
+    requestSources: [{ type: 'unpicked', orderId: 'one', orderNumber: 'AT123', quantity: 9, variants: [
+      { variantTitle: 'Airtac Green', quantity: 3, context: 'part' },
+      { variantTitle: 'Purple', quantity: 3, context: 'parent', sourceSku: 'PARENT' },
+      { variantTitle: 'Default Title', quantity: 3 },
+    ] }], colourProgress: [{ colour: 'Red', colourHex: '#FF0000', good: 2, reserved: 0 }],
+  } });
+  await f.refresh(); await f.run('fdmLoadNextReview("test-h2s")');
+  const html = f.element('fdmPrinterCards').innerHTML;
+  assert.match(html, /COLOURED-PART/); assert.match(html, /AT123<\/strong> ×9/);
+  assert.match(html, /Order variants/); assert.match(html, /Airtac Green ×3/); assert.match(html, /Purple ×3 · From PARENT/);
+  assert.doesNotMatch(html, /Default Title/);
+  assert.match(html, /Red: 2 printed · 0 reserved/); assert.match(html, /Order variants show the full order/);
+  assert.match(html, /Choose a recipe…/); assert.match(html, /Choose how to print this file…/);
+  assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").recipeId'), '');
+  assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").colour'), '');
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+});
+
+test('missing recipe setup is tied to the reviewed next part and preserves its order context', async () => {
+  const f = fixture({ reviewReady: false }); f.state.preview.recipes = [];
+  f.state.preview.target.requestSources = [{ type: 'awaiting', orderId: 'one', orderNumber: 'AT123', quantity: 2 }];
+  await f.refresh(); await f.run('fdmLoadNextReview("test-h2s")'); f.run('fdmConfigureNextRecipe("test-h2s")');
+  assert.equal(f.element('fdmRecipeSku').value, 'TEST-PART');
+  assert.match(f.element('fdmRecipeTarget').textContent, /Next request: TEST-PART · 10 parts still needed/);
+  assert.match(f.element('fdmRecipeRequestSources').innerHTML, /AT123/);
+  assert.equal(f.element('fdmRecipeQuantity').value, '', 'queue demand is not assumed to be prepared plate quantity');
+  assert.match(f.element('fdmPrinterCards').innerHTML, /Set up recipe for this part/);
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+});
+
+test('recipe, verified colour and material must be chosen before saving, and a separate bed check gates the only print request', async () => {
+  const f = fixture({ reviewReady: false }); await f.refresh(); await f.run('fdmLoadNextReview("test-h2s")');
+  await f.run('fdmSaveNextReview("test-h2s"); fdmClearAndNext("test-h2s","test-cycle-1")');
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+  f.run('fdmChangeReview("test-h2s","recipeId","recipe-1"); fdmChangeReview("test-h2s","mode","single_colour")');
+  await f.run('fdmSaveNextReview("test-h2s")'); assert.ok(f.calls.every(call => call.method === 'GET'));
+  f.run('fdmChangeReview("test-h2s","filamentSlotKey","0:0")');
+  await f.run('fdmSaveNextReview("test-h2s")'); assert.ok(f.calls.every(call => call.method === 'GET'));
+  f.run('fdmChangeReview("test-h2s","filamentSlotVerified",true); fdmChangeReview("test-h2s","singleColourPlateConfirmed",true); fdmChangeReview("test-h2s","materialConfirmed",true)');
+  await f.run('fdmSaveNextReview("test-h2s")');
+  const saved = f.calls.find(call => call.method === 'POST');
+  assert.deepEqual(saved, { url: '/api/fdm/printers/test-h2s/next-review', method: 'POST', body: {
+    expectedCycle: 'test-cycle-1', expectedFingerprint: 'test-fingerprint', queueItemId: 17, componentKey: 'root',
+    recipeId: 'recipe-1', mode: 'single_colour', colour: 'Black', colourHex: '#000000', quantity: 5, materialConfirmed: true,
+    filamentSlot: { amsId: 0, slotId: 0 }, filamentSlotVerified: true, singleColourPlateConfirmed: true,
+  } });
+  await f.run('fdmClearAndNext("test-h2s","test-cycle-1")');
+  assert.equal(f.calls.filter(call => call.method === 'POST').length, 1);
+  f.run('fdmChangeReview("test-h2s","bedClear",true)');
+  await f.run('fdmClearAndNext("test-h2s","test-cycle-1")');
+  const started = f.calls.filter(call => call.method === 'POST').at(-1);
+  assert.equal(started.url, '/api/fdm/printers/test-h2s/clear-next');
+  assert.equal(started.body.reviewId, 'saved-review'); assert.equal(started.body.bedClear, true);
+});
+
+test('unknown loaded colour, an oversized plate or an empty queue prevents review confirmation', async () => {
+  for (const value of [preview({ filamentFeeds: [] }), preview({ target: { ...preview().target, remaining: 1 } }), preview({ target: null })]) {
+    const f = fixture({ reviewReady: false }); f.state.preview = value;
+    await f.refresh(); await f.run('fdmLoadNextReview("test-h2s")');
+    f.run('fdmChangeReview("test-h2s","recipeId","recipe-1"); fdmChangeReview("test-h2s","mode","single_colour"); fdmChangeReview("test-h2s","filamentSlotKey","0:0"); fdmChangeReview("test-h2s","filamentSlotVerified",true); fdmChangeReview("test-h2s","singleColourPlateConfirmed",true); fdmChangeReview("test-h2s","materialConfirmed",true)');
+    await f.run('fdmSaveNextReview("test-h2s"); fdmClearAndNext("test-h2s","test-cycle-1")');
+    assert.ok(f.calls.every(call => call.method === 'GET'));
+    assert.match(f.element('fdmPrinterCards').innerHTML, /Waiting for verified loaded PLA AMS slots|more parts than this request needs|No queued FDM request is available/);
+  }
+});
+
+test('a definitively stale rejected start clears its old receipt and allows a new review without reusing an unissued request', async () => {
+  const f = fixture(); await f.refresh();
+  f.state.postHandler = (_call, response) => response({ success: false, code: 'FDM_REVIEW_STALE', error: 'The next job changed.' }, 409);
+  await f.run('fdmClearAndNext("test-h2s","test-cycle-1")');
+  const rejectedKey = f.calls.find(call => call.method === 'POST').body.idempotencyKey;
+  assert.equal(f.run('fdmPrinterUi.receipts.size'), 0);
+  assert.match(f.element('fdmPrinterCards').innerHTML, /Reload the next request/);
+  f.state.postHandler = null; await f.run('fdmLoadNextReview("test-h2s")');
+  f.run('fdmChangeReview("test-h2s","recipeId","recipe-1"); fdmChangeReview("test-h2s","mode","single_colour"); fdmChangeReview("test-h2s","filamentSlotKey","0:0"); fdmChangeReview("test-h2s","filamentSlotVerified",true); fdmChangeReview("test-h2s","singleColourPlateConfirmed",true); fdmChangeReview("test-h2s","materialConfirmed",true)');
+  await f.run('fdmSaveNextReview("test-h2s")'); f.run('fdmChangeReview("test-h2s","bedClear",true)');
+  await f.run('fdmClearAndNext("test-h2s","test-cycle-1")');
+  const started = f.calls.filter(call => call.url.endsWith('/clear-next')).at(-1);
+  assert.notEqual(started.body.idempotencyKey, rejectedKey); assert.equal(started.body.reviewId, 'saved-review');
+});
+
+test('an uncertain start retains its reviewed job and original request across reload and requires a fresh bed check', async () => {
+  const first = fixture(); await first.refresh(); first.state.postHandler = () => { throw new Error('Connection lost'); };
+  await first.run('fdmClearAndNext("test-h2s","test-cycle-1")');
+  const original = first.calls.find(call => call.method === 'POST').body;
+  const second = fixture({ reviewReady: false, storage: first.storage }); second.run('fdmReadReceipts()'); await second.refresh();
+  await second.run('fdmClearAndNext("test-h2s","test-cycle-1")');
+  assert.ok(second.calls.every(call => call.method === 'GET'));
+  second.run('fdmChangeReview("test-h2s","bedClear",true)');
+  await second.run('fdmClearAndNext("test-h2s","test-cycle-1")');
+  assert.deepEqual(second.calls.find(call => call.method === 'POST').body, original);
+});
+
+test('the last finished plate can be cleared with no next request or recipe and never starts another job', async () => {
+  const f = fixture({ reviewReady: false, printers: [printer({ activeRun: { id: 'last-run', state: 'finished', recipe: recipe() } })] });
+  f.state.preview = preview({ target: null, recipes: [], canClearOnly: true });
+  await f.refresh(); await f.run('fdmLoadNextReview("test-h2s")');
+  await f.run('fdmClearFinishedPlate("test-h2s","test-cycle-1")'); assert.ok(f.calls.every(call => call.method === 'GET'));
+  f.run('fdmChangeReview("test-h2s","bedClear",true)');
+  await f.run('fdmClearFinishedPlate("test-h2s","test-cycle-1")');
+  assert.deepEqual(f.calls.filter(call => call.method === 'POST').map(call => call.url), ['/api/fdm/printers/test-h2s/clear-finished']);
+  assert.match(f.element('fdmPrintersStatus').textContent, /No next print was started/);
+  assert.equal(f.run('fdmPrinterUi.printers[0].activeRun'), null);
+});
+
+test('failed output must be recorded before confirming a next request and a changed cycle invalidates prior review', async () => {
+  const f = fixture({ reviewReady: false, printers: [printer({ status: { state: 'failed', observedAt: timestamp },
+    activeRun: { id: 'failed-run', state: 'failed', recipe: recipe() } })] });
+  f.state.preview.canClearOnly = true;
+  await f.refresh(); await f.run('fdmLoadNextReview("test-h2s")');
+  f.run('fdmChangeReview("test-h2s","recipeId","recipe-1"); fdmChangeReview("test-h2s","mode","single_colour"); fdmChangeReview("test-h2s","filamentSlotKey","0:0"); fdmChangeReview("test-h2s","filamentSlotVerified",true); fdmChangeReview("test-h2s","singleColourPlateConfirmed",true); fdmChangeReview("test-h2s","materialConfirmed",true)');
+  await f.run('fdmSaveNextReview("test-h2s")'); assert.ok(f.calls.every(call => call.method === 'GET'));
+  f.run('fdmChangeReview("test-h2s","bedClear",true); fdmPrinterUi.goodQuantities.set(fdmCycleKey(fdmPrinterUi.printers[0]),"0")');
+  await f.run('fdmClearFinishedPlate("test-h2s","test-cycle-1")');
+  assert.equal(f.calls.find(call => call.method === 'POST').body.goodQuantity, 0);
+  assert.doesNotMatch(f.calls.map(call => call.url).join(' '), /clear-next/);
+  const other = fixture(); await other.refresh(); other.state.data.printers[0].cycleId = 'changed-cycle'; await other.refresh();
+  assert.equal(other.run('fdmPrinterUi.reviews.get("test-h2s").stale'), true);
+  assert.equal(other.run('fdmPrinterUi.reviews.get("test-h2s").bedClear'), false);
+  await other.run('fdmClearAndNext("test-h2s","changed-cycle")'); assert.ok(other.calls.every(call => call.method === 'GET'));
+});
+
+test('an ordered variant must be explicitly chosen and a nine-part plate cannot consume its three-part colour requirement', async () => {
+  const choices = ['Green', 'Purple', 'Red'].map(name => ({ key: name.toLowerCase(), orderId: 'one', orderNumber: 'AT123',
+    variantTitle: name, required: 3, good: 0, reserved: 0, remaining: 3 }));
+  const f = fixture({ reviewReady: false });
+  f.state.preview = preview({ recipes: [reviewRecipe({ quantityPerPlate: 9 })], filamentFeeds: [feed({ name: '#800080', colourHex: '#800080' })],
+    target: { ...preview().target, remaining: 9, variantChoices: choices } });
+  await f.refresh(); await f.run('fdmLoadNextReview("test-h2s")');
+  let html = f.element('fdmPrinterCards').innerHTML;
+  assert.match(html, /Choose an ordered variant…/); assert.match(html, /AT123 · Purple · 3 still needed/);
+  assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").variantKey'), '');
+  f.run('fdmChangeReview("test-h2s","recipeId","recipe-1"); fdmChangeReview("test-h2s","mode","single_colour"); fdmChangeReview("test-h2s","filamentSlotKey","0:0"); fdmChangeReview("test-h2s","filamentSlotVerified",true); fdmChangeReview("test-h2s","singleColourPlateConfirmed",true); fdmChangeReview("test-h2s","materialConfirmed",true)');
+  await f.run('fdmSaveNextReview("test-h2s")'); assert.ok(f.calls.every(call => call.method === 'GET'));
+  f.run('fdmChangeReview("test-h2s","variantKey","purple")');
+  assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").recipeId'), '');
+  assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").colour'), '');
+  f.run('fdmChangeReview("test-h2s","recipeId","recipe-1"); fdmChangeReview("test-h2s","mode","single_colour"); fdmChangeReview("test-h2s","filamentSlotKey","0:0"); fdmChangeReview("test-h2s","filamentSlotVerified",true); fdmChangeReview("test-h2s","singleColourPlateConfirmed",true); fdmChangeReview("test-h2s","materialConfirmed",true)');
+  await f.run('fdmSaveNextReview("test-h2s")'); assert.ok(f.calls.every(call => call.method === 'GET'));
+  html = f.element('fdmPrinterCards').innerHTML;
+  assert.match(html, /more parts than the selected variant still needs/);
+  f.state.preview.recipes[0].quantityPerPlate = 3; await f.run('fdmLoadNextReview("test-h2s")');
+  f.run('fdmChangeReview("test-h2s","variantKey","purple"); fdmChangeReview("test-h2s","recipeId","recipe-1"); fdmChangeReview("test-h2s","mode","single_colour"); fdmChangeReview("test-h2s","filamentSlotKey","0:0"); fdmChangeReview("test-h2s","filamentSlotVerified",true); fdmChangeReview("test-h2s","singleColourPlateConfirmed",true); fdmChangeReview("test-h2s","materialConfirmed",true)');
+  await f.run('fdmSaveNextReview("test-h2s")');
+  const saved = f.calls.find(call => call.method === 'POST');
+  assert.equal(saved.body.variantKey, 'purple'); assert.equal(saved.body.quantity, 3); assert.equal(saved.body.colourHex, '#800080');
+  assert.match(f.element('fdmPrinterCards').innerHTML, /Ready for final Clear &amp; Next: TEST-PART · Purple/);
+});
+
+test('variant progress caps the remaining plate and unassigned historical output blocks further review', async () => {
+  const selected = { key: 'purple', orderNumber: 'AT123', variantTitle: 'Purple', context: 'parent', sourceSku: 'PARENT',
+    required: 3, good: 1, reserved: 1, remaining: 1 };
+  const f = fixture({ reviewReady: false });
+  f.state.preview = preview({ recipes: [reviewRecipe({ quantityPerPlate: 1 })], target: { ...preview().target,
+    variantChoices: [selected], variantBlockReason: 'Earlier output has no recorded variant. Check it before printing more.' } });
+  await f.refresh(); await f.run('fdmLoadNextReview("test-h2s")');
+  f.run('fdmChangeReview("test-h2s","variantKey","purple"); fdmChangeReview("test-h2s","recipeId","recipe-1"); fdmChangeReview("test-h2s","mode","single_colour"); fdmChangeReview("test-h2s","filamentSlotKey","0:0"); fdmChangeReview("test-h2s","filamentSlotVerified",true); fdmChangeReview("test-h2s","singleColourPlateConfirmed",true); fdmChangeReview("test-h2s","materialConfirmed",true)');
+  await f.run('fdmSaveNextReview("test-h2s")'); assert.ok(f.calls.every(call => call.method === 'GET'));
+  const html = f.element('fdmPrinterCards').innerHTML;
+  assert.match(html, /Purple: 3 ordered · 1 printed · 1 reserved · 1 still needed · From PARENT/);
+  assert.match(html, /Earlier output has no recorded variant/);
+  f.state.preview.target.variantBlockReason = null; await f.run('fdmLoadNextReview("test-h2s")');
+  f.run('fdmChangeReview("test-h2s","variantKey","purple"); fdmChangeReview("test-h2s","recipeId","recipe-1"); fdmChangeReview("test-h2s","mode","single_colour"); fdmChangeReview("test-h2s","filamentSlotKey","0:0"); fdmChangeReview("test-h2s","filamentSlotVerified",true); fdmChangeReview("test-h2s","singleColourPlateConfirmed",true); fdmChangeReview("test-h2s","materialConfirmed",true)');
+  await f.run('fdmSaveNextReview("test-h2s")'); assert.equal(f.calls.find(call => call.method === 'POST').body.quantity, 1);
+  f.run('fdmChangeReview("test-h2s","variantKey","red")');
+  assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").variantKey'), 'purple', 'a saved review cannot silently change its ordered variant');
+});
+
+test('background status refresh keeps the native review menu open while explicit selection still updates the card', async () => {
+  const f = fixture({ reviewReady: false }); await f.refresh(); await f.run('fdmLoadNextReview("test-h2s")');
+  const original = f.element('fdmPrinterCards').innerHTML;
+  f.run('document.activeElement = { tagName:"SELECT", dataset:{ fdmReviewField:"recipeId" } }');
+  f.state.data.printers[0].name = 'Fresh status name'; await f.refresh();
+  assert.equal(f.element('fdmPrinterCards').innerHTML, original);
+  assert.equal(f.run('fdmPrinterUi.printers[0].name'), 'Fresh status name', 'telemetry updates despite preserving the menu');
+  f.run('fdmChangeReview("test-h2s","recipeId","recipe-1"); fdmChangeReview("test-h2s","mode","single_colour")');
+  assert.match(f.element('fdmPrinterCards').innerHTML, /Fresh status name/);
+  assert.match(f.element('fdmPrinterCards').innerHTML, /value="recipe-1" selected/);
+});
+
+test('matching AMS slots are suggested but never selected or verified, and stale or non-PLA feeds cannot be used', async () => {
+  const f = fixture({ reviewReady: false });
+  f.state.preview.filamentFeeds = [feed(), feed({ slotId: 2, name: 'Purple', colourHex: '#800080' }),
+    feed({ slotId: 3, verified: false }), feed({ slotId: 4, material: 'PETG' }),
+    feed({ slotId: 5, observedAt: '2026-12-15T11:59:00Z' })];
+  f.state.preview.colourMatch = { requestedColour: 'Purple', suggestedSlots: [{ amsId: 0, slotId: 2 }], message: 'Suggested Purple match: check AMS 0 slot 2.' };
+  await f.refresh(); await f.run('fdmLoadNextReview("test-h2s")');
+  f.run('fdmChangeReview("test-h2s","recipeId","recipe-1"); fdmChangeReview("test-h2s","mode","single_colour")');
+  const html = f.element('fdmPrinterCards').innerHTML;
+  assert.match(html, /value="0:2"[^>]*>AMS 1 · Slot 3 · Purple · PLA · Suggested colour match/);
+  assert.doesNotMatch(html, /value="0:[345]"/);
+  assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").filamentSlotKey'), '');
+  assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").filamentSlotVerified'), false);
+  f.run('fdmChangeReview("test-h2s","filamentSlotKey","0:2"); fdmChangeReview("test-h2s","materialConfirmed",true)');
+  await f.run('fdmSaveNextReview("test-h2s")'); assert.ok(f.calls.every(call => call.method === 'GET'));
+  f.run('fdmChangeReview("test-h2s","filamentSlotVerified",true)');
+  await f.run('fdmSaveNextReview("test-h2s")'); assert.ok(f.calls.every(call => call.method === 'GET'));
+  f.run('fdmChangeReview("test-h2s","singleColourPlateConfirmed",true)'); await f.run('fdmSaveNextReview("test-h2s")');
+  const body = f.calls.find(call => call.method === 'POST').body;
+  assert.deepEqual(body.filamentSlot, { amsId: 0, slotId: 2 }); assert.equal(body.colour, '#800080'); assert.equal(body.colourHex, '#800080');
+  assert.equal(body.filamentSlotVerified, true); assert.equal(body.singleColourPlateConfirmed, true);
+});
+
+test('multi-colour review preserves every declared file filament and requires an explicit checked route for each', async () => {
+  const f = fixture({ reviewReady: false });
+  const definitions = [{ filamentIndex: 1, material: 'PLA', colourHex: '#000000', used: true },
+    { filamentIndex: 2, material: 'PLA', colourHex: '#800080', used: true }];
+  f.state.preview.recipes = [reviewRecipe({ inspection: { ...inspection, filamentCount: 2, filamentDefinitions: definitions },
+    filamentSuggestions: [{ filamentIndex: 2, suggestedSlots: [{ amsId: 0, slotId: 2 }], message: 'Purple file filament: verify slot 2.' }] })];
+  f.state.preview.filamentFeeds = [feed(), feed({ slotId: 2, name: 'Purple', colourHex: '#800080' })];
+  await f.refresh(); await f.run('fdmLoadNextReview("test-h2s")');
+  f.run('fdmChangeReview("test-h2s","recipeId","recipe-1"); fdmChangeReview("test-h2s","mode","multi_colour")');
+  let html = f.element('fdmPrinterCards').innerHTML;
+  assert.match(html, /Preserve the file’s filament assignments/);
+  assert.match(html, /data-fdm-review-field="filamentRoute:1"/); assert.match(html, /data-fdm-review-field="filamentRoute:2"/);
+  assert.match(html, /File filament 1 · PLA · #000000/); assert.match(html, /File filament 2 · PLA · #800080/);
+  assert.doesNotMatch(html, /File filament 3/);
+  assert.match(html, /Suggestions do not select or verify a slot/);
+  assert.equal(f.run('Object.keys(fdmPrinterUi.reviews.get("test-h2s").filamentRouting).length'), 0);
+  f.run('fdmChangeReview("test-h2s","filamentRoute:1","0:0"); fdmChangeReview("test-h2s","filamentSlotVerified",true); fdmChangeReview("test-h2s","materialConfirmed",true)');
+  await f.run('fdmSaveNextReview("test-h2s")'); assert.ok(f.calls.every(call => call.method === 'GET'));
+  f.run('fdmChangeReview("test-h2s","filamentRoute:2","0:2")');
+  assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").filamentSlotVerified'), false);
+  f.run('fdmChangeReview("test-h2s","filamentSlotVerified",true); fdmChangeReview("test-h2s","materialConfirmed",true)');
+  await f.run('fdmSaveNextReview("test-h2s")');
+  const body = f.calls.find(call => call.method === 'POST').body;
+  assert.equal(body.mode, 'multi_colour');
+  assert.deepEqual(body.filamentRouting, [{ filamentIndex: 1, amsId: 0, slotId: 0, material: 'PLA', colourHex: '#000000' },
+    { filamentIndex: 2, amsId: 0, slotId: 2, material: 'PLA', colourHex: '#800080' }]);
+  assert.equal(body.filamentSlot, undefined); assert.equal(body.singleColourPlateConfirmed, undefined); assert.equal(body.colourHex, undefined);
+  html = f.element('fdmPrinterCards').innerHTML; assert.match(html, /2 checked file filament mappings/);
+  assert.doesNotMatch(f.calls.map(call => call.url).join(' '), /clear-next/);
+});
+
+test('reading prepared file filaments is explicit, coalesces taps and reloads the review without a print command', async () => {
+  const f = fixture({ reviewReady: false }); f.state.preview.recipes = [reviewRecipe({ inspection: null })];
+  await f.refresh(); await f.run('fdmLoadNextReview("test-h2s")');
+  f.run('fdmChangeReview("test-h2s","recipeId","recipe-1")');
+  assert.match(f.element('fdmPrinterCards').innerHTML, /Read file filaments/);
+  let complete;
+  f.state.postHandler = (_call, response) => new Promise(resolve => { complete = () => {
+    f.state.preview.recipes[0].inspection = clone(inspection); resolve(response({ success: true, inspection }));
+  }; });
+  const first = f.run('fdmInspectReviewRecipe("test-h2s")'); await f.run('fdmInspectReviewRecipe("test-h2s")');
+  assert.deepEqual(f.calls.filter(call => call.method === 'POST').map(call => call.url), ['/api/fdm/recipes/recipe-1/inspect']);
+  complete(); await first;
+  assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").recipeId'), '');
+  assert.match(f.element('fdmPrintersStatus').textContent, /File filaments read.*No print was started/);
+  assert.doesNotMatch(f.calls.map(call => call.url).join(' '), /clear-next/);
+});
+
+test('H2D review retains full explicit recipe routing and refuses a single-slot shortcut without that routing', async () => {
+  const f = fixture({ reviewReady: false, printers: [printer({ model: 'H2D' })] });
+  await f.refresh(); await f.run('fdmLoadNextReview("test-h2s")');
+  f.run('fdmChangeReview("test-h2s","recipeId","recipe-1"); fdmChangeReview("test-h2s","mode","single_colour"); fdmChangeReview("test-h2s","filamentSlotKey","0:0"); fdmChangeReview("test-h2s","filamentSlotVerified",true); fdmChangeReview("test-h2s","singleColourPlateConfirmed",true); fdmChangeReview("test-h2s","materialConfirmed",true)');
+  await f.run('fdmSaveNextReview("test-h2s")'); assert.ok(f.calls.every(call => call.method === 'GET'));
+  assert.match(f.element('fdmPrinterCards').innerHTML, /Edit this recipe and enter its explicit H2D physical extruder mapping/);
+  f.state.preview.recipes[0].extruderMapping = [1];
+  await f.run('fdmLoadNextReview("test-h2s")');
+  f.run('fdmChangeReview("test-h2s","recipeId","recipe-1"); fdmChangeReview("test-h2s","mode","multi_colour"); fdmChangeReview("test-h2s","filamentRoute:1","0:0"); fdmChangeReview("test-h2s","filamentSlotVerified",true); fdmChangeReview("test-h2s","materialConfirmed",true)');
+  await f.run('fdmSaveNextReview("test-h2s")');
+  assert.equal(f.calls.filter(call => call.method === 'POST').length, 1);
+  assert.equal(f.calls.find(call => call.method === 'POST').body.extruderMapping, undefined, 'the saved recipe keeps its explicit physical extruder assignment');
+});
+
+test('slot labels, colour names and recipe-level suggestions remain separate in the single-colour request', async () => {
+  const f = fixture({ reviewReady: false });
+  f.state.preview.filamentFeeds = [feed({ slotId: 3, slotLabel: 'AMS 1 · Slot 4', name: 'Black' })];
+  f.state.preview.colourMatch = { suggestedSlots: [], message: 'No order colour is recorded.' };
+  f.state.preview.recipes[0].colourMatch = { suggestedSlots: [{ amsId: 0, slotId: 3 }], message: 'Black from the inspected file.' };
+  await f.refresh(); await f.run('fdmLoadNextReview("test-h2s")');
+  f.run('fdmChangeReview("test-h2s","recipeId","recipe-1"); fdmChangeReview("test-h2s","mode","single_colour")');
+  assert.match(f.element('fdmPrinterCards').innerHTML, /value="0:3"[^>]*>AMS 1 · Slot 4 · Black · PLA · Suggested colour match/);
+  assert.match(f.element('fdmPrinterCards').innerHTML, /Black from the inspected file/);
+  f.run('fdmChangeReview("test-h2s","filamentSlotKey","0:3"); fdmChangeReview("test-h2s","filamentSlotVerified",true); fdmChangeReview("test-h2s","singleColourPlateConfirmed",true); fdmChangeReview("test-h2s","materialConfirmed",true)');
+  await f.run('fdmSaveNextReview("test-h2s")');
+  const body = f.calls.find(call => call.method === 'POST').body;
+  assert.equal(body.colour, 'Black'); assert.deepEqual(body.filamentSlot, { amsId: 0, slotId: 3 });
+  assert.notEqual(body.colour, 'AMS 1 · Slot 4');
+});
+
+test('the explicitly chosen order variant takes priority over a generic recipe colour suggestion', async () => {
+  const f = fixture({ reviewReady: false });
+  f.state.preview.filamentFeeds = [feed(), feed({ slotId: 2, name: '#800080', colourHex: '#800080' })];
+  f.state.preview.recipes[0].colourMatch = { requestedColour: 'Black', suggestedSlots: [{ amsId: 0, slotId: 0 }], message: 'Generic recipe Black.' };
+  f.state.preview.target.variantChoices = [{ key: 'purple', variantTitle: 'Purple', required: 5, good: 0, reserved: 0, remaining: 5,
+    colourMatch: { requestedColour: 'Purple', suggestedSlots: [{ amsId: 0, slotId: 2 }], message: 'Ordered Purple: check its actual spool.' } }];
+  await f.refresh(); await f.run('fdmLoadNextReview("test-h2s")');
+  f.run('fdmChangeReview("test-h2s","variantKey","purple"); fdmChangeReview("test-h2s","recipeId","recipe-1"); fdmChangeReview("test-h2s","mode","single_colour")');
+  const html = f.element('fdmPrinterCards').innerHTML;
+  assert.match(html, /Ordered Purple: check its actual spool/); assert.doesNotMatch(html, /Generic recipe Black/);
+  assert.match(html, /value="0:2"[^>]*>AMS 1 · Slot 3 · #800080 · PLA · Suggested colour match/);
+  assert.doesNotMatch(html, /value="0:0"[^>]*>[^<]*Suggested colour match/);
+  assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").filamentSlotKey'), '');
+});
+
+test('H2D recipe setup can save physical extruders without duplicating current AMS selection', () => {
+  const f = fixture(); f.fillRecipe(recipe({ compatibleModels: ['H2D'], extruderMapping: [1] }));
+  const payload = clone(f.run('fdmRecipePayload()'));
+  assert.deepEqual(payload.extruderMapping, [1]); assert.equal(payload.filamentSlots, undefined);
+  f.run('fdmPrinterUi.routingRows = [{extruder:"1",ams:"0",tray:""}]');
+  assert.throws(() => f.run('fdmRecipePayload()'), /Complete every previous AMS and tray default/);
 });

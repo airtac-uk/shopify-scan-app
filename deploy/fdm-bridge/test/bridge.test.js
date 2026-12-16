@@ -7,6 +7,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { Journal, FdmBridge, cloudClient, privateJson, acquireBridgeLock, createSharedRuntime } = require('../bridge');
 const { createPrinterController } = require('../controller');
+const { BambuLanPrinter } = require('../bambuLan');
 
 function fixture(t, options = {}) {
   const stateDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fdm-bridge-')));
@@ -255,11 +256,46 @@ test('disabled printing never claims or starts a command, including a string fal
 test('an explicit command checks native-disabled files, uploads, revalidates and fsyncs intent before one LAN start', async t => {
   const f = fixture(t); await f.bridge.execute(f.command);
   assert.equal(f.starts, 1); assert.equal(f.prepares, 1); assert.equal(f.inspections, 1);
-  assert.deepEqual(f.events, ['status', 'assertReady', 'download', 'inspect', 'prepare', 'upload', 'status', 'validate', 'assertReady',
+  assert.deepEqual(f.events, ['status', 'assertReady', 'download', 'inspect', 'prepare', 'status', 'assertReady', 'upload', 'status', 'validate', 'assertReady',
     'start', 'result:sent', 'status']);
   assert.equal(f.journal.value.commands[f.command.id].phase, 'observed');
   await f.bridge.execute(f.command);
   assert.equal(f.starts, 1); assert.equal(f.results.at(-1).status, 'unknown');
+});
+
+function useRealColourValidation(f, hex = 'FF0000FF') {
+  Object.assign(f.command.recipe, { colour: 'Red', colourHex: '#FF0000' });
+  f.driver.report = { ams: { ams: [{ id: '0', tray: [{ id: '0', tray_type: 'PLA', tray_color: hex }] }] } };
+  f.driver.feedEvidenceAt = new Map([['0:0', { materialAt: Date.now(), colourAt: Date.now() }]]);
+  const existing = f.driver.assertReady.bind(f.driver);
+  f.driver.assertReady = (status, command) => { existing(status, command); BambuLanPrinter.prototype.assertReady.call(f.driver, status, command); };
+}
+
+test('a wrong selected feed colour fails before downloading, preparing or uploading a job', async t => {
+  const f = fixture(t); useRealColourValidation(f, '000000FF');
+  await f.bridge.execute(f.command);
+  assert.equal(f.prepares, 0); assert.equal(f.starts, 0);
+  assert.equal(f.events.includes('download'), false); assert.equal(f.events.includes('upload'), false);
+  assert.equal(f.results.at(-1).status, 'failed'); assert.match(f.results.at(-1).error, /Red.*#FF0000/);
+});
+
+test('the selected feed colour is rechecked after slicing and before uploading', async t => {
+  const f = fixture(t); useRealColourValidation(f);
+  const prepare = f.bridge.prepare;
+  f.bridge.prepare = async args => { const result = await prepare(args); f.driver.report.ams.ams[0].tray[0].tray_color = '000000FF'; return result; };
+  await f.bridge.execute(f.command);
+  assert.equal(f.prepares, 1); assert.equal(f.starts, 0); assert.equal(f.events.includes('upload'), false);
+  assert.match(f.results.at(-1).error, /Red.*#FF0000/);
+  assert.equal(f.journal.value.commands[f.command.id].phase, 'failed');
+});
+
+test('a colour change after upload cannot reach the single LAN start intent', async t => {
+  const f = fixture(t, { onUpload: ({ driver }) => { driver.report.ams.ams[0].tray[0].tray_color = '000000FF'; } });
+  useRealColourValidation(f);
+  await f.bridge.execute(f.command);
+  assert.equal(f.events.includes('upload'), true); assert.equal(f.starts, 0);
+  assert.equal(f.journal.value.commands[f.command.id].phase, 'failed');
+  assert.match(f.results.at(-1).error, /Red.*#FF0000/);
 });
 
 test('native slicing stays disabled unless exactly true; unsliced input cannot reach preparation or the printer', async t => {

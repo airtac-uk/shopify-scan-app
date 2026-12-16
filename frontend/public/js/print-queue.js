@@ -1286,6 +1286,18 @@ function renderFdmLookaheadCard(item) {
     ${canClose ? `<p>${printed} ${printed === 1 ? 'unit is' : 'units are'} already printed. Close the unused remainder to put ${printed === 1 ? 'it' : 'them'} away.</p><button type="button" class="print-queue-put-away-btn" data-fdm-lookahead-close="${escapeHtmlAttribute(item.id)}" ${printQueueLoading ? 'disabled' : ''}>Close unused remainder</button>` : ''}</div>`;
 }
 
+function renderFdmCardVariant(item) {
+  if (PRINT_QUEUE_KEY !== 'fdm') return '';
+  if (item.fdmLookahead?.variantAmbiguous === true) {
+    return '<p class="fdm-card-variant fdm-card-variant--ambiguous">Mixed variants · review required</p>';
+  }
+  const variant = item.fdmLookahead?.variant;
+  const title = String(variant?.variantTitle || '').trim();
+  if (!title || /^default\s*title$/i.test(title)) return '';
+  return `<p class="fdm-card-variant">${escapeHtml(title)}${variant.context === 'parent' && (variant.sourceSku || variant.sourceTitle)
+    ? `<span>From ${escapeHtml(variant.sourceSku || variant.sourceTitle)}</span>` : ''}</p>`;
+}
+
 function renderFdmQueueProgress(item) {
   if (PRINT_QUEUE_KEY !== 'fdm' || !item.fdmProgress) return '';
   const progress = item.fdmProgress;
@@ -1510,6 +1522,7 @@ function renderQueueCard(item) {
       <div class="print-queue-card__head">
         <div>
           <h3>${escapeHtml(getItemLabel(item))}</h3>
+          ${renderFdmCardVariant(item)}
           ${isCustom && item.customFileName ? `<p>${escapeHtml(item.customFileName)}</p>` : ''}
         </div>
         <div class="print-queue-card__head-actions">

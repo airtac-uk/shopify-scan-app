@@ -3,8 +3,9 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
-const { buildSlicerArgs, resolveSlicerProfiles, inspectFdmArchive, prepareFdmFile } = require('../fdmSlicer');
+const { buildSlicerArgs, resolveSlicerProfiles, inspectFdmArchive, getFdmFilamentDefinitions, prepareFdmFile } = require('../fdmSlicer');
 
 const ZIP = String.raw`
 import sys,json,zipfile,stat
@@ -93,6 +94,17 @@ function fixture(t, options = {}) {
   };
   const prepare = extra => prepareFdmFile({ inputPath, outputPath, recipe, printer, slicerConfig, run, ...extra });
   return { directory, profileRoot, machine, inputPath, outputPath, recipe, printer, slicerConfig, calls, writeProfile, writeInput, run, prepare };
+}
+async function routedRecipe(f, mode = 'multi_colour') {
+  const inspection = await inspectFdmArchive(f.inputPath);
+  const definitions = getFdmFilamentDefinitions(inspection);
+  const routing = definitions.map((definition, index) => ({ filamentIndex: definition.filamentIndex,
+    amsId: 0, slotId: index, material: 'PLA', colourHex: index ? '#FF0000' : '#000000' }));
+  return { ...f.recipe, mode, sourceSha256: crypto.createHash('sha256').update(fs.readFileSync(f.inputPath)).digest('hex'),
+    filamentDefinitions: definitions, filamentRouting: routing,
+    filamentSlots: mode === 'single_colour' ? [{ amsId: 0, slotId: 0 }] : routing.map(({ amsId, slotId }) => ({ amsId, slotId })),
+    ...(mode === 'single_colour' ? { singleColourPlateConfirmed: true, colour: 'Black', colourHex: '#000000' } : {}),
+    profiles: { ...f.recipe.profiles, filaments: definitions.map(() => 'explicit-filament') } };
 }
 
 test('fixed slicer argv preserves prepared poses and plate selection without interpreting path text as shell', () => {
@@ -376,6 +388,109 @@ test('process and cooling overrides are bounded, whitelisted and invalidate the 
   assert.equal(f.calls.length, 2);
 });
 
+test('operator-selected colours are applied to trusted profiles and invalidate prepared caches', async t => {
+  const f = fixture(t), first = await f.prepare();
+  const selected = { ...f.recipe, colour: 'Purple', colourHex: '#8040c0' };
+  const purple = await f.prepare({ recipe: selected });
+  assert.deepEqual(f.calls.at(-1).profiles['filament-1.json'].filament_colour, ['#8040C0']);
+  assert.notEqual(purple.profileFingerprint, first.profileFingerprint);
+  assert.deepEqual(await f.prepare({ recipe: selected }), purple); assert.equal(f.calls.length, 2);
+  await f.prepare({ recipe: { ...selected, colour: 'Red', colourHex: '#FF0000' } });
+  assert.equal(f.calls.length, 3);
+  assert.deepEqual(f.calls.at(-1).profiles['filament-1.json'].filament_colour, ['#FF0000']);
+  await assert.rejects(f.prepare({ recipe: { ...selected, filamentOverrides: { filament_colour: '#000000' } } }),
+    error => error.code === 'FDM_PROFILE_INVALID');
+  for (const selection of [{ colour: 'Purple' }, { colourHex: 'purple' }, { colourHex: '#123456FF' }]) {
+    await assert.rejects(f.prepare({ recipe: { ...f.recipe, ...selection } }), error => error.code === 'FDM_COLOUR_REQUIRED');
+  }
+  assert.equal(f.calls.length, 3, 'unverified or conflicting colour choices never launch a slicer');
+});
+
+test('already sliced single-colour files retain their bytes when deliberately printed using another loaded colour', async t => {
+  const f = fixture(t), project = JSON.parse(projectSettings()); project.filament_colour = ['#000000'];
+  f.writeInput({ 'Metadata/project_settings.config': JSON.stringify(project) }, [
+    { name: 'Metadata/slice_info.config', text: sliceInfo() },
+    { name: 'Metadata/plate_1.gcode', text: '; printer_model = Bambu Lab H2S\n; nozzle_diameter = 0.4\n; filament_type = PLA\nG28\n' },
+  ]);
+  const before = fs.readFileSync(f.inputPath);
+  const result = await f.prepare({ recipe: { ...f.recipe, colour: 'Purple', colourHex: '#8040C0' }, slicerConfig: {},
+    run: () => assert.fail('An already sliced file must not be resliced just to change display colour') });
+  assert.deepEqual(fs.readFileSync(result.filePath), before);
+  assert.deepEqual(result.filamentColours, ['#000000']); assert.equal(result.allFilamentsSingleColourPla, true);
+  assert.equal(f.calls.length, 0);
+});
+
+test('filament inspection retains all declared IDs, proven used IDs and explicit file extruders', async t => {
+  const f = fixture(t), project = JSON.parse(projectSettings({ materials: ['PLA', 'PLA'] }));
+  project.filament_colour = ['#161616', '#FF0000'];
+  f.writeInput({ 'Metadata/project_settings.config': JSON.stringify(project) }, [
+    { name: 'Metadata/slice_info.config', text: sliceInfo({ materials: ['PLA'], extruders: [1, 2] }) },
+    { name: 'Metadata/plate_1.gcode', text: '; printer_model = Bambu Lab H2S\n; nozzle_diameter = 0.4\n; filament_type = PLA;PLA\nG28\n' },
+  ]);
+  assert.deepEqual(getFdmFilamentDefinitions(await inspectFdmArchive(f.inputPath)), [
+    { filamentIndex: 1, material: 'PLA', colourHex: '#000000', used: true, extruder: 0 },
+    { filamentIndex: 2, material: 'PLA', colourHex: '#FF0000', used: false, extruder: 1 },
+  ]);
+  f.writeInput({ 'Metadata/project_settings.config': JSON.stringify(project) });
+  assert.ok(getFdmFilamentDefinitions(await inspectFdmArchive(f.inputPath)).every(entry => entry.used === null && entry.extruder === undefined));
+});
+
+test('explicit routing is bound to the inspected file digest and definitions before copying or slicing', async t => {
+  const f = fixture(t), recipe = await routedRecipe(f);
+  for (const changed of [
+    { sourceSha256: '0'.repeat(64) },
+    { filamentDefinitions: [{ ...recipe.filamentDefinitions[0], used: true }] },
+    { filamentRouting: [] }, { filamentSlots: [] },
+  ]) await assert.rejects(f.prepare({ recipe: { ...recipe, ...changed } }), error => ['FDM_SOURCE_CHANGED', 'FDM_MAPPING_REQUIRED'].includes(error.code));
+  const single = await routedRecipe(f, 'single_colour');
+  await assert.rejects(f.prepare({ recipe: { ...single, singleColourPlateConfirmed: false } }), error => error.code === 'FDM_MAPPING_REQUIRED');
+  assert.equal(f.calls.length, 0); assert.equal(fs.existsSync(f.outputPath), false);
+});
+
+test('prepared multicolour files preserve bytes and every explicit route including unused declared IDs', async t => {
+  const f = fixture(t), project = JSON.parse(projectSettings({ materials: ['PLA', 'PLA'] }));
+  project.filament_colour = ['#000000', '#FF0000'];
+  f.writeInput({ 'Metadata/project_settings.config': JSON.stringify(project) }, [
+    { name: 'Metadata/slice_info.config', text: sliceInfo() },
+    { name: 'Metadata/plate_1.gcode', text: '; printer_model = Bambu Lab H2S\n; nozzle_diameter = 0.4\n; filament_type = PLA;PLA\nG28\n' },
+  ]);
+  const recipe = await routedRecipe(f), result = await f.prepare({ recipe, slicerConfig: {}, run: () => assert.fail('Do not reslice prepared multicolour bytes') });
+  assert.deepEqual(fs.readFileSync(result.filePath), fs.readFileSync(f.inputPath));
+  assert.equal(result.sourceSha256, recipe.sourceSha256); assert.equal(result.filamentCount, 2);
+  assert.deepEqual(result.filamentDefinitions.map(entry => entry.used), [true, false]);
+});
+
+test('native multicolour profiles preserve each reviewed filament and reject changed saved part assignments', async t => {
+  const f = fixture(t), project = JSON.parse(projectSettings({ materials: ['PLA', 'PLA'] }));
+  project.filament_colour = ['#000000', '#FF0000'];
+  const settings = modelConfig().replace('<config>', '<config><object id="1"><metadata key="extruder" value="2"/></object>');
+  f.writeInput({ 'Metadata/project_settings.config': JSON.stringify(project), 'Metadata/model_settings.config': settings });
+  const recipe = await routedRecipe(f);
+  const native = async (command, args, options, changeAssignment = false) => {
+    await f.run(command, args, options);
+    const output = args[args.indexOf('--export-3mf') + 1];
+    const colours = args[args.indexOf('--load-filaments') + 1].split(';').map(file => JSON.parse(fs.readFileSync(file)).filament_colour[0]);
+    python(PATCH_ZIP, { input: output, output: `${output}.patched`, changes: {
+      'Metadata/project_settings.config': JSON.stringify({ ...project, filament_colour: colours }),
+      'Metadata/slice_info.config': sliceInfo({ materials: ['PLA', 'PLA'], extruders: [1, 1] }),
+      ...(changeAssignment ? { 'Metadata/model_settings.config': settings.replace('value="2"', 'value="1"') } : {}),
+    } }); fs.renameSync(`${output}.patched`, output); return { code: 0 };
+  };
+  const first = await f.prepare({ recipe, run: native });
+  const firstBytes = fs.readFileSync(first.filePath);
+  assert.deepEqual(f.calls[0].profiles['filament-1.json'].filament_colour, ['#000000']);
+  assert.deepEqual(f.calls[0].profiles['filament-2.json'].filament_colour, ['#FF0000']);
+  assert.deepEqual(first.filamentColours, ['#000000', '#FF0000']);
+  assert.deepEqual(await f.prepare({ recipe, run: native }), first); assert.equal(f.calls.length, 1);
+  const oneTrustedProfile = { ...recipe, profiles: { ...recipe.profiles, filaments: ['explicit-filament'] } };
+  assert.deepEqual(await f.prepare({ recipe: oneTrustedProfile, run: native }), first,
+    'one trusted PLA profile expands to every inspected ID while preserving individual route colours');
+  await assert.rejects(f.prepare({ recipe: { ...recipe, filamentOverrides: { filament_colour: '#000000' } }, run: native }), error => error.code === 'FDM_PROFILE_INVALID');
+  await assert.rejects(f.prepare({ recipe, slicerConfig: { ...f.slicerConfig, cliVersion: 'uncached-mapping-test' },
+    run: (command, args, options) => native(command, args, options, true) }), error => error.code === 'FDM_MAPPING_CHANGED');
+  assert.deepEqual(fs.readFileSync(f.outputPath), firstBytes);
+});
+
 test('already sliced metadata-only archives require no mesh or installed slicer', async t => {
   const f = fixture(t), input = path.join(f.directory, 'metadata-only.gcode.3mf');
   python(ZIP, { file: input, entries: [{ name: 'Metadata/slice_info.config', text: sliceInfo() },
@@ -473,7 +588,22 @@ test('prepared and cached results retain all declared filament IDs while reporti
   };
   const first = await f.prepare({ run });
   assert.equal(first.filamentCount, 4); assert.deepEqual(first.usedFilamentIndices, [3]); assert.equal(first.allFilamentsBlackPla, true);
+  assert.deepEqual(first.filamentColours, ['#000000', '#000000', '#000000', '#000000']);
+  assert.equal(first.allFilamentsSingleColourPla, true);
   assert.deepEqual(await f.prepare({ run }), first);
   const copied = await f.prepare({ inputPath: f.outputPath, outputPath: path.join(f.directory, 'copied.gcode.3mf'), slicerConfig: {} });
   assert.equal(copied.filamentCount, 4); assert.deepEqual(copied.usedFilamentIndices, [3]); assert.equal(copied.allFilamentsBlackPla, true);
+});
+
+test('mixed and unknown prepared colours never prove a single-feed mapping', async t => {
+  const f = fixture(t), project = JSON.parse(projectSettings({ materials: ['PLA', 'PLA'] }));
+  for (const colours of [['#8040C0', '#FF0000'], ['#8040C0', 'unknown'], ['#8040C0']]) {
+    project.filament_colour = colours;
+    f.writeInput({ 'Metadata/project_settings.config': JSON.stringify(project) }, [
+      { name: 'Metadata/slice_info.config', text: sliceInfo({ materials: ['PLA', 'PLA'] }) },
+      { name: 'Metadata/plate_1.gcode', text: '; printer_model = Bambu Lab H2S\n; nozzle_diameter = 0.4\n; filament_type = PLA;PLA\nG28\n' },
+    ]);
+    const result = await f.prepare({ slicerConfig: {}, run: () => assert.fail('Must not reslice prepared metadata') });
+    assert.equal(result.allFilamentsSingleColourPla, false); assert.equal(result.allFilamentsBlackPla, false);
+  }
 });

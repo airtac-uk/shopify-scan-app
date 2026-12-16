@@ -5,8 +5,14 @@ const { EventEmitter } = require('node:events');
 const idleStates = new Set(['idle', 'finished', 'failed']);
 function merge(previous, value) {
   const result = { ...previous };
-  for (const [key, item] of Object.entries(value || {})) result[key] = item && typeof item === 'object' && !Array.isArray(item)
-    ? merge(previous?.[key] || {}, item) : item;
+  for (const [key, item] of Object.entries(value || {})) {
+    if (['ams', 'tray', 'vir_slot', 'vt_tray'].includes(key) && Array.isArray(item) && item.length
+      && item.every(entry => entry && typeof entry === 'object' && entry.id != null)) {
+      const entries = new Map((Array.isArray(previous?.[key]) ? previous[key] : []).map(entry => [String(entry.id), entry]));
+      for (const entry of item) entries.set(String(entry.id), merge(entries.get(String(entry.id)) || {}, entry));
+      result[key] = [...entries.values()];
+    } else result[key] = item && typeof item === 'object' && !Array.isArray(item) ? merge(previous?.[key] || {}, item) : item;
+  }
   return result;
 }
 function tlsOptions(printer) {
@@ -33,7 +39,94 @@ function isBlackPlaTray(tray) {
   // Bambu PLA Basic Black RFID reports #161616; untagged black commonly reports #000000.
   return /^PLA$/i.test(tray?.tray_type || '') && /^#?(?:000000|161616)(?:ff)?$/i.test(tray?.tray_color || '');
 }
-function normalizeStatus(report, observedAt, config) {
+function colourHex(value) {
+  const match = /^#?([0-9a-f]{6})(?:ff)?$/i.exec(String(value || '').trim());
+  if (!match) return null;
+  const colour = `#${match[1].toUpperCase()}`;
+  return colour === '#161616' ? '#000000' : colour;
+}
+function expectedColour(recipe = {}) {
+  const colour = recipe.colourHex == null ? null : colourHex(recipe.colourHex);
+  if ((recipe.colourHex != null && (typeof recipe.colourHex !== 'string' || !/^#[0-9a-f]{6}$/i.test(recipe.colourHex)))
+    || (!colour && recipe.colour && !/^black$/i.test(String(recipe.colour).trim()))) {
+    throw Object.assign(new Error('Choose and verify a six-digit filament colour for this job.'), { code: 'FDM_COLOUR_REQUIRED' });
+  }
+  return colour || '#000000';
+}
+function explicitFilamentRouting(recipe) {
+  if (recipe.mode == null) return null;
+  if (!['single_colour', 'multi_colour'].includes(recipe.mode) || !/^[a-f0-9]{64}$/i.test(recipe.sourceSha256 || '')
+    || !Array.isArray(recipe.filamentDefinitions) || !recipe.filamentDefinitions.length || recipe.filamentDefinitions.length > 16
+    || recipe.filamentDefinitions.some((entry, index) => entry?.filamentIndex !== index + 1 || entry.material !== 'PLA')) {
+    throw Object.assign(new Error('Inspect the source file and review every declared PLA filament before printing.'), { code: 'FDM_MAPPING_REQUIRED' });
+  }
+  if (recipe.mode === 'single_colour') {
+    if (recipe.singleColourPlateConfirmed !== true) throw Object.assign(new Error('Confirm the whole plate should use one selected filament feed.'), { code: 'FDM_MAPPING_REQUIRED' });
+    return null;
+  }
+  const routing = recipe.filamentRouting, count = recipe.filamentDefinitions.length;
+  if (!Array.isArray(routing) || routing.length !== count || new Set(routing.map(entry => entry?.filamentIndex)).size !== count) {
+    throw Object.assign(new Error('Map every declared file filament to its selected physical feed.'), { code: 'FDM_MAPPING_REQUIRED' });
+  }
+  const ordered = Array.from({ length: count }, (_, index) => routing.find(entry => entry?.filamentIndex === index + 1));
+  if (ordered.some((route, index) => !route || route.material !== 'PLA' || !/^#[0-9a-f]{6}$/i.test(route.colourHex || '')
+    || !Number.isInteger(route.amsId) || !Number.isInteger(route.slotId) || route.amsId < 0 || route.amsId > 255
+    || route.slotId < 0 || route.slotId > 3 || route.amsId >= 128 && route.slotId !== 0
+    || recipe.filamentSlots?.[index]?.amsId !== route.amsId || recipe.filamentSlots?.[index]?.slotId !== route.slotId)
+    || recipe.filamentSlots?.length !== count) {
+    throw Object.assign(new Error('Keep each file filament material, colour and feed mapping explicit.'), { code: 'FDM_MAPPING_REQUIRED' });
+  }
+  return ordered;
+}
+function reportedFeeds(report) {
+  const feeds = new Map();
+  const add = (amsId, slotId, tray) => {
+    if (!Number.isInteger(amsId) || amsId < 0 || amsId > 255 || !Number.isInteger(slotId)
+      || slotId < 0 || slotId > 3 || amsId >= 128 && slotId !== 0) return;
+    feeds.set(`${amsId}:${slotId}`, { amsId, slotId, tray });
+  };
+  for (const unit of Array.isArray(report.ams?.ams) ? report.ams.ams : []) {
+    for (const tray of Array.isArray(unit.tray) ? unit.tray : []) add(Number(unit.id), Number(tray.id), tray);
+  }
+  const external = report.vir_slot || report.ams?.vt_tray;
+  for (const tray of Array.isArray(external) ? external : external ? [external] : []) {
+    const amsId = Number(tray.id);
+    if (amsId >= 254) add(amsId, 0, tray);
+  }
+  return [...feeds.values()].sort((a, b) => a.amsId - b.amsId || a.slotId - b.slotId);
+}
+function feedMaterial(value) {
+  const material = String(value || '').trim().toUpperCase();
+  return /^[A-Z0-9][A-Z0-9 ._-]{0,39}$/.test(material) ? material.replace(/^PLA[ _-]BASIC$/, 'PLA') : null;
+}
+function filamentFeedStatus(report, evidenceAt, now) {
+  return reportedFeeds(report).map(({ amsId, slotId, tray }) => {
+    const evidence = evidenceAt?.get(`${amsId}:${slotId}`);
+    const freshMaterial = !evidenceAt || freshEvidenceAt(evidence?.materialAt, now);
+    const freshColour = !evidenceAt || freshEvidenceAt(evidence?.colourAt, now);
+    const material = freshMaterial ? feedMaterial(tray.tray_type) : null;
+    const colour = freshColour ? colourHex(tray.tray_color) : null;
+    const verified = Boolean(material && colour && freshFeedEvidence(evidence, now));
+    return { amsId, slotId, material, colourHex: colour, verified,
+      observedAt: verified ? new Date(Math.min(evidence.materialAt, evidence.colourAt)).toISOString() : null };
+  });
+}
+function recordFeedEvidence(report, observedAt, evidence) {
+  const record = (amsId, slotId, tray) => {
+    const key = `${amsId}:${slotId}`, previous = evidence.get(key) || {};
+    evidence.set(key, { ...previous,
+      ...(Object.hasOwn(tray, 'tray_type') ? { materialAt: observedAt } : {}),
+      ...(Object.hasOwn(tray, 'tray_color') ? { colourAt: observedAt } : {}) });
+  };
+  for (const { amsId, slotId, tray } of reportedFeeds(report)) record(amsId, slotId, tray);
+}
+function freshEvidenceAt(timestamp, now) {
+  return Number.isFinite(timestamp) && timestamp > 0 && timestamp <= now && now - timestamp <= 30000;
+}
+function freshFeedEvidence(evidence, now) {
+  return ['materialAt', 'colourAt'].every(field => freshEvidenceAt(evidence?.[field], now));
+}
+function normalizeStatus(report, observedAt, config, evidenceAt, now = Date.now()) {
   const state = { IDLE: 'idle', FINISH: 'finished', FAILED: 'failed', RUNNING: 'printing', PREPARE: 'printing',
     PAUSE: 'paused', SLICING: 'printing' }[report.gcode_state] || 'offline';
   const rawJobKey = report.subtask_name || report.task_name || report.gcode_file || null;
@@ -48,27 +141,42 @@ function normalizeStatus(report, observedAt, config) {
     ? selectedNozzles[0]?.diameter : undefined;
   const diameter = Number(config.model === 'H2D' ? selectedDiameter : report.nozzle_diameter);
   if (diameter > 0) status.nozzleMm = diameter;
-  const trays = selectedTrays(report, config.filamentSlots);
-  if (trays.length && trays.every(isBlackPlaTray)) status.material = 'PLA';
+  const feeds = filamentFeedStatus(report, evidenceAt, now);
+  if (feeds.length) status.filamentFeeds = feeds;
+  const selected = (config.filamentSlots || []).map(slot => feeds.find(feed => feed.amsId === slot.amsId && feed.slotId === slot.slotId));
+  const selectedVerified = selected.length && selected.every(feed => feed && (!evidenceAt || feed.verified));
+  if (selectedVerified && selected.every(feed => feed.material === 'PLA')) status.material = 'PLA';
+  if (selectedVerified && selected[0].colourHex && selected.every(feed => feed.colourHex === selected[0].colourHex)) status.colourHex = selected[0].colourHex;
   return status;
 }
-function buildStartCommand({ printer, recipe, runId, platePath, remoteName, filamentCount, allFilamentsBlackPla = false }) {
+function buildStartCommand({ printer, recipe, runId, platePath, remoteName, filamentCount, allFilamentsBlackPla = false,
+  allFilamentsSingleColourPla = false, sourceSha256 }) {
   if (!['H2S', 'H2D', 'X1C'].includes(printer.model) || !/^[A-Za-z0-9._-]+$/.test(runId)
     || !/^Metadata\/plate_[1-9][0-9]*\.gcode$/.test(platePath) || remoteName !== `airtac-${runId}.gcode.3mf`) {
     throw new Error('Invalid printer start metadata.');
   }
+  const routing = explicitFilamentRouting(recipe);
+  const requiredColour = routing ? null : expectedColour(recipe);
   let slots = recipe.filamentSlots || printer.filamentSlots;
-  if (!Array.isArray(slots) || !slots.length || slots.length > 16) throw new Error('Choose the loaded black PLA filament slot for this printer.');
+  if (!Array.isArray(slots) || !slots.length || slots.length > 16) throw new Error('Choose the loaded PLA filament slot for this printer.');
   const count = filamentCount ?? slots.length;
   if (!Number.isInteger(count) || count < 1 || count > 16) throw new Error('Verify the prepared file filament count.');
+  if (recipe.mode && (count !== recipe.filamentDefinitions.length || sourceSha256 !== recipe.sourceSha256.toLowerCase())) {
+    throw Object.assign(new Error('The prepared file does not match the reviewed source identity and filament count.'), { code: 'FDM_SOURCE_CHANGED' });
+  }
   if (printer.model !== 'H2D' && slots.length === 1 && count > 1
-    && (allFilamentsBlackPla === true || printer.singleBlackFeedForAllFilaments === true)) {
+    && recipe.mode !== 'multi_colour' && (recipe.mode === 'single_colour' && recipe.singleColourPlateConfirmed === true
+      || recipe.mode == null && (allFilamentsSingleColourPla === true || allFilamentsBlackPla === true
+        || requiredColour === '#000000' && printer.singleBlackFeedForAllFilaments === true))) {
     slots = Array.from({ length: count }, () => ({ ...slots[0] }));
   }
   if (slots.length !== count) throw new Error('Map every filament declared in the prepared plate to a verified feed.');
   if (slots.some(slot => !Number.isInteger(slot.amsId) || !Number.isInteger(slot.slotId) || slot.amsId < 0
     || slot.amsId > 255 || slot.slotId < 0 || slot.slotId > 3 || (slot.amsId >= 128 && slot.slotId !== 0))) {
     throw new Error('Invalid filament slot mapping.');
+  }
+  if (recipe.mode === 'single_colour' && slots.some(slot => slot.amsId !== slots[0].amsId || slot.slotId !== slots[0].slotId)) {
+    throw Object.assign(new Error('A whole-plate single-colour job must use the one confirmed feed.'), { code: 'FDM_MAPPING_REQUIRED' });
   }
   if (printer.model === 'H2D' && (!Array.isArray(recipe.extruderMapping) || recipe.extruderMapping.length !== slots.length
     || recipe.extruderMapping.some(id => ![0, 1].includes(id)))) throw new Error('Configure every H2D extruder explicitly.');
@@ -84,7 +192,7 @@ function buildStartCommand({ printer, recipe, runId, platePath, remoteName, fila
 class BambuLanPrinter extends EventEmitter {
   constructor(config, { mqtt, ftp } = {}) {
     super(); this.config = config; this.mqtt = mqtt; this.ftp = ftp; this.report = {}; this.lastStateAt = 0;
-    this.nozzleAt = 0; this.filamentAt = 0; this.stateSequence = 0;
+    this.nozzleAt = 0; this.filamentAt = 0; this.feedEvidenceAt = new Map(); this.stateSequence = 0;
   }
   async connect() {
     const mqtt = this.mqtt || require('mqtt');
@@ -94,8 +202,8 @@ class BambuLanPrinter extends EventEmitter {
       ...tlsOptions(config), username: 'bblp', password: config.accessCode,
       reconnectPeriod: 5000, connectTimeout: 10000, clean: true, queueQoSZero: false });
     this.client.on('error', () => this.emit('offline'));
-    this.client.on('close', () => { this.lastStateAt = 0; this.nozzleAt = 0; this.filamentAt = 0; this.report = {}; this.emit('offline'); });
-    this.client.on('connect', () => { this.report = {}; this.lastStateAt = 0; this.nozzleAt = 0; this.filamentAt = 0; this.client.subscribe(`device/${config.serial}/report`, { qos: 0 }, error => {
+    this.client.on('close', () => { this.lastStateAt = 0; this.nozzleAt = 0; this.filamentAt = 0; this.feedEvidenceAt.clear(); this.report = {}; this.emit('offline'); });
+    this.client.on('connect', () => { this.report = {}; this.lastStateAt = 0; this.nozzleAt = 0; this.filamentAt = 0; this.feedEvidenceAt.clear(); this.client.subscribe(`device/${config.serial}/report`, { qos: 0 }, error => {
       if (!error) this.requestStatus();
     }); });
     this.client.on('message', (topic, bytes) => {
@@ -108,6 +216,7 @@ class BambuLanPrinter extends EventEmitter {
       if (Object.hasOwn(message.print, 'gcode_state')) { this.lastStateAt = Date.now(); this.stateSequence++; }
       if (Object.hasOwn(message.print, 'nozzle_diameter') || message.print.device?.nozzle?.info) this.nozzleAt = Date.now();
       if (message.print.vir_slot || message.print.ams?.vt_tray || message.print.ams?.ams) this.filamentAt = Date.now();
+      recordFeedEvidence(message.print, Date.now(), this.feedEvidenceAt);
       this.emit('report', message.print);
     });
   }
@@ -122,9 +231,8 @@ class BambuLanPrinter extends EventEmitter {
       const done = () => {
         if (this.stateSequence <= since) return;
         clearTimeout(timer); this.off('report', done);
-        const status = normalizeStatus(this.report, new Date(this.lastStateAt).toISOString(), this.config);
+        const status = normalizeStatus(this.report, new Date(this.lastStateAt).toISOString(), this.config, this.feedEvidenceAt);
         if (Date.now() - this.nozzleAt > 30000) delete status.nozzleMm;
-        if (Date.now() - this.filamentAt > 30000) delete status.material;
         resolve(status);
       };
       const timer = setTimeout(() => { this.off('report', done); reject(new Error('Fresh printer status was not received.')); }, timeoutMs);
@@ -146,11 +254,24 @@ class BambuLanPrinter extends EventEmitter {
   assertReady(status, command) {
     if (!idleStates.has(status.state) || Date.now() - Date.parse(status.observedAt) > 10000) throw new Error('Printer bed status changed during preparation.');
     if ((status.jobKey || null) !== (command.clearanceJobKey || null)) throw new Error('Another print has used this printer since bed clearance.');
-    if (status.material !== 'PLA' || status.nozzleMm !== Number(command.recipe.nozzleMm)) throw new Error('Verify the loaded black PLA and nozzle on the printer.');
+    if (status.material !== 'PLA' || status.nozzleMm !== Number(command.recipe.nozzleMm)) throw new Error('Verify the loaded PLA and nozzle on the printer.');
+    const routing = explicitFilamentRouting(command.recipe);
+    const requiredColour = routing ? null : expectedColour(command.recipe);
     const slots = command.recipe.filamentSlots || this.config.filamentSlots;
+    const now = Date.now();
+    if (!Array.isArray(slots) || !slots.length || slots.some(slot =>
+      !freshFeedEvidence(this.feedEvidenceAt?.get(`${slot.amsId}:${slot.slotId}`), now))) {
+      throw Object.assign(new Error('Fresh material and colour information is required for every requested filament slot. Check the selected feed on the printer.'), { code: 'FDM_COLOUR_UNVERIFIED' });
+    }
     const trays = selectedTrays(this.report, slots);
-    if (!trays.length || trays.some(tray => !isBlackPlaTray(tray))) {
-      throw new Error('The requested filament slots do not report black PLA.');
+    if (!trays.length || trays.some(tray => !/^PLA$/i.test(tray?.tray_type || '') || !colourHex(tray?.tray_color))) {
+      throw Object.assign(new Error('The requested filament slots do not report a verified PLA colour. Check the selected feed on the printer.'), { code: 'FDM_COLOUR_UNVERIFIED' });
+    }
+    const mismatch = trays.findIndex((tray, index) => colourHex(tray.tray_color) !== (routing ? colourHex(routing[index].colourHex) : requiredColour));
+    if (mismatch !== -1) {
+      const description = routing ? `file filament ${mismatch + 1} (${colourHex(routing[mismatch].colourHex)})`
+        : `${command.recipe.colour || 'the selected colour'} (${requiredColour})`;
+      throw Object.assign(new Error(`The requested filament slots do not match ${description}. Check the loaded PLA before printing.`), { code: 'FDM_COLOUR_MISMATCH' });
     }
     if (this.config.model === 'H2D') {
       const nozzles = this.report.device?.nozzle?.info || [];
@@ -169,4 +290,4 @@ class BambuLanPrinter extends EventEmitter {
   }
   close() { this.client?.end(true); }
 }
-module.exports = { BambuLanPrinter, buildStartCommand, normalizeStatus, selectedTrays, isBlackPlaTray, tlsOptions, merge };
+module.exports = { BambuLanPrinter, buildStartCommand, normalizeStatus, selectedTrays, isBlackPlaTray, colourHex, expectedColour, tlsOptions, merge };

@@ -203,7 +203,11 @@ class FdmBridge {
       const remoteName = `airtac-${command.runId}.gcode.3mf`;
       const payload = buildStartCommand({ printer: driver.config, recipe: command.recipe, runId: command.runId,
         platePath: prepared.platePath, remoteName, filamentCount: prepared.filamentCount,
-        allFilamentsBlackPla: prepared.allFilamentsBlackPla });
+        allFilamentsBlackPla: prepared.allFilamentsBlackPla,
+        allFilamentsSingleColourPla: prepared.allFilamentsSingleColourPla, sourceSha256: prepared.sourceSha256 });
+      // Preparation can take minutes. Recheck the explicitly mapped feed before
+      // uploading as well as immediately before the single LAN start attempt.
+      driver.assertReady(await this.report(command.printerId, driver), owned);
       await driver.upload(prepared.filePath, remoteName);
       const latest = await this.report(command.printerId, driver);
       const validation = await this.cloud.request(this.endpoint(command, '/validate'), { workerId: this.workerId });

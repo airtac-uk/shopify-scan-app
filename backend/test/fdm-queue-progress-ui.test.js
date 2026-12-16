@@ -314,3 +314,23 @@ test('variant and parent labels remain escaped text and the extra variant displa
   assert.doesNotMatch(html, /<img|<HYP>/);
   assert.doesNotMatch(fixture('sls').card(value), /Order variants|fdm-request-variants|onerror/);
 });
+
+test('separate FDM variant requests keep their own colour heading and physical quantity', () => {
+  const green = item({ id: 1, quantity: 3, fdmLookahead: { managed: true, lookahead: true, variantKey: 'green',
+    variant: { variantTitle: 'Airtac Green', quantity: 3, context: 'part' } } });
+  const purple = item({ id: 2, quantity: 2, fdmLookahead: { managed: true, lookahead: true, variantKey: 'purple',
+    variant: { variantTitle: 'Purple', quantity: 3, context: 'parent', sourceSku: 'PARENT' } } });
+  const f = fixture();
+  assert.match(f.card(green), /class="fdm-card-variant">Airtac Green<\/p>/);
+  assert.match(f.card(green), />x3<\/span>/);
+  assert.match(f.card(purple), /class="fdm-card-variant">Purple<span>From PARENT<\/span>/);
+  assert.match(f.card(purple), />x2<\/span>/, 'full order variant metadata does not replace this card’s physical target');
+  assert.doesNotMatch(fixture('sls').card(purple), /fdm-card-variant|Purple/);
+});
+
+test('legacy mixed cards are labelled for review while empty/default variant labels stay hidden', () => {
+  const f = fixture();
+  assert.match(f.card(item({ fdmLookahead: { variantAmbiguous: true, variant: { variantTitle: 'Purple' } } })), /Mixed variants · review required/);
+  assert.doesNotMatch(f.card(item({ fdmLookahead: { variant: { variantTitle: 'Default Title' } } })), /fdm-card-variant/);
+  assert.match(f.card(item({ fdmLookahead: { variant: { variantTitle: '<Purple>' } } })), /&lt;Purple&gt;/);
+});

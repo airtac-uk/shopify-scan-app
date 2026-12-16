@@ -132,7 +132,8 @@ test('cancelled demand cannot dispatch unprinted leftovers from a protected part
   assert.deepEqual(f.row(id), before, 'printing/history card must not be resized or removed');
   assert.deepEqual(f.store.getFdmLookaheadQueueAllowance({ shop, id }), {
     managed: true, lookahead: true, activeRequiredQuantity: 0, committedRequiredQuantity: 2, remainingAllowed: 0, excessQuantity: 3, redundant: true,
-    printedQuantity: 2, canCloseRemainder: true, requestOrderId: 'order-1', demandType: 'unpicked' });
+    printedQuantity: 2, canCloseRemainder: true, requestOrderId: 'order-1', demandType: 'unpicked',
+    variantKey: null, variant: null, variantAmbiguous: false });
 });
 
 test('decreased demand caps a partial card and a different order gets fresh work instead of its unprinted remainder', t => {
@@ -533,36 +534,35 @@ test('immediate operator requests advance the stale-scan boundary without postpo
   assert.equal(empty.store.getFdmLookaheadStatus({ shop }).lastScannedAt, null);
 });
 
-test('order variants survive restart and Awaiting Parts without changing or duplicating print quantities', t => {
+test('separate variant cards survive restart and same-quantity Awaiting Parts without duplication', t => {
   const f = fixture(t), variants = [
     { variantId: 'tan', variantTitle: 'Tan', quantity: 2, context: 'part', sourceSku: 'A', sourceTitle: 'Part A' },
     { variantId: 'black', variantTitle: 'Black', quantity: 3, context: 'part', sourceSku: 'A', sourceTitle: 'Part A' },
   ];
   f.scan([f.demand('one', 'A', 5, { variants })]);
-  const id = f.active()[0].id;
-  assert.deepEqual(f.store.getFdmPrintRequestSources({ shop })[id][0].variants, variants);
+  const cards = f.active(); assert.equal(cards.length, 2);
+  const sources = f.store.getFdmPrintRequestSources({ shop });
+  assert.deepEqual(cards.map(card => [sources[card.id][0].variants[0].variantTitle, card.quantity]), [['Tan', 2], ['Black', 3]]);
   const restored = createFdmLookaheadStore(f.db, { now: () => new Date('2026-12-15T08:00:00.001Z'),
     createQueueItems() { throw new Error('Must reuse the existing request'); } });
-  assert.deepEqual(restored.getFdmPrintRequestSources({ shop })[id][0].variants, variants);
-  const result = restored.syncFdmAwaitingPartsRequest({ shop, orderId: 'one', items: [{ sku: 'A', quantity: 1 }], createdBy: 'Operator' });
-  assert.equal(result.createdCount, 0); assert.equal(f.active().length, 1); assert.equal(f.active()[0].id, id);
-  assert.equal(f.active()[0].quantity, 1);
-  const source = restored.getFdmPrintRequestSources({ shop })[id][0];
-  assert.equal(source.quantity, 1); assert.equal(source.type, 'awaiting');
-  assert.deepEqual(source.variants, variants, 'full order context is retained instead of inventing which variant was missing');
-  f.scan([f.demand('one', 'A', 1, { demandType: 'awaiting' })]);
-  assert.deepEqual(f.store.getFdmPrintRequestSources({ shop })[id][0].variants, variants);
+  assert.deepEqual(restored.getFdmPrintRequestSources({ shop }), sources);
+  const result = restored.syncFdmAwaitingPartsRequest({ shop, orderId: 'one', items: [{ sku: 'A', quantity: 5 }], createdBy: 'Operator' });
+  assert.equal(result.createdCount, 0); assert.deepEqual(f.active().map(card => card.id), cards.map(card => card.id));
+  assert.ok(Object.values(restored.getFdmPrintRequestSources({ shop })).every(entries => entries[0].type === 'awaiting'));
 });
 
-test('updated order variant details replace previous metadata and a default variant clears it without adding a print job', t => {
+test('changing an untouched variant replaces its target without reassigning an old colour identity', t => {
   const f = fixture(t);
   const variants = [{ variantTitle: 'Tan', quantity: 2, sourceSku: 'A' }];
   f.scan([f.demand('one', 'A', 2, { variants })]); const id = f.active()[0].id;
   const changed = f.scan([f.demand('one', 'A', 2, { variants: [{ variantTitle: 'Black', quantity: 2, sourceSku: 'A' }] })]);
-  assert.equal(changed.addedQuantity, 0); assert.equal(f.active().length, 1); assert.equal(f.active()[0].id, id);
-  assert.equal(f.store.getFdmPrintRequestSources({ shop })[id][0].variants[0].variantTitle, 'Black');
+  assert.equal(changed.addedQuantity, 2); assert.equal(changed.removedQuantity, 2);
+  assert.equal(f.active().length, 1); assert.notEqual(f.active()[0].id, id); assert.ok(f.row(id).removedAt);
+  const blackId = f.active()[0].id;
+  assert.equal(f.store.getFdmPrintRequestSources({ shop })[blackId][0].variants[0].variantTitle, 'Black');
   f.scan([f.demand('one', 'A', 2, { variants: [] })]);
-  assert.equal(f.store.getFdmPrintRequestSources({ shop })[id][0].variants, undefined);
+  assert.equal(f.active().length, 1); assert.notEqual(f.active()[0].id, blackId);
+  assert.equal(f.store.getFdmPrintRequestSources({ shop })[f.active()[0].id][0].variants, undefined);
 });
 
 test('invalid variant quantities cannot alter the existing demand, queue target or source metadata', t => {
@@ -572,4 +572,90 @@ test('invalid variant quantities cannot alter the existing demand, queue target 
     assert.throws(() => f.scan([f.demand('order-1', 'A', 2, { variants: [{ variantTitle: 'Tan', quantity }] })]), /Variant quantities/);
   }
   assert.deepEqual(f.active(), cards); assert.deepEqual(f.store.getFdmPrintRequestSources({ shop }), sources);
+});
+
+test('an untouched mixed request is safely split into one exact card per variant and repeated scans keep their IDs', t => {
+  const f = fixture(t); f.scan([f.demand('one', 'A', 9)]); const old = f.active()[0].id;
+  const variants = ['Green', 'Purple', 'Red'].map(colour => ({ variantId: colour, variantTitle: colour,
+    quantity: 3, context: 'parent', sourceSku: 'DIAL-SAVER', sourceTitle: 'Dial saver' }));
+  const changed = f.scan([f.demand('one', 'A', 9, { variants })]);
+  assert.equal(changed.createdCount, 3); assert.equal(changed.addedQuantity, 9); assert.equal(changed.removedQuantity, 9);
+  assert.ok(f.row(old).removedAt);
+  const cards = f.active(), source = f.store.getFdmPrintRequestSources({ shop });
+  assert.deepEqual(cards.map(card => [source[card.id][0].variants[0].variantTitle, card.quantity]), [['Green', 3], ['Purple', 3], ['Red', 3]]);
+  assert.ok(cards.every(card => source[card.id][0].variants.length === 1));
+  for (const card of cards) {
+    const allowance = f.store.getFdmLookaheadQueueAllowance({ shop, id: card.id });
+    assert.equal(allowance.variant.variantTitle, source[card.id][0].variants[0].variantTitle);
+    assert.equal(allowance.variant.key, source[card.id][0].variantKey);
+    assert.equal(allowance.variantAmbiguous, false);
+  }
+  assert.equal(f.scan([f.demand('one', 'A', 9, { variants })]).createdCount, 0);
+  assert.deepEqual(f.active(), cards);
+});
+
+test('variant quantity changes count only that variant’s physical work instead of treating another colour as stock', t => {
+  const f = fixture(t), make = (red, blue) => [
+    { variantTitle: 'Red', quantity: red, context: 'part', sourceSku: 'A' },
+    { variantTitle: 'Blue', quantity: blue, context: 'part', sourceSku: 'A' },
+  ];
+  f.scan([f.demand('one', 'A', 5, { variants: make(2, 3) })]);
+  const sources = f.store.getFdmPrintRequestSources({ shop });
+  const red = f.active().find(card => sources[card.id][0].variants[0].variantTitle === 'Red');
+  const blue = f.active().find(card => sources[card.id][0].variants[0].variantTitle === 'Blue');
+  f.credit(red.id, { good: 2 });
+  const changed = f.scan([f.demand('one', 'A', 5, { variants: make(1, 4) })]);
+  assert.equal(changed.addedQuantity, 1); assert.equal(changed.coveredQuantity, 1); assert.equal(changed.queuedQuantity, 4);
+  assert.equal(f.row(red.id).quantity, 2); assert.equal(f.row(blue.id).quantity, 4);
+  assert.equal(f.store.getFdmLookaheadQueueAllowance({ shop, id: blue.id }).remainingAllowed, 4);
+});
+
+test('changing a physically committed variant preserves its history as inactive and creates fresh work for the new variant', t => {
+  const f = fixture(t); f.scan([f.demand('one', 'A', 2, { variants: [{ variantTitle: 'Red', quantity: 2, sourceSku: 'A' }] })]);
+  const old = f.active()[0].id; f.credit(old, { reserved: 2 });
+  const before = f.row(old), runs = f.db.prepare('SELECT * FROM fdm_runs').all(), native = f.db.prepare('SELECT * FROM fdm_run_allocations').all();
+  const changed = f.scan([f.demand('one', 'A', 2, { variants: [{ variantTitle: 'Green', quantity: 2, sourceSku: 'A' }] })]);
+  assert.equal(changed.addedQuantity, 2); assert.deepEqual(f.row(old), before);
+  assert.deepEqual(f.db.prepare('SELECT * FROM fdm_runs').all(), runs); assert.deepEqual(f.db.prepare('SELECT * FROM fdm_run_allocations').all(), native);
+  const source = f.store.getFdmPrintRequestSources({ shop });
+  assert.equal(source[old][0].active, false); assert.equal(source[old][0].variants[0].variantTitle, 'Red');
+  const green = f.active().find(card => card.id !== old); assert.equal(green.quantity, 2);
+  assert.equal(source[green.id][0].variants[0].variantTitle, 'Green');
+});
+
+test('legacy mixed physical output is never split or assigned invented variant quantities', t => {
+  const f = fixture(t); f.scan([f.demand('one', 'A', 5)]); const id = f.active()[0].id; f.credit(id, { good: 2 });
+  const before = f.row(id), allocations = f.db.prepare('SELECT * FROM fdm_run_allocations').all();
+  const result = f.scan([f.demand('one', 'A', 5, { variants: [
+    { variantTitle: 'Black', quantity: 2, sourceSku: 'A' }, { variantTitle: 'Tan', quantity: 3, sourceSku: 'A' },
+  ] })]);
+  assert.equal(result.createdCount, 0); assert.equal(result.addedQuantity, 0); assert.deepEqual(f.row(id), before);
+  assert.deepEqual(f.db.prepare('SELECT * FROM fdm_run_allocations').all(), allocations);
+  const source = f.store.getFdmPrintRequestSources({ shop })[id][0];
+  assert.equal(source.variantAmbiguous, true); assert.equal(source.variants.length, 2);
+  assert.equal(f.store.getFdmLookaheadQueueAllowance({ shop, id }).variantAmbiguous, true);
+});
+
+test('a SKU-only partial Awaiting Parts selection stays explicitly ambiguous instead of picking an arbitrary colour', t => {
+  const f = fixture(t), variants = [
+    { variantTitle: 'Black', quantity: 2, sourceSku: 'A' }, { variantTitle: 'Tan', quantity: 3, sourceSku: 'A' },
+  ];
+  f.scan([f.demand('one', 'A', 5, { variants })]); const old = f.active().map(card => card.id);
+  const update = f.store.syncFdmAwaitingPartsRequest({ shop, orderId: 'one', items: [{ sku: 'A', quantity: 1 }], createdBy: 'Operator' });
+  assert.equal(f.active().length, 1); const card = f.active()[0]; assert.equal(card.quantity, 1); assert.ok(!old.includes(card.id));
+  assert.equal(update.createdCount, 1); assert.deepEqual(update.addedSkus, []); assert.deepEqual(update.existingOrderSkus, ['A']);
+  const source = f.store.getFdmPrintRequestSources({ shop })[card.id][0];
+  assert.equal(source.variantAmbiguous, true); assert.equal(source.variants.length, 2);
+  assert.equal(f.store.getFdmLookaheadQueueAllowance({ shop, id: card.id }).variant, null);
+  assert.equal(f.store.syncFdmAwaitingPartsRequest({ shop, orderId: 'one', items: [{ sku: 'A', quantity: 1 }] }).createdCount, 0);
+  assert.equal(f.active()[0].id, card.id);
+});
+
+test('unlabelled default units get their own card without borrowing another variant’s label', t => {
+  const f = fixture(t); f.scan([f.demand('one', 'A', 5, { variants: [{ variantTitle: 'Black', quantity: 2, sourceSku: 'A' }] })]);
+  const sources = f.store.getFdmPrintRequestSources({ shop });
+  assert.equal(f.active().length, 2);
+  const plain = f.active().find(card => !sources[card.id][0].variants);
+  assert.equal(plain.quantity, 3);
+  assert.equal(f.store.getFdmLookaheadQueueAllowance({ shop, id: plain.id }).variant, null);
 });

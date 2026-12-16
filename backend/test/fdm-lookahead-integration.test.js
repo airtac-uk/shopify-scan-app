@@ -41,9 +41,17 @@ function fixture(t) {
     dispatch.saveFdmRecipe({ shop, id: 'a', sku: 'A', title: 'A', sourceFileUrl: 'https://drive.google.com/file/d/test-model-file/view',
       sourceFileName: 'A.3mf', quantityPerPlate, compatibleModels: ['H2S'], nozzleMm: .4, material: 'PLA',
       processProfile: '@workshop-default', filamentProfile: '@workshop-default', enabled: true, plateIndex: 1 });
-    dispatch.reportFdmPrinter({ shop, printerId: 'printer', status: { state: 'idle', observedAt: now().toISOString(), nozzleMm: .4, material: 'PLA' } });
+    dispatch.reportFdmPrinter({ shop, printerId: 'printer', status: { state: 'idle', observedAt: now().toISOString(), nozzleMm: .4, material: 'PLA', colourHex: '#000000' } });
   };
-  return { db, shop, dispatch, lookahead, service, order, create, cards, scan, printer, now,
+  const review = () => {
+    const preview = dispatch.getFdmNextJobReview({ shop, printerId: 'printer' });
+    return dispatch.saveFdmNextJobReview({ shop, printerId: 'printer', expectedCycle: preview.cycleId,
+      expectedFingerprint: preview.fingerprint, queueItemId: preview.target.queueItemId, componentKey: preview.target.componentKey,
+      recipeId: preview.recipes[0].id, quantity: preview.recipes[0].quantityPerPlate, colour: 'Black', colourHex: '#000000',
+      materialConfirmed: true, userId: 'Operator' });
+  };
+  return { db, shop, dispatch, lookahead, service, order, create, cards, scan, printer, review, now,
+    setSheetRow: (sku, value) => { skuMap.set(sku, { sku, title: sku, components: [], ...value }); },
     setSkipLookahead: (sku, value) => { skuMap.get(sku).skipFdmLookahead = value; },
     setOrders: value => { orders = value; }, setTrackers: value => { trackers = value; }, setAwaiting: value => { awaiting = value; } };
 }
@@ -98,13 +106,13 @@ test('skipping a reserved forecast preserves printer history and Awaiting Parts 
   const f = fixture(t); f.setOrders([f.order('one', 'A', 3)]); await f.scan(); f.printer();
   const printer = f.dispatch.getFdmDashboard({ shop: f.shop }).printers[0];
   f.dispatch.requestFdmClearAndNext({ shop: f.shop, printerId: printer.id, expectedCycle: printer.cycleId,
-    idempotencyKey: 'skip-flag-clear', userId: 'Operator' });
+    idempotencyKey: 'skip-flag-clear', userId: 'Operator', reviewId: f.review().id, bedClear: true });
   const command = f.dispatch.claimFdmCommand({ shop: f.shop, bridgeId: 'bridge', workerId: 'worker' });
   const original = f.cards()[0], runs = f.db.prepare('SELECT * FROM fdm_runs').all(), allocations = f.db.prepare('SELECT * FROM fdm_run_allocations').all();
   f.setSkipLookahead('A', true); await f.scan();
   assert.deepEqual(f.cards()[0], original);
   assert.equal(f.lookahead.getFdmLookaheadQueueAllowance({ shop: f.shop, id: original.id }).remainingAllowed, 0);
-  assert.throws(() => f.dispatch.validateFdmCommandForStart({ shop: f.shop, bridgeId: 'bridge', id: command.id, workerId: 'worker' }), /Order demand changed/);
+  assert.throws(() => f.dispatch.validateFdmCommandForStart({ shop: f.shop, bridgeId: 'bridge', id: command.id, workerId: 'worker' }), /[Oo]rder (?:demand|or its variants) changed/);
   const update = f.lookahead.syncFdmAwaitingPartsRequest({ shop: f.shop, orderId: 'one', orderNumber: '#one',
     items: [{ sku: 'A', quantity: 3 }], createdBy: 'Operator' });
   assert.equal(update.createdCount, 0); assert.equal(f.cards().length, 1); assert.equal(f.cards()[0].id, original.id);
@@ -128,12 +136,12 @@ test('cancelling a fully reserved lookahead plate blocks final issue even with z
   const f = fixture(t); f.setOrders([f.order('one', 'A', 1)]); await f.scan(); f.printer();
   const printer = f.dispatch.getFdmDashboard({ shop: f.shop }).printers[0];
   f.dispatch.requestFdmClearAndNext({ shop: f.shop, printerId: printer.id, expectedCycle: printer.cycleId,
-    idempotencyKey: 'operator-clear', userId: 'Operator' });
+    idempotencyKey: 'operator-clear', userId: 'Operator', reviewId: f.review().id, bedClear: true });
   const command = f.dispatch.claimFdmCommand({ shop: f.shop, bridgeId: 'bridge', workerId: 'worker' });
   assert.ok(command); f.setOrders([]); await f.scan();
   const allowance = f.lookahead.getFdmLookaheadQueueAllowance({ shop: f.shop, id: f.cards()[0].id });
   assert.equal(allowance.excessQuantity, 0); assert.equal(allowance.committedRequiredQuantity, 0);
-  assert.throws(() => f.dispatch.validateFdmCommandForStart({ shop: f.shop, bridgeId: 'bridge', id: command.id, workerId: 'worker' }), /Order demand changed/);
+  assert.throws(() => f.dispatch.validateFdmCommandForStart({ shop: f.shop, bridgeId: 'bridge', id: command.id, workerId: 'worker' }), /[Oo]rder (?:demand|or its variants) changed/);
   assert.equal(f.cards()[0].quantity, 1, 'reserved print history and original target remain intact');
 });
 
@@ -150,21 +158,52 @@ test('printed units consumed by an older order cannot erase a new order’s prio
     processProfile: '@workshop-default', filamentProfile: '@workshop-default', enabled: true, plateIndex: 1 });
   let printer = f.dispatch.getFdmDashboard({ shop: f.shop }).printers[0];
   const first = f.dispatch.requestFdmClearAndNext({ shop: f.shop, printerId: printer.id, expectedCycle: printer.cycleId,
-    idempotencyKey: 'first-clear', userId: 'Operator' });
+    idempotencyKey: 'first-clear', userId: 'Operator', reviewId: f.review().id, bedClear: true });
   assert.equal(first.run.recipe.sku, 'A');
   assert.deepEqual(first.run.allocations.map(row => [row.queueItemId, row.quantity]), [[oldCard.id, 2]]);
   const command = f.dispatch.claimFdmCommand({ shop: f.shop, bridgeId: 'bridge', workerId: 'worker' });
   assert.equal(f.dispatch.validateFdmCommandForStart({ shop: f.shop, bridgeId: 'bridge', id: command.id, workerId: 'worker' }).canStart, true);
   f.dispatch.markFdmCommand({ shop: f.shop, id: command.id, workerId: 'worker', status: 'sent' });
   f.dispatch.reportFdmPrinter({ shop: f.shop, printerId: 'printer', status: { state: 'finished', jobKey: command.jobKey,
-    observedAt: f.now().toISOString(), nozzleMm: .4, material: 'PLA' } });
+    observedAt: f.now().toISOString(), nozzleMm: .4, material: 'PLA', colourHex: '#000000' } });
   f.setOrders([f.order('new', 'A', 2)]); await f.scan();
   printer = f.dispatch.getFdmDashboard({ shop: f.shop }).printers[0];
   const next = f.dispatch.requestFdmClearAndNext({ shop: f.shop, printerId: printer.id, expectedCycle: printer.cycleId,
-    idempotencyKey: 'second-clear', userId: 'Operator' });
+    idempotencyKey: 'second-clear', userId: 'Operator', reviewId: f.review().id, bedClear: true });
   assert.equal(next.run.recipe.sku, 'A', 'new unpicked demand wins over older stock B despite historical A output');
   assert.deepEqual(next.run.allocations.map(row => [row.queueItemId, row.quantity]), [[newCard.id, 2]]);
   assert.equal(f.dispatch.getFdmProgress({ shop: f.shop, id: oldCard.id }).good, 2);
   const nextCommand = f.dispatch.claimFdmCommand({ shop: f.shop, bridgeId: 'bridge', workerId: 'worker' });
   assert.equal(f.dispatch.validateFdmCommandForStart({ shop: f.shop, bridgeId: 'bridge', id: nextCommand.id, workerId: 'worker' }).canStart, true);
+});
+
+test('a complete service scan queues separate same-SKU variant cards and Awaiting Parts reuses those exact requests', async t => {
+  const f = fixture(t);
+  f.setOrders([{ ...f.order('colours', 'A', 6), lineItems: ['Black', 'Tan'].map(variant => ({ id: variant,
+    sku: 'A', title: 'Part A', quantity: 3, currentQuantity: 3, unfulfilledQuantity: 3, variantId: variant, variantTitle: variant })) }]);
+  const first = await f.scan();
+  assert.equal(first.requiredQuantity, 6); assert.equal(first.createdCount, 2);
+  const cards = f.cards(), sources = f.lookahead.getFdmPrintRequestSources({ shop: f.shop });
+  assert.deepEqual(cards.map(card => [card.quantity, sources[card.id][0].variants[0].variantTitle]), [[3, 'Black'], [3, 'Tan']]);
+  assert.equal((await f.scan()).addedQuantity, 0); assert.deepEqual(f.cards(), cards);
+  f.setTrackers([{ orderId: 'colours', currentStageKey: 'awaiting_parts' }]);
+  f.setAwaiting([{ partSku: 'A', orders: [{ orderId: 'colours', quantity: 6, orderNumber: '#colours' }] }]);
+  const handoff = await f.scan(); assert.equal(handoff.createdCount, 0); assert.equal(handoff.addedQuantity, 0);
+  assert.deepEqual(f.cards().map(card => card.id), cards.map(card => card.id));
+  const after = f.lookahead.getFdmPrintRequestSources({ shop: f.shop });
+  assert.ok(cards.every(card => after[card.id][0].type === 'awaiting' && after[card.id][0].variants.length === 1));
+});
+
+test('variant sub-SKU cards use multiplied manufacturing quantities and label their ordered parent', async t => {
+  const f = fixture(t);
+  f.setSheetRow('ASSEMBLY', { type: 'ADAPTER', pickType: 'RACKED', components: ['A'],
+    componentItems: [{ sku: 'A', quantityMultiplier: 2, note: '3PCS' }] });
+  f.setOrders([{ ...f.order('assembled', 'ASSEMBLY', 2), lineItems: ['Red', 'Green'].map(variant => ({ id: variant,
+    sku: 'ASSEMBLY', title: 'Assembly', quantity: 1, currentQuantity: 1, unfulfilledQuantity: 1,
+    variantId: variant, variantTitle: variant })) }]);
+  const built = await f.scan(); assert.equal(built.requiredQuantity, 12); assert.equal(built.createdCount, 2);
+  const sources = f.lookahead.getFdmPrintRequestSources({ shop: f.shop });
+  assert.ok(f.cards().every(card => card.sku === 'A' && card.quantity === 6));
+  assert.deepEqual(f.cards().map(card => sources[card.id][0].variants.map(variant => [variant.context, variant.sourceSku, variant.quantity])),
+    [[['parent', 'ASSEMBLY', 6]], [['parent', 'ASSEMBLY', 6]]]);
 });

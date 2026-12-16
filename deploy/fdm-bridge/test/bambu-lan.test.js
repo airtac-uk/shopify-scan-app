@@ -6,7 +6,7 @@ const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { BambuLanPrinter, buildStartCommand, normalizeStatus, selectedTrays, isBlackPlaTray, tlsOptions } = require('../bambuLan');
+const { BambuLanPrinter, buildStartCommand, normalizeStatus, selectedTrays, isBlackPlaTray, colourHex, expectedColour, tlsOptions } = require('../bambuLan');
 
 const rawCertificate = Buffer.from('public test certificate');
 const config = extra => ({ model: 'H2S', host: '192.168.1.2', serial: 'TESTSERIAL123', accessCode: 'test-code',
@@ -24,6 +24,21 @@ function connection(extra = {}) {
   const driver = new BambuLanPrinter(config(extra), { mqtt: { connect: options => { calls.push({ connect: options }); return client; } } });
   const send = delta => client.emit('message', `device/${driver.config.serial}/report`, Buffer.from(JSON.stringify({ print: delta })));
   return { driver, client, calls, send };
+}
+function proveFeeds(driver, slots = driver.config.filamentSlots) {
+  const now = Date.now();
+  for (const slot of slots) driver.feedEvidenceAt.set(`${slot.amsId}:${slot.slotId}`, { materialAt: now, colourAt: now });
+}
+function multicolourRecipe() {
+  return { mode: 'multi_colour', sourceSha256: 'a'.repeat(64), nozzleMm: .4,
+    filamentDefinitions: [
+      { filamentIndex: 1, material: 'PLA', colourHex: '#000000', used: true },
+      { filamentIndex: 2, material: 'PLA', colourHex: '#FF0000', used: true },
+    ], filamentSlots: [{ amsId: 0, slotId: 0 }, { amsId: 0, slotId: 1 }],
+    filamentRouting: [
+      { filamentIndex: 1, amsId: 0, slotId: 0, material: 'PLA', colourHex: '#000000' },
+      { filamentIndex: 2, amsId: 0, slotId: 1, material: 'PLA', colourHex: '#FF0000' },
+    ] };
 }
 
 test('TLS requires the pinned public certificate and exact printer identity without disabling verification', () => {
@@ -60,6 +75,59 @@ test('only explicitly selected AMS or external spool slots establish known black
   assert.equal(normalizeStatus(value, 'now', config({ filamentSlots: [{ amsId: 254, slotId: 0 }] })).material, 'PLA');
   assert.equal(normalizeStatus(value, 'now', config({ filamentSlots: [{ amsId: 255, slotId: 0 }] })).material, undefined);
   assert.equal(normalizeStatus(value, 'now', config({ filamentSlots: [{ amsId: 0, slotId: 2 }] })).material, undefined);
+});
+
+test('selected feed telemetry reports the exact colour and never selects another feed by colour', () => {
+  const value = report({ ams: { ams: [{ id: '0', tray: [black(), black({ id: '1', tray_color: 'FF0000FF' })] }] } });
+  const red = normalizeStatus(value, 'now', config({ filamentSlots: [{ amsId: 0, slotId: 1 }] }));
+  assert.equal(red.material, 'PLA'); assert.equal(red.colourHex, '#FF0000');
+  assert.deepEqual(red.filamentFeeds, [
+    { amsId: 0, slotId: 0, material: 'PLA', colourHex: '#000000', verified: false, observedAt: null },
+    { amsId: 0, slotId: 1, material: 'PLA', colourHex: '#FF0000', verified: false, observedAt: null },
+  ], 'pure conversion without proof timestamps never claims a feed is verified');
+  const chosenBlack = normalizeStatus(value, 'now', config());
+  assert.equal(chosenBlack.colourHex, '#000000'); assert.equal(chosenBlack.filamentFeeds.length, 2);
+  const mixed = normalizeStatus(value, 'now', config({ filamentSlots: [{ amsId: 0, slotId: 0 }, { amsId: 0, slotId: 1 }] }));
+  assert.equal(mixed.material, 'PLA'); assert.equal(mixed.colourHex, undefined);
+  assert.equal(normalizeStatus(report({ ams: { ams: [{ id: '0', tray: [black({ tray_color: '00000000' })] }] } }), 'now', config()).colourHex, undefined);
+  assert.equal(colourHex('#161616FF'), '#000000'); assert.equal(colourHex('#161617'), '#161617');
+  assert.equal(expectedColour({}), '#000000');
+  assert.throws(() => expectedColour({ colour: 'Purple' }), { code: 'FDM_COLOUR_REQUIRED' });
+  assert.throws(() => expectedColour({ colour: 'Purple', colourHex: 'purple' }), { code: 'FDM_COLOUR_REQUIRED' });
+});
+
+test('explicit nonblack colour choices cannot reuse a black-only multi-ID mapping exception', () => {
+  const input = { printer: config({ singleBlackFeedForAllFilaments: true }), recipe: { colour: 'Purple', colourHex: '#8040C0' },
+    runId: 'run-colour', remoteName: 'airtac-run-colour.gcode.3mf', platePath: 'Metadata/plate_1.gcode', filamentCount: 3 };
+  assert.throws(() => buildStartCommand(input), /Map every filament/);
+  assert.deepEqual(buildStartCommand({ ...input, allFilamentsSingleColourPla: true }).print.ams_mapping, [0, 0, 0]);
+  assert.throws(() => buildStartCommand({ ...input, printer: config({ model: 'H2D' }), allFilamentsSingleColourPla: true }), /Map every filament/);
+});
+
+test('true multicolour starts preserve every explicit file-to-feed mapping without single-feed exceptions', () => {
+  const recipe = multicolourRecipe(), input = { printer: config({ singleBlackFeedForAllFilaments: true }), recipe,
+    runId: 'multi-job', remoteName: 'airtac-multi-job.gcode.3mf', platePath: 'Metadata/plate_1.gcode', filamentCount: 2,
+    sourceSha256: recipe.sourceSha256, allFilamentsBlackPla: true, allFilamentsSingleColourPla: true };
+  assert.deepEqual(buildStartCommand(input).print.ams_mapping, [0, 1]);
+  assert.deepEqual(buildStartCommand({ ...input, recipe: { ...recipe, filamentRouting: [...recipe.filamentRouting].reverse() } }).print.ams_mapping, [0, 1]);
+  for (const changed of [
+    { sourceSha256: 'b'.repeat(64) }, { filamentCount: 1 },
+    { recipe: { ...recipe, filamentSlots: [{ amsId: 0, slotId: 0 }] } },
+    { recipe: { ...recipe, filamentRouting: recipe.filamentRouting.slice(0, 1) } },
+    { recipe: { ...recipe, filamentRouting: [recipe.filamentRouting[0], recipe.filamentRouting[0]] } },
+  ]) assert.throws(() => buildStartCommand({ ...input, ...changed }), error => ['FDM_MAPPING_REQUIRED', 'FDM_SOURCE_CHANGED'].includes(error.code));
+  assert.throws(() => buildStartCommand({ ...input, printer: config({ model: 'H2D' }) }), /every H2D extruder/);
+  const h2d = buildStartCommand({ ...input, printer: config({ model: 'H2D' }), recipe: { ...recipe, extruderMapping: [0, 1] } });
+  assert.deepEqual(h2d.print.nozzle_mapping, [0, 1]);
+});
+
+test('inspected whole-plate single-colour mode expands one chosen feed only after explicit confirmation', () => {
+  const multi = multicolourRecipe(), recipe = { ...multi, mode: 'single_colour', singleColourPlateConfirmed: true,
+    colour: 'Red', colourHex: '#FF0000', filamentSlots: [{ amsId: 0, slotId: 1 }] };
+  const input = { printer: config(), recipe, sourceSha256: recipe.sourceSha256, filamentCount: 2,
+    runId: 'single-job', remoteName: 'airtac-single-job.gcode.3mf', platePath: 'Metadata/plate_1.gcode' };
+  assert.deepEqual(buildStartCommand(input).print.ams_mapping, [1, 1]);
+  assert.throws(() => buildStartCommand({ ...input, recipe: { ...recipe, singleColourPlateConfirmed: false } }), { code: 'FDM_MAPPING_REQUIRED' });
 });
 
 test('H2D uses explicit physical nozzle telemetry rather than an unrelated scalar diameter', () => {
@@ -109,6 +177,8 @@ test('capability telemetry ages independently and connection loss discards cache
   const f = connection(); await f.driver.connect(); f.send(report()); now += 30001;
   const pending = f.driver.freshStatus(100); f.send({ gcode_state: 'IDLE' });
   const stale = await pending; assert.equal(stale.nozzleMm, undefined); assert.equal(stale.material, undefined);
+  assert.equal(stale.colourHex, undefined);
+  assert.deepEqual(stale.filamentFeeds, [{ amsId: 0, slotId: 0, material: null, colourHex: null, verified: false, observedAt: null }]);
   f.client.emit('close'); assert.deepEqual(f.driver.report, {});
   f.client.emit('connect'); now++;
   const reconnected = f.driver.freshStatus(100); f.send({ gcode_state: 'IDLE' });
@@ -118,9 +188,71 @@ test('capability telemetry ages independently and connection loss discards cache
   await assert.rejects(wrong, /Fresh printer status/);
 });
 
+test('unrelated AMS or temperature updates cannot refresh a cached selected feed colour', async t => {
+  let now = 100000; t.mock.method(Date, 'now', () => now);
+  const f = connection(); await f.driver.connect(); f.send(report()); now += 30001;
+  const pending = f.driver.freshStatus(100);
+  f.send(report({ ams: { ams: [{ id: '0', tray: [black({ id: '1', tray_color: 'FF0000FF' })] }] } }));
+  const unrelated = await pending;
+  assert.equal(unrelated.material, undefined); assert.equal(unrelated.colourHex, undefined);
+  const temperature = f.driver.freshStatus(100);
+  f.send(report({ ams: { ams: [{ id: '0', tray: [{ id: '0', tray_type: 'PLA', nozzle_temp_min: '190' }] }] } }));
+  assert.equal((await temperature).colourHex, undefined, 'fresh material or temperature cannot prove the cached colour');
+  const verified = f.driver.freshStatus(100);
+  f.send(report({ ams: { ams: [{ id: '0', tray: [black({ tray_color: '161616FF' })] }] } }));
+  const known = await verified;
+  assert.equal(known.material, 'PLA'); assert.equal(known.colourHex, '#000000');
+});
+
+test('all observed AMS and external feeds are reported independently with explicit proof and unknown slots', async t => {
+  let now = 100000; t.mock.method(Date, 'now', () => now);
+  const f = connection(); await f.driver.connect();
+  const inventory = report({ ams: { ams: [
+    { id: '0', tray: [black(), black({ id: '1', tray_color: 'FF0000FF' }), { id: '2' }] },
+    { id: '128', tray: [{ id: '0', tray_type: 'PETG', tray_color: 'FFFFFFff' }] },
+  ] }, vir_slot: [{ id: '254', tray_type: 'PLA', tray_color: '057748FF' }] });
+  const pending = f.driver.freshStatus(100); f.send(inventory);
+  const status = await pending;
+  assert.equal(status.material, 'PLA'); assert.equal(status.colourHex, '#000000');
+  assert.deepEqual(status.filamentFeeds, [
+    { amsId: 0, slotId: 0, material: 'PLA', colourHex: '#000000', verified: true, observedAt: new Date(now).toISOString() },
+    { amsId: 0, slotId: 1, material: 'PLA', colourHex: '#FF0000', verified: true, observedAt: new Date(now).toISOString() },
+    { amsId: 0, slotId: 2, material: null, colourHex: null, verified: false, observedAt: null },
+    { amsId: 128, slotId: 0, material: 'PETG', colourHex: '#FFFFFF', verified: true, observedAt: new Date(now).toISOString() },
+    { amsId: 254, slotId: 0, material: 'PLA', colourHex: '#057748', verified: true, observedAt: new Date(now).toISOString() },
+  ]);
+  now += 30001;
+  const alternateOnly = f.driver.freshStatus(100);
+  f.send({ gcode_state: 'IDLE', nozzle_diameter: '.4', ams: { ams: [{ id: '0', tray: [black({ id: '1', tray_color: 'FF0000FF' })] }] } });
+  const mixedAge = await alternateOnly;
+  assert.equal(mixedAge.material, undefined, 'the configured default is not silently replaced by another feed');
+  assert.equal(mixedAge.filamentFeeds.find(feed => feed.amsId === 0 && feed.slotId === 0).verified, false);
+  assert.equal(mixedAge.filamentFeeds.find(feed => feed.amsId === 0 && feed.slotId === 1).verified, true,
+    'a fresh alternate stays visible even when the default feed is stale');
+  assert.equal(mixedAge.filamentFeeds.length, 5, 'partial updates preserve other known IDs without refreshing their proof');
+});
+
+test('an explicit alternate PLA feed is verified by recipe without changing the configured default or guessed routing', async t => {
+  t.mock.method(Date, 'now', () => 100000);
+  const f = connection(); await f.driver.connect();
+  const pending = f.driver.freshStatus(100);
+  f.send(report({ ams: { ams: [{ id: '0', tray: [black(), black({ id: '1', tray_color: 'FF0000FF' })] }] } }));
+  const status = await pending;
+  assert.equal(status.material, 'PLA'); assert.equal(status.colourHex, '#000000');
+  const slots = Array.from({ length: 4 }, () => ({ amsId: 0, slotId: 1 }));
+  const recipe = { nozzleMm: .4, colour: 'Red', colourHex: '#FF0000', filamentSlots: slots };
+  assert.doesNotThrow(() => f.driver.assertReady(status, { clearanceJobKey: null, recipe }));
+  const payload = buildStartCommand({ printer: f.driver.config, recipe, filamentCount: 4, runId: 'explicit-alternate',
+    remoteName: 'airtac-explicit-alternate.gcode.3mf', platePath: 'Metadata/plate_1.gcode' });
+  assert.deepEqual(payload.print.ams_mapping, [1, 1, 1, 1]);
+  assert.deepEqual(f.driver.config.filamentSlots, [{ amsId: 0, slotId: 0 }]);
+  assert.equal(f.calls.some(call => call.message?.print?.command === 'project_file'), false);
+});
+
 test('final local validation checks the clearance job, selected black PLA and each H2D nozzle', () => {
   const f = connection({ model: 'H2D', extruderMapping: [1] });
   f.driver.report = report({ device: { nozzle: { info: [{ id: 1, diameter: .4 }] } } });
+  proveFeeds(f.driver);
   const status = { state: 'idle', jobKey: 'cleared-job', observedAt: new Date().toISOString(), nozzleMm: .4, material: 'PLA' };
   const command = { clearanceJobKey: 'cleared-job', run: { clearanceJobKey: 'wrong-nested-value' },
     recipe: { nozzleMm: .4, filamentSlots: [{ amsId: 0, slotId: 0 }], extruderMapping: [1] } };
@@ -132,6 +264,54 @@ test('final local validation checks the clearance job, selected black PLA and ea
   f.driver.report.device.nozzle.info[0].diameter = .4;
   f.driver.report.ams.ams[0].tray[0].tray_color = '0A2989FF';
   assert.throws(() => f.driver.assertReady(status, command), /requested filament slots/);
+});
+
+test('local validation verifies the selected colour in every explicitly mapped feed and preserves black aliases', () => {
+  const f = connection();
+  const status = { state: 'idle', jobKey: null, observedAt: new Date().toISOString(), nozzleMm: .4, material: 'PLA' };
+  const command = { clearanceJobKey: null, recipe: { nozzleMm: .4, colour: 'Red', colourHex: '#FF0000' } };
+  f.driver.report = report({ ams: { ams: [{ id: '0', tray: [black(), black({ id: '1', tray_color: 'FF0000FF' })] }] } });
+  proveFeeds(f.driver, [{ amsId: 0, slotId: 0 }, { amsId: 0, slotId: 1 }]);
+  assert.throws(() => f.driver.assertReady(status, command), { code: 'FDM_COLOUR_MISMATCH' });
+  command.recipe.filamentSlots = [{ amsId: 0, slotId: 1 }];
+  assert.doesNotThrow(() => f.driver.assertReady(status, command));
+  command.recipe.filamentSlots.push({ amsId: 0, slotId: 0 });
+  assert.throws(() => f.driver.assertReady(status, command), { code: 'FDM_COLOUR_MISMATCH' });
+  command.recipe.filamentSlots = [{ amsId: 0, slotId: 2 }];
+  assert.throws(() => f.driver.assertReady(status, command), { code: 'FDM_COLOUR_UNVERIFIED' });
+  delete command.recipe.filamentSlots; delete command.recipe.colour; delete command.recipe.colourHex;
+  f.driver.report.ams.ams[0].tray[0].tray_color = '161616FF';
+  assert.doesNotThrow(() => f.driver.assertReady(status, command), 'legacy black accepts the verified Bambu RFID black');
+});
+
+test('multicolour local checks verify each routed colour independently rather than one global colour', () => {
+  const f = connection(), recipe = multicolourRecipe();
+  f.driver.report = report({ ams: { ams: [{ id: '0', tray: [black(), black({ id: '1', tray_color: 'FF0000FF' })] }] } });
+  proveFeeds(f.driver, recipe.filamentSlots);
+  const status = { state: 'idle', jobKey: null, observedAt: new Date().toISOString(), nozzleMm: .4, material: 'PLA' };
+  assert.doesNotThrow(() => f.driver.assertReady(status, { clearanceJobKey: null, recipe }));
+  f.driver.report.ams.ams[0].tray[1].tray_color = '00FF00FF';
+  assert.throws(() => f.driver.assertReady(status, { clearanceJobKey: null, recipe }),
+    error => error.code === 'FDM_COLOUR_MISMATCH' && /file filament 2/.test(error.message));
+});
+
+test('recipe-selected feeds need their own fresh material and colour evidence even when the configured feed is current', async t => {
+  let now = 100000; t.mock.method(Date, 'now', () => now);
+  const f = connection(); await f.driver.connect();
+  f.send(report({ ams: { ams: [{ id: '0', tray: [black(), black({ id: '1' })] }] } }));
+  now += 30001;
+  const pending = f.driver.freshStatus(100); f.send(report());
+  const status = await pending;
+  assert.equal(status.material, 'PLA'); assert.equal(status.colourHex, '#000000');
+  const command = { clearanceJobKey: null, recipe: { nozzleMm: .4, filamentSlots: [{ amsId: 0, slotId: 1 }] } };
+  assert.throws(() => f.driver.assertReady(status, command), { code: 'FDM_COLOUR_UNVERIFIED' });
+  for (const evidence of [{ materialAt: now, colourAt: now - 30001 }, { materialAt: now - 30001, colourAt: now },
+    { materialAt: now, colourAt: now + 1 }, { materialAt: now + 1, colourAt: now }]) {
+    f.driver.feedEvidenceAt.set('0:1', evidence);
+    assert.throws(() => f.driver.assertReady(status, command), { code: 'FDM_COLOUR_UNVERIFIED' });
+  }
+  f.send({ ams: { ams: [{ id: '0', tray: [black({ id: '1' })] }] } });
+  assert.doesNotThrow(() => f.driver.assertReady(status, command), 'fresh evidence for the actual recipe feed permits verification');
 });
 
 test('a print start is one QoS-zero publish with no offline queue or automatic retry', async () => {

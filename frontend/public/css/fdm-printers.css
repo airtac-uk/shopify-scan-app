@@ -71,11 +71,34 @@
 .fdm-printer-reconcile p { font-size: 14px; line-height: 1.5; }
 .fdm-reconcile-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .fdm-reconcile-actions button { width: 100%; min-height: 52px; padding: 10px; font-size: 14px; }
+.fdm-next-review { margin: 16px 0; padding: 14px; border: 1px solid #536f8e; border-radius: 8px; overflow-wrap: anywhere; }
+.fdm-next-review h3 { margin: 0 0 8px; font-size: 18px; }
+.fdm-next-review p { margin: 8px 0; font-size: 14px; line-height: 1.5; }
+.fdm-next-review label { display: grid; gap: 8px; margin: 15px 0; font-size: 14px; font-weight: 700; }
+.fdm-next-review select, .fdm-next-review input:not([type="checkbox"]) { width: 100%; min-height: 48px; padding: 9px; box-sizing: border-box; font-size: 16px; }
+.fdm-next-review button, .fdm-next-review__open { width: 100%; min-height: 48px; padding: 10px; margin: 10px 0 0; font-size: 15px; }
+.fdm-next-review .fdm-next-review__setup { background: #283b50; }
+.fdm-next-review .fdm-next-review__check { display: flex; align-items: flex-start; gap: 10px; line-height: 1.5; }
+.fdm-next-review__check input { flex: 0 0 auto; width: 24px; height: 24px; margin: 0; }
+.fdm-next-review__sources { margin: 12px 0; font-size: 14px; line-height: 1.5; }
+.fdm-next-review__sources ul { margin: 6px 0 0; padding-left: 18px; }
+.fdm-next-review__sources li { margin: 5px 0; }
+.fdm-next-review__sources li > div { margin: 5px 0; color: #a7b6c6; font-size: 13px; }
+.fdm-next-review__colours { margin: 12px 0; padding: 10px; border-radius: 6px; background: rgba(83, 133, 184, .08); font-size: 13px; line-height: 1.5; }
+.fdm-next-review__colours ul { margin: 5px 0; padding-left: 18px; }
+.fdm-next-review__warning { color: #ffc0a5; }
+.fdm-next-review__suggestion { color: #a9d5ff; }
+.fdm-next-review__ready { color: #a9edce; }
 html.theme-light .fdm-printer-card { background: #fff; border-color: #c7d2de; }
 html.theme-light .fdm-printer-model, html.theme-light .fdm-printer-card dt, html.theme-light .fdm-printer-progress-text, html.theme-light .fdm-printer-block, html.theme-light .fdm-printer-request, html.theme-light .fdm-recipes-heading p, html.theme-light .fdm-recipe-row p { color: #43596c; }
 html.theme-light .fdm-printers-status[data-type="error"], html.theme-light .fdm-printer-request[data-type="error"] { color: #a42720; }
 html.theme-light .fdm-printers-status[data-type="success"] { color: #246744; }
 html.theme-light .fdm-recipe-target { background: #e5eef8; }
 html.theme-light .fdm-recipe-defaults { color: #43596c; }
+html.theme-light .fdm-next-review { border-color: #9ab1c9; }
+html.theme-light .fdm-next-review__sources li > div { color: #43596c; }
+html.theme-light .fdm-next-review__warning { color: #9b431e; }
+html.theme-light .fdm-next-review__suggestion { color: #245b96; }
+html.theme-light .fdm-next-review__ready { color: #246744; }
 @media (max-width: 1000px) { .fdm-printer-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .fdm-printer-card { padding: 18px; } }
 @media (max-width: 650px) { .fdm-printer-grid { grid-template-columns: 1fr; } .fdm-recipe-form, .fdm-advanced-profiles { grid-template-columns: 1fr; } .fdm-recipes-panel { padding: 16px; } .fdm-recipes-panel details { padding: 12px; } .fdm-recipe-row { align-items: flex-start; } }
