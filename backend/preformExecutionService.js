@@ -101,7 +101,7 @@ function createPreformExecutionService({ localService = require('./preformBuildS
       res.setHeader('Cache-Control', 'private, no-store');
       const size = response.headers.get('content-length');
       if (size) res.setHeader('Content-Length', size);
-      if (filename) res.setHeader('Content-Disposition', `attachment; filename="${String(filename).replace(/[^A-Za-z0-9._-]/g, '_')}"`);
+      if (filename) res.setHeader('Content-Disposition', `attachment; filename="${String(filename).replace(/[^A-Za-z0-9 ._-]/g, '_')}"`);
       await pipeline(response.body, res);
     },
     async sendPreformTaskDiagnostic({ shop, task, res }) {

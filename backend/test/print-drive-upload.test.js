@@ -47,6 +47,7 @@ function fixture({ existing = [], failStart = false, badChecksum = false, badSes
       : name === './preformModelImporter' ? require('../preformModelImporter')
       : name === './preformCandidatePlanner' ? require('../preformCandidatePlanner')
       : name === './preformFilePreflight' ? require('../preformFilePreflight')
+      : name === './preformBuildNames' ? require('../preformBuildNames')
         : name === 'node-fetch' ? fetch : name === './pickListService' ? { normalizeSku: (s) => String(s || '').trim().toUpperCase() } : name === './preformProjects' ? require('../preformProjects') : name === './printQueueService' ? require('../printQueueService') : require(name),
   });
   vm.runInContext(source, context);

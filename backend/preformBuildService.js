@@ -15,6 +15,7 @@ const { createPreformModelImporter } = require('./preformModelImporter');
 const { createPreformPartMetricsCache, readNativePartMetrics, estimatePlanningCost } = require('./preformPartMetrics');
 const { createPreformCandidatePlanner, assignPlanningPriorities } = require('./preformCandidatePlanner');
 const { filePartKey, createPreformFileCheck, normalizePreformFileCheck } = require('./preformFilePreflight');
+const { preformBuildName } = require('./preformBuildNames');
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 const DRIVE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
@@ -1631,7 +1632,7 @@ async function getPreformScene(sceneId) {
   return preformRequest('/v1/scene/get/', { scene_id: sceneId });
 }
 
-async function savePreformProject({ buildId, buildDir, sceneIds }) {
+async function savePreformProject({ buildId, buildDir, sceneIds, createdAt }) {
   if (!sceneIds.length) throw new Error('Cannot export a PreForm project without any packed scenes.');
   const outputRoot = String(process.env.PREFORM_OUTPUT_DIR || '').trim();
   // A shared output directory must still keep every saved revision immutable.
@@ -1645,7 +1646,7 @@ async function savePreformProject({ buildId, buildDir, sceneIds }) {
   preformLog('Saving all packed scenes in one PreForm project.', { buildId, sceneIds, formFilePath });
   await preformRequest('/v1/scene/save/?async=false', {
     scene_ids: sceneIds,
-    project_name: buildId,
+    project_name: preformBuildName({ id: buildId, createdAt, total: sceneIds.length }),
     file: formFilePath,
   });
   reportPreformProgress({ stage: 'saving', completed: sceneIds.length, total: sceneIds.length, unit: 'builds' });
@@ -2286,6 +2287,9 @@ async function createPreformBuilds({ buildId, buildDir, parts, settings = {} }) 
     const planned = await planPreformJobBuilds({ buildId, buildDir, scenePayload, jobs: modelJobs,
       packingConfig, createdSceneIds, planningContext: settings.planning });
     const builds = planned.builds;
+    builds.forEach((build, index) => {
+      build.displayName = preformBuildName({ id: build.buildId, index: index + 1, total: builds.length });
+    });
     const packAttempts = planned.packing.packAttempts;
 
     preformLog('PreForm build planning complete.', {
@@ -2627,7 +2631,8 @@ async function preparePreformBuildFromQueueItems(items, settings = {}) {
   reportPreformProgress({ stage: 'starting' });
   const needsPrintedItems = (Array.isArray(items) ? items : [])
     .filter((item) => isPreformQueueItemEligible(item) && String(item?.stageKey || '').trim() === 'needs_printed');
-  const buildId = `sls-build-${new Date().toISOString().replace(/[:.]/g, '-')}-${crypto.randomBytes(3).toString('hex')}`;
+  const createdAt = new Date().toISOString();
+  const buildId = `sls-build-${createdAt.replace(/[:.]/g, '-')}-${crypto.randomBytes(3).toString('hex')}`;
   const buildRoot = path.resolve(process.env.PRINT_STL_DOWNLOAD_DIR || DEFAULT_DOWNLOAD_ROOT);
   cleanupPreformBuildRoot(buildRoot);
   const buildDir = path.join(buildRoot, buildId);
@@ -2637,7 +2642,7 @@ async function preparePreformBuildFromQueueItems(items, settings = {}) {
   const { resolvedParts, missingFiles, skippedCustomItems } = await resolvePreformBuildParts(buildParts, settings, buildDir);
   const manifest = {
     buildId,
-    createdAt: new Date().toISOString(),
+    createdAt,
     buildDir,
     sourceStage: 'needs_printed',
     queueItemCount: needsPrintedItems.length,
@@ -2979,6 +2984,8 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
     for (let index = 0; index < builds.length; index += 1) {
       await validateSavedPreformScene({ sceneId: sceneIds[index], build: builds[index] });
       builds[index].sceneIndex = index + 1;
+      builds[index].displayName = preformBuildName({ id: builds[index].buildId,
+        createdAt: manifest.createdAt || project.createdAt, index: index + 1, total: builds.length });
     }
     manifest.preformBuilds = builds;
     manifest.preformSceneCount = builds.length;
@@ -2986,10 +2993,12 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
     manifest.parts = summarizeBuildJobs(builds.flatMap((build) => build.jobs || []));
     manifest.modelInstanceCount = builds.reduce((sum, build) => sum + build.importedCount, 0);
     manifest.queueItemIds = (manifest.sourceQueueItems || []).map((item) => Number(item.id));
-    manifest.preformFormFilePath = await savePreformProject({ buildId: project.id, buildDir: directory, sceneIds });
+    manifest.preformFormFilePath = await savePreformProject({ buildId: project.id, buildDir: directory, sceneIds,
+      createdAt: manifest.createdAt || project.createdAt });
     if (operation === 'release') {
       const releasedIds = sceneIds.filter((_, index) => builds[index].releasedAt);
-      manifest.exportFilePath = await savePreformProject({ buildId: `${project.id}-ready`, buildDir: directory, sceneIds: releasedIds });
+      manifest.exportFilePath = await savePreformProject({ buildId: `${project.id}-ready`, buildDir: directory, sceneIds: releasedIds,
+        createdAt: manifest.createdAt || project.createdAt });
     }
     fs.writeFileSync(path.join(directory, 'manifest.json'), JSON.stringify(manifest, null, 2));
     return { manifest, addedCount, notFitCount, acceptedParts, notFitParts, unavailableParts, recoveredParts, repackedBuildCount,

@@ -219,6 +219,7 @@ function fixture(t, { files = [file('A'), file('B')], capacity = 2, partMassKg =
       if (name === './preformModelImporter') return require('../preformModelImporter');
       if (name === './preformCandidatePlanner') return require('../preformCandidatePlanner');
       if (name === './preformFilePreflight') return require('../preformFilePreflight');
+      if (name === './preformBuildNames') return require('../preformBuildNames');
       return require(name);
     },
   });
@@ -256,7 +257,10 @@ test('mixed quantities overflow into three complete builds, exactly once, with 4
   const exports = f.calls.filter((call) => call.path === '/v1/scene/save/');
   assert.equal(exports.length, 1, 'one export request for all builds');
   assert.deepEqual(exports[0].body.scene_ids, clean(result.preform.builds.map((build) => build.sceneId)));
-  assert.equal(exports[0].body.project_name, result.manifest.buildId);
+  const { preformBuildName } = require('../preformBuildNames');
+  assert.equal(exports[0].body.project_name, preformBuildName({ id: result.manifest.buildId, total: 3 }));
+  assert.deepEqual(clean(result.preform.builds.map(build => build.displayName)), clean(result.preform.builds.map((build, index) =>
+    preformBuildName({ id: build.buildId, index: index + 1, total: 3 }))));
   assert.deepEqual(fs.readdirSync(result.manifest.buildDir).filter((name) => name.endsWith('.form')), [`${result.manifest.buildId}.form`]);
   assert.deepEqual(JSON.parse(fs.readFileSync(result.preform.formFilePath, 'utf8')).map((models) => models.length), [2, 2, 1]);
   for (const build of result.preform.builds) {

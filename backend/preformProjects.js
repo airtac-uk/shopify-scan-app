@@ -4,6 +4,7 @@ const IDEAL_PACKING_DENSITY = 0.3;
 const { syncPreformOverstockQueue } = require('./preformOverstockQueue');
 const { getPreformReviewStatus, makePreformReviewError } = require('./preformReviewStatus');
 const { hasPreformBuildCages, isPreformBuildPackingVerified } = require('./preformPackingValidation');
+const { preformBuildName, preformProjectName } = require('./preformBuildNames');
 
 function getBuildReadiness(build) {
   const heightRatio = Number(build.heightRatio) || 0;
@@ -48,12 +49,14 @@ function summarizeProject(manifest) {
   const builds = (manifest.preformBuilds || []).map((build, index) => ({
     key: build.buildId,
     index: index + 1,
+    displayName: preformBuildName({ id: build.buildId, createdAt: manifest.createdAt,
+      index: index + 1, total: manifest.preformBuilds.length }),
     state: manifest.returnedToQueueAt ? 'returned' : manifest.approvedAt ? 'approved'
       : build.releasedAt ? 'released' : (getBuildReadiness(build).eligible ? 'ready' : 'open'),
     readiness: getBuildReadiness(build),
     count: build.importedCount,
   }));
-  return { builds, approvedAt: manifest.approvedAt || null, returnedToQueueAt: manifest.returnedToQueueAt || null,
+  return { builds, displayName: preformProjectName(manifest), approvedAt: manifest.approvedAt || null, returnedToQueueAt: manifest.returnedToQueueAt || null,
     isRedundant: Boolean(manifest.returnedToQueueAt),
     statusLabel: manifest.returnedToQueueAt ? 'Redundant — parts returned to queue' : manifest.approvedAt ? 'Builds approved' : null,
     hasIssues: Boolean(manifest.missingFiles?.length || manifest.skippedCustomItems?.length),
@@ -144,11 +147,15 @@ function createPreformProjectStore(db) {
       return db.prepare(`SELECT id, revision, createdAt, updatedAt, summaryJson, manifestJson, reviewErrorJson FROM preform_projects
         WHERE shop = ? AND status != 'returned' AND (status NOT IN ('released', 'approved') OR id IN (
           SELECT id FROM preform_projects WHERE shop = ? AND status IN ('released', 'approved') ORDER BY updatedAt DESC LIMIT 25
-        )) ORDER BY status IN ('released', 'approved'), updatedAt DESC`).all(shop, shop).map((row) => ({
-          id: row.id, revision: row.revision, createdAt: row.createdAt, updatedAt: row.updatedAt, ...JSON.parse(row.summaryJson),
-          reviewStatus: getPreformReviewStatus({ manifest: JSON.parse(row.manifestJson),
-            reviewError: row.reviewErrorJson ? JSON.parse(row.reviewErrorJson) : null }),
-        }));
+        )) ORDER BY status IN ('released', 'approved'), updatedAt DESC`).all(shop, shop).map((row) => {
+          const manifest = { ...JSON.parse(row.manifestJson), buildId: row.id };
+          manifest.createdAt ||= row.createdAt;
+          return { id: row.id, revision: row.revision, createdAt: row.createdAt, updatedAt: row.updatedAt,
+            ...summarizeProject(manifest),
+            reviewStatus: getPreformReviewStatus({ manifest,
+              reviewError: row.reviewErrorJson ? JSON.parse(row.reviewErrorJson) : null }),
+          };
+        });
     },
     approvePreformProject({ shop, id, expectedRevision, userId }) {
       return db.transaction(() => {

@@ -119,9 +119,9 @@ test('remote downloads stream native bytes and reject traversal, other projects 
   const chunks = [], headers = {};
   const response = new Writable({ write(chunk, encoding, done) { chunks.push(chunk); done(); } });
   response.setHeader = (key, value) => { headers[key] = value; };
-  await f.service.sendPreformArtifact({ shop, manifest: manifest(), file: manifest().preformFormFilePath, filename: 'review.form', res: response });
+  await f.service.sendPreformArtifact({ shop, manifest: manifest(), file: manifest().preformFormFilePath, filename: '16-12 1 of 4 - review.form', res: response });
   assert.equal(Buffer.concat(chunks).toString(), 'native FORM bytes');
-  assert.match(headers['Content-Disposition'], /review.form/);
+  assert.equal(headers['Content-Disposition'], 'attachment; filename="16-12 1 of 4 - review.form"');
   for (const file of [`${root}/../other/form.form`, `${root}/%2e%2e/other.form`, `${root}-other/file.form`, 'https://unexpected/file.form']) {
     await assert.rejects(f.service.sendPreformArtifact({ shop, manifest: manifest(), file, res: response }));
   }

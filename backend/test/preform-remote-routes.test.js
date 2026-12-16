@@ -9,9 +9,14 @@ const { createPreformProjectStore } = require('../preformProjects');
 const { createPreformTaskStore } = require('../preformTasks');
 const { createPreformTaskRunner } = require('../preformTaskRunner');
 const { createPreformProjectRouter, savePreparedPreformProject, prepareAndSavePreformProject } = require('../preformProjectRoutes');
+const { preformDownloadName } = require('../preformBuildNames');
 
 const shop = 'shop-a.myshopify.com';
 const clone = value => JSON.parse(JSON.stringify(value));
+const downloadName = (fixture, kind) => {
+  const project = fixture.project();
+  return preformDownloadName({ ...project.manifest, createdAt: project.manifest.createdAt || project.createdAt }, kind);
+};
 function fixture(t, { remote = true, failUpdate = false, failCommit = false, artifactError = false, released = false,
   sheetRows = [], catalogItems = [], configureManifest = () => {},
   recovery = { entries: [], readyCount: 0, orientationRequiredCount: 0 }, pendingParts = [] } = {}) {
@@ -125,8 +130,8 @@ test('remote review and released exports dispatch authenticated tenant artifact 
   assert.equal(review.ended, 'remote bytes');
   assert.equal(review.downloaded, null);
   assert.deepEqual(f.sent.map(call => ({ shop: call.shop, file: call.file, filename: call.filename })), [
-    { shop, file: f.files.review, filename: 'sls-build-route-review.form' },
-    { shop, file: f.files.ready, filename: 'sls-build-route-ready.form' },
+    { shop, file: f.files.review, filename: downloadName(f, 'review') },
+    { shop, file: f.files.ready, filename: downloadName(f, 'ready') },
   ]);
   assert.equal(review.headers['Cache-Control'], 'private, no-store');
 });
@@ -159,8 +164,8 @@ test('existing local review, export and preview downloads retain filesystem beha
   const review = await f.call('GET', '/api/preform-projects/:id/review');
   const ready = await f.call('GET', '/api/preform-projects/:id/export');
   const preview = await f.call('GET', '/api/preform-projects/:id/scenes/:scene/preview/:purpose', { params: { scene: 'scene-1', purpose: 'queued' } });
-  assert.deepEqual(review.downloaded, { file: f.files.review, filename: 'sls-build-route-review.form' });
-  assert.deepEqual(ready.downloaded, { file: f.files.ready, filename: 'sls-build-route-ready.form' });
+  assert.deepEqual(review.downloaded, { file: f.files.review, filename: downloadName(f, 'review') });
+  assert.deepEqual(ready.downloaded, { file: f.files.ready, filename: downloadName(f, 'ready') });
   assert.equal(preview.file, f.files.queued);
   assert.equal(f.sent.length, 0);
 });
@@ -409,7 +414,7 @@ for (const operation of ['repack', 'rebuild']) {
     assert.equal(review.status, 200);
     assert.equal(review.headers['X-PreForm-Review-Status'], 'warning');
     assert.equal(f.sent.at(-1).file, f.files.review);
-    assert.equal(f.sent.at(-1).filename, 'sls-build-route-WARNING-REVIEW-ONLY.form');
+    assert.equal(f.sent.at(-1).filename, downloadName(f, 'review').replace(/\.form$/, '-WARNING-REVIEW-ONLY.form'));
   });
 }
 

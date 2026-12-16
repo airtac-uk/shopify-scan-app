@@ -164,6 +164,26 @@ test('planned builds show compact printer batches while keeping absolute build n
   assert.equal(f.element('buildApprove').disabled, false);
 });
 
+test('readable names lead project and build selectors and can be copied for the selected PreForm upload', async () => {
+  const f = fixture('print-build.js');
+  const initial = project();
+  initial.displayName = '16/12 1 of 3 - project-checksum';
+  initial.builds = [1, 2, 3].map(index => ({ ...clone(initial.builds[0]), key: `scene-${index}`, index,
+    displayName: `16/12 ${index} of 3 - build-checksum-${index}` }));
+  f.setProject(initial);
+  f.run('renderSavedProjectChoices();');
+  assert.match(f.element('buildProjectSelect').innerHTML, />16\/12 1 of 3 - project-checksum/);
+  assert.match(f.element('buildSceneSelect').innerHTML, />16\/12 2 of 3 - build-checksum-2/);
+  f.run("activeBuildKey = 'scene-2'; renderBuildProject(); window.navigator = { clipboard: { writeText: async value => { window.copiedBuildName = value; } } };");
+  assert.equal(f.element('buildPartsTitle').textContent, initial.builds[1].displayName);
+  assert.equal(f.element('buildCopyName').disabled, false);
+  await f.run('copySelectedBuildName()');
+  assert.equal(f.run('window.copiedBuildName'), initial.builds[1].displayName);
+  assert.match(f.element('buildStatus').textContent, /Paste this into the build name in PreForm/);
+  f.run('savedProject.isRedundant = true; renderBuildProject();');
+  assert.equal(f.element('buildCopyName').disabled, true);
+});
+
 test('legacy and invalid batch metadata keep existing labels and cannot inject batch markup', () => {
   const f = fixture('print-build.js');
   f.setProject();

@@ -7,6 +7,7 @@ const vm = require('node:vm');
 const Database = require('better-sqlite3');
 const { createPreformProjectStore, getBuildReadiness, getReleasedQueueItemIds } = require('../preformProjects');
 const { createPreformProjectRouter, serializePreformProject } = require('../preformProjectRoutes');
+const { preformDownloadName } = require('../preformBuildNames');
 const source = fs.readFileSync(path.join(__dirname, '../preformBuildService.js'), 'utf8');
 const clone = (value) => JSON.parse(JSON.stringify(value));
 const dimensions = { x: 165, y: 165, z: 300 };
@@ -73,6 +74,7 @@ function fixture(t, { capacity = 3, builds = [['A']], queueItems = [card(1)], fa
       if (name === './preformModelImporter') return require('../preformModelImporter');
       if (name === './preformCandidatePlanner') return require('../preformCandidatePlanner');
       if (name === './preformFilePreflight') return require('../preformFilePreflight');
+      if (name === './preformBuildNames') return require('../preformBuildNames');
       if (name === './pickListService') return { normalizeSku: (sku) => String(sku || '').toUpperCase() };
       if (name === './printQueueService') return require('../printQueueService');
       if (name === './preformProjects') return require('../preformProjects');
@@ -1138,13 +1140,43 @@ test('review downloads serve all saved scenes immediately without releasing or r
   const result = await a.call('GET', '/api/preform-projects/:id/review');
   assert.equal(result.status, 200);
   assert.equal(result.data.file, f.form);
-  assert.equal(result.data.filename, `${f.project.id}-review.form`);
+  assert.equal(result.data.filename, preformDownloadName({ ...f.project.manifest, createdAt: f.project.createdAt }));
+  assert.match(result.data.filename, /^\d{2}-\d{2} 1 of 2 - /);
   assert.equal(JSON.parse(fs.readFileSync(result.data.file, 'utf8')).length, 2);
   assert.match(serializePreformProject(f.project).reviewDownloadUrl, /\/review$/);
   assert.equal(f.store.getPreformProject({ shop: 'shop-a', id: f.project.id }).revision, 1);
   assert.deepEqual(f.store.getPrintBuildReservations({ shop: 'shop-a' }), reservations);
   assert.ok(f.db.prepare('SELECT stageKey FROM print_queue_items').all().every((row) => row.stageKey === 'needs_printed'));
   assert.equal(f.calls.length, 0, 'download uses the saved file without contacting PreForm');
+});
+
+test('project and build labels have stable London date prefixes and exact positions while keys remain unchanged', t => {
+  const f = fixture(t, { builds: [['A'], ['B'], ['A']], queueItems: [card(1), card(2, 'B'), card(3)] });
+  const manifest = { ...clone(f.manifest), createdAt: '2026-07-01T23:30:00Z' };
+  const saved = f.store.savePreformProjectRecord({ shop: 'shop-a', id: f.project.id, expectedRevision: 1, manifest });
+  const serialized = serializePreformProject(saved);
+  assert.equal(serialized.displayName, `02/07 1 of 3 - ${saved.id}`);
+  assert.deepEqual(serialized.builds.map(build => build.displayName), manifest.preformBuilds.map((build, index) =>
+    `02/07 ${index + 1} of 3 - ${build.buildId}`));
+  assert.deepEqual(serialized.builds.map(build => build.key), manifest.preformBuilds.map(build => build.buildId));
+  f.db.prepare('UPDATE preform_projects SET summaryJson = ? WHERE id = ?').run(JSON.stringify({ builds: [] }), saved.id);
+  const listed = f.store.listPreformProjects({ shop: 'shop-a' })[0];
+  assert.equal(listed.displayName, serialized.displayName);
+  assert.deepEqual(listed.builds.map(build => build.displayName), serialized.builds.map(build => build.displayName));
+  assert.equal(f.calls.length, 0, 'display labels do not reopen or repack saved geometry');
+});
+
+test('dated review download names retain warning and redundant markers for incomplete or returned builds', async t => {
+  const f = fixture(t);
+  const manifest = { ...clone(f.manifest), createdAt: '2026-12-14T12:00:00Z', missingFiles: [{ sku: 'MISSING' }] };
+  f.store.savePreformProjectRecord({ shop: 'shop-a', id: f.project.id, expectedRevision: 1, manifest });
+  const a = api(f);
+  const warning = await a.call('GET', '/api/preform-projects/:id/review');
+  assert.match(warning.data.filename, /^14-12 1 of 1 - .*?-review-WARNING-REVIEW-ONLY\.form$/);
+  const current = f.store.getPreformProject({ shop: 'shop-a', id: f.project.id });
+  f.store.returnPreformProjectToQueue({ shop: 'shop-a', id: current.id, expectedRevision: current.revision, userId: 'Operator' });
+  const returned = await a.call('GET', '/api/preform-projects/:id/review');
+  assert.match(returned.data.filename, /^14-12 1 of 1 - .*?-review-REDUNDANT-DO-NOT-PRINT\.form$/);
 });
 
 test('review downloads reject missing files and files outside the saved project', async (t) => {

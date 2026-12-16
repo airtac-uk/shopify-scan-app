@@ -7,6 +7,7 @@ const { applySheetPackingFlags, canCageSheetRow, isPreformQueueItemEligible } = 
 const { preformErrorDiagnostics } = require('./preformPackingDiagnostics');
 const { getPreformPlanningContext, getPreformProjectPlanningItems } = require('./preformPlanningContext');
 const { FILE_CHECK_OPERATIONS, checkPreformOperationFiles } = require('./preformBuildPreflight');
+const { preformBuildName, preformProjectName, preformDownloadName } = require('./preformBuildNames');
 
 const PLANNING_OPERATIONS = new Set(['repack', 'rebuild', 'fill_queue']);
 function projectActionInput(body, revision) {
@@ -31,8 +32,10 @@ function serializeBuildPlanning(build, index) {
 
 function serializePreformProject(project, { recovery } = {}) {
   const manifest = project.manifest;
+  const namedManifest = { ...manifest, buildId: project.id, createdAt: manifest.createdAt || project.createdAt };
   return {
     id: project.id, revision: project.revision, createdAt: project.createdAt, updatedAt: project.updatedAt,
+    displayName: preformProjectName(namedManifest),
     approvedAt: manifest.approvedAt || null,
     returnedToQueueAt: manifest.returnedToQueueAt || null,
     isRedundant: Boolean(manifest.returnedToQueueAt),
@@ -46,6 +49,8 @@ function serializePreformProject(project, { recovery } = {}) {
     reviewStatus: getPreformReviewStatus(project, { recovery }),
     builds: (manifest.preformBuilds || []).map((build, index) => ({
       key: build.buildId, index: index + 1, releasedAt: build.releasedAt || null,
+      displayName: preformBuildName({ id: build.buildId, createdAt: namedManifest.createdAt,
+        index: index + 1, total: manifest.preformBuilds.length }),
       readiness: getBuildReadiness(build), parts: build.parts,
       count: build.importedCount, buildHeightMm: build.buildHeightMm, dimensions: build.buildDimensions,
       ...(serializeBuildPlanning(build, index) ? { planning: serializeBuildPlanning(build, index) } : {}),
@@ -173,8 +178,10 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatal
   }
   function downloadInfo(project, kind) {
     const reviewStatus = getPreformReviewStatus(project);
+    const filename = preformDownloadName({ ...project.manifest, buildId: project.id,
+      createdAt: project.manifest.createdAt || project.createdAt }, kind);
     return { reviewStatus, filename: reviewStatus.level === 'ok'
-      ? `${project.id}-${kind}.form` : getPreformReviewFilename(`${project.id}.form`, reviewStatus) };
+      ? filename : getPreformReviewFilename(filename, reviewStatus) };
   }
   function setDownloadStatus(res, reviewStatus) {
     res.setHeader('X-PreForm-Review-Status', reviewStatus.level);

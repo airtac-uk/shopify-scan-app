@@ -28,14 +28,14 @@ const $ = (id) => document.getElementById(id);
 const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
 const percent = (value) => `${Math.round((Number(value) || 0) * 100)}%`;
 const isReturnedBuildProject = () => Boolean(savedProject?.returnedToQueueAt || savedProject?.returnedToQueue || savedProject?.isRedundant);
-const projectSelectorLabel = project => `${new Date(project.createdAt).toLocaleString('en-GB')} · ${project.builds.length} builds${project.approvedAt ? ' · approved' : ''}${project.hasIssues ? ' · missing models' : project.reviewStatus?.level === 'error' ? ' · needs attention' : project.reviewStatus?.level === 'warning' ? ' · review required' : ''}`;
+const projectSelectorLabel = project => `${project.displayName || new Date(project.createdAt).toLocaleString('en-GB')} · ${project.builds.length} builds${project.approvedAt ? ' · approved' : ''}${project.hasIssues ? ' · missing models' : project.reviewStatus?.level === 'error' ? ' · needs attention' : project.reviewStatus?.level === 'warning' ? ' · review required' : ''}`;
 
 function renderSavedProjectChoices(selectedId = savedProject?.id || '') {
   const projects = savedProject && !savedProjectList.some(project => project.id === savedProject.id)
     ? [savedProject, ...savedProjectList] : savedProjectList;
   $('buildProjectSelect').innerHTML = '<option value="">Start fresh — no project selected</option>'
     + projects.map(project => `<option value="${escapeHtml(project.id)}">${project.returnedToQueueAt || project.isRedundant
-      ? `${escapeHtml(new Date(project.createdAt).toLocaleString('en-GB'))} · redundant — parts returned to queue`
+      ? `${escapeHtml(project.displayName || new Date(project.createdAt).toLocaleString('en-GB'))} · redundant — parts returned to queue`
       : escapeHtml(projectSelectorLabel(project))}</option>`).join('');
   $('buildProjectSelect').value = selectedId;
 }
@@ -328,6 +328,18 @@ function currentBuild() {
   return savedProject?.builds.find((build) => build.key === activeBuildKey) || null;
 }
 
+async function copySelectedBuildName() {
+  const name = currentBuild()?.displayName;
+  if (!name || buildBusy || isReturnedBuildProject()) return;
+  try {
+    if (!window.navigator?.clipboard?.writeText) throw new Error('Clipboard unavailable');
+    await window.navigator.clipboard.writeText(name);
+    setBuildStatus(`Copied: ${name}. Paste this into the build name in PreForm before uploading.`, 'success');
+  } catch (_) {
+    setBuildStatus(`Build name: ${name}. Copy it into PreForm before uploading.`, 'info');
+  }
+}
+
 function buildPrinterBatch(build) {
   const planning = build?.planning;
   if (planning?.batchSize !== 4 || !Number.isSafeInteger(build?.index) || build.index < 1
@@ -360,7 +372,7 @@ function renderBuildContentsTable() {
   const cages = (all ? savedProject.builds : [build]).flatMap(entry => (entry.cages || [])
     .map(cage => ({ ...cage, buildIndex: entry.index })));
   const total = savedProject.builds.reduce((sum, entry) => sum + entry.count, 0);
-  $('buildPartsTitle').textContent = all ? 'Parts across all builds' : `Parts in Build ${build.index}`;
+  $('buildPartsTitle').textContent = all ? 'Parts across all builds' : build.displayName || `Parts in Build ${build.index}`;
   $('buildPartsThis').textContent = `This build · ${build.count}`;
   $('buildPartsAll').textContent = `All builds · ${total}`;
   $('buildPartsThis').setAttribute('aria-pressed', String(!all));
@@ -427,6 +439,7 @@ function setBuildBusy(value) {
   renderBuildControls();
 }
 function renderBuildControls() {
+  if ($('buildCopyName')) $('buildCopyName').disabled = !currentBuild()?.displayName || buildBusy || isReturnedBuildProject();
   const build = currentBuild();
   const returned = isReturnedBuildProject();
   const editable = !!build && !buildBusy && !returned;
@@ -494,7 +507,7 @@ function renderBuildProject() {
     : 'Download the .form file above to review in PreForm, or load the optional 3D view here.';
   $('buildSceneSelect').innerHTML = savedProject.builds.map((entry) => {
     const printerBatch = buildPrinterBatch(entry);
-    return `<option value="${escapeHtml(entry.key)}">${printerBatch ? `Batch ${printerBatch.number} · ` : ''}Build ${entry.index} · ${returned ? 'redundant' : savedProject.approvedAt ? 'approved' : 'for review'} · ${percent(entry.readiness.heightRatio)} height / ${percent(entry.readiness.density)} density</option>`;
+    return `<option value="${escapeHtml(entry.key)}">${entry.displayName ? `${escapeHtml(entry.displayName)} · ${printerBatch ? `Batch ${printerBatch.number} · ` : ''}` : `${printerBatch ? `Batch ${printerBatch.number} · ` : ''}Build ${entry.index} · `}${returned ? 'redundant' : savedProject.approvedAt ? 'approved' : 'for review'} · ${percent(entry.readiness.heightRatio)} height / ${percent(entry.readiness.density)} density</option>`;
   }).join('');
   $('buildSceneSelect').value = activeBuildKey;
   $('buildHeight').textContent = `${percent(build.readiness.heightRatio)} · ${Math.round(build.buildHeightMm || 0)} mm`;
@@ -1057,6 +1070,7 @@ async function showBuildContents() {
 }
 
 document.addEventListener('DOMContentLoaded', () => {
+  $('buildCopyName')?.addEventListener('click', copySelectedBuildName);
   $('buildPrepare')?.addEventListener('click', () => prepareSlsBuilds());
   $('buildClearUnusedOrientations')?.addEventListener('click', clearUnusedBuildOrientations);
   $('buildProjectSelect').addEventListener('change', () => { activeBuildKey = ''; buildContentsScope = 'build'; stockCart = []; selectedIncoming = null; buildViewRequested = false; loadSavedBuild($('buildProjectSelect').value); });
