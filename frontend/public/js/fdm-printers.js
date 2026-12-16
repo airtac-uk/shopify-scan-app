@@ -239,8 +239,8 @@ function fdmSendControl(printer) {
   const review = fdmPrinterUi.reviews.get(String(printer.id)), receipt = fdmPrinterUi.receipts.get(fdmCycleKey(printer));
   const label = ['finished', 'failed'].includes(printer.activeRun?.state) ? 'CLEAR & SEND NEXT' : 'SEND NEXT TO PRINTER';
   if (fdmPrinterUi.busyPrinters.has(String(printer.id)) || receipt?.phase === 'pending') return { enabled: false, label: receipt?.clearOnly ? 'RECORDING FINISHED PLATE…' : 'SENDING FILE…', reason: 'Sending this request once.' };
-  if (printer.activeRun?.state === 'awaiting_start') return { enabled: false, label: 'READY ON PRINTER',
-    reason: 'Choose filament and press Print on the printer touchscreen.' };
+  if (printer.activeRun?.state === 'awaiting_start') return { enabled: false, label: 'FILE UPLOADED',
+    reason: 'Open the uploaded file on the printer to choose filament and press Print.' };
   if (printer.activeRun?.state === 'unknown') return { enabled: false, label: 'CHECK PRINTER',
     reason: printer.activeRun.error || 'File delivery is uncertain. Check the printer and resolve the job below.' };
   if (receipt?.phase === 'accepted' && ['failed', 'finished', 'running', 'paused'].includes(printer.activeRun?.state)) {
@@ -297,19 +297,22 @@ function fdmRenderSendNext(printer, partial = '') {
       <progress class="fdm-send-progress__bar" aria-label="${sending.clearOnly ? 'Recording finished plate' : 'Preparing and sending file'}"></progress>
     </div>
     <p class="fdm-printer-block">${sending.clearOnly ? 'Please wait while the plate is recorded.'
-      : 'Wait for Ready on printer, then choose filament and press Print on its touchscreen. Refreshing this page will keep tracking the same file.'}</p>
+      : 'Wait for File uploaded, then open the file on the printer to choose filament and press Print. Refreshing this page will keep tracking the same file.'}</p>
   </section>`;
   const data = review?.data, target = data?.target, recipe = fdmSelectedReviewRecipe(review), variant = fdmSelectedReviewVariant(review);
   const recipes = Array.isArray(data?.sendNext?.recipes) ? data.sendNext.recipes : data?.recipes || [], variants = fdmReviewVariants(review);
   const run = printer.activeRun, waiting = run?.state === 'awaiting_start';
   const fileName = run?.uploadedFileName || run?.remoteFileName || run?.fileName || run?.sourceFileName || run?.recipe?.sourceFileName;
+  const openFileInstruction = printer.model === 'X1C'
+    ? 'Tap the folder icon on the printer, then SD card. Select the file below, choose filament and press Print.'
+    : 'Open the file below from the printer’s file browser, then choose filament and press Print.';
   const sources = Array.isArray(target?.requestSources) ? target.requestSources : [];
   const receipt = fdmPrinterUi.receipts.get(fdmCycleKey(printer));
   const errorMessage = ['unknown', 'failed'].includes(run?.state) ? run.error || (run.state === 'unknown'
     ? 'File delivery needs checking. Check the printer and resolve the job below.' : 'This job needs attention. Check the printer before continuing.')
     : ['uncertain', 'retry'].includes(receipt?.phase) ? receipt.message || 'The file request was not confirmed. Check the connection and retry the same request.' : '';
   return `<section class="fdm-send-next" aria-label="Next file request">
-    ${waiting ? `<div class="fdm-send-next__ready" role="status" aria-live="polite"><strong>Ready on printer</strong><p>Choose filament and press Print on the printer touchscreen.</p>${fileName ? `<p class="fdm-send-next__filename">${fdmEscape(fileName)}</p>` : ''}</div>`
+    ${waiting ? `<div class="fdm-send-next__ready" role="status" aria-live="polite"><strong>File uploaded</strong><p>${fdmEscape(openFileInstruction)}</p>${fileName ? `<p class="fdm-send-next__filename">${fdmEscape(fileName)}</p>` : ''}<p>Sending a file does not open a print prompt automatically.</p></div>`
       : errorMessage ? `<p class="fdm-printer-request" data-type="error" role="status">${fdmEscape(errorMessage)}</p>` : ''}
     ${target ? `<h3>${fdmEscape(target.sku || target.title || 'Uploaded part')}${variant ? ` · ${fdmEscape(variant.variantTitle || variant.sourceSku || 'Selected variant')}` : ''}</h3><p>${fdmEscape(target.remaining)} still needed${recipe ? ` · ${fdmEscape(recipe.quantityPerPlate)} in this file` : ''}</p>${sources.length ? `<p class="fdm-send-next__source">${sources.map(source => `${fdmEscape(source.orderNumber || source.orderId || 'Order')} · ${source.type === 'awaiting' ? 'Awaiting parts' : 'Unpicked order'}`).join(' · ')}</p>` : ''}` : data ? `<p>No next queued request is available.${['finished', 'failed'].includes(run?.state) ? ' Record the finished plate below.' : ''}</p>` : '<p>Loading the next queue request…</p>'}
     ${variants.filter(entry => Number(entry.remaining) > 0).length > 1 ? `<label>Ordered variant<select data-fdm-review-field="variantKey" data-fdm-review-printer="${fdmEscape(id)}"><option value="">Choose a variant…</option>${variants.map(entry => `<option value="${fdmEscape(entry.key)}" ${entry.key === review.variantKey ? 'selected' : ''} ${Number(entry.remaining) < 1 ? 'disabled' : ''}>${fdmEscape(entry.variantTitle || entry.sourceSku || 'Variant')} · ${fdmEscape(entry.remaining)} remaining</option>`).join('')}</select></label>` : ''}

@@ -773,12 +773,13 @@ test('ambiguous handoffs require the relevant variant or recipe selection while 
 });
 
 test('an uploaded awaiting-start file is shown as ready for the touchscreen rather than printing', async () => {
-  const f = fixture({ dispatchFlow: 'printer_screen', reviewReady: false, printers: [printer({ status: { state: 'idle', observedAt: timestamp },
+  const f = fixture({ dispatchFlow: 'printer_screen', reviewReady: false, printers: [printer({ model: 'X1C', status: { state: 'idle', observedAt: timestamp },
     activeRun: { id: 'uploaded', state: 'awaiting_start', uploadedFileName: 'AT123_TEST-PART_x1.3mf', recipe: recipe() } })] });
   f.state.preview = handoffPreview({ sendNext: { canSend: false, blockReason: 'The uploaded file is waiting on the printer.' } });
   await f.refresh();
   const html = f.element('fdmPrinterCards').innerHTML;
-  assert.match(html, /Ready on printer/); assert.match(html, /Choose filament and press Print on the printer touchscreen/);
+  assert.match(html, /File uploaded/); assert.match(html, /folder icon.*SD card.*choose filament and press Print/);
+  assert.match(html, /does not open a print prompt automatically/);
   assert.match(html, /AT123_TEST-PART_x1.3mf/); assert.doesNotMatch(html, /print progress|Printing started/);
   await f.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")'); assert.ok(f.calls.every(call => call.method === 'GET'));
 });
@@ -877,8 +878,8 @@ test('file loading follows queued and claimed work until the uploaded file is re
   assert.match(f.element('fdmPrinterCards').innerHTML, /fdm-send-progress__spinner/);
   assert.match(f.element('fdmPrinterCards').innerHTML, /Preparing|sending|transferring/i);
   f.state.data.printers[0] = withRun('awaiting_start'); await f.refresh();
-  assert.match(f.element('fdmPrinterCards').innerHTML, /Ready on printer/);
-  assert.match(f.element('fdmPrinterCards').innerHTML, /READY ON PRINTER/);
+  assert.match(f.element('fdmPrinterCards').innerHTML, /File uploaded/);
+  assert.match(f.element('fdmPrinterCards').innerHTML, /FILE UPLOADED/);
   assert.match(f.element('fdmPrinterCards').innerHTML, /airtac-TEST-PART--file-run\.gcode\.3mf/);
   assert.doesNotMatch(f.element('fdmPrinterCards').innerHTML, /fdm-send-progress__spinner/);
   assert.equal(f.calls.filter(call => call.method === 'POST').length, 1);
