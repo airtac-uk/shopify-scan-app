@@ -23,8 +23,9 @@ function uploadStatus(f, state = 'idle', extra = {}, printerId = 'p1') {
     colourHex: undefined, filamentFeeds: undefined, ...extra }, printerId);
 }
 
-function automaticFixture(t, { definitions, feeds, quantity = 4 } = {}) {
-  const f = fixture(t); f.bridge(); f.printer(); const recipe = f.recipe(); const id = f.card('A', quantity);
+function automaticFixture(t, { definitions, feeds, quantity = 4, model = 'X1C', recipeOptions = {} } = {}) {
+  const f = fixture(t); f.bridge(); f.printer('p1', { model });
+  const recipe = f.recipe('recipe-a', { compatibleModels: [model], ...recipeOptions }); const id = f.card('A', quantity);
   f.store.saveFdmRecipeInspection({ shop, recipeId: recipe.id, recipeRevision: recipe.revision,
     sourceFileUrl: recipe.sourceFileUrl, plateIndex: recipe.plateIndex, sourceSha256: 'a'.repeat(64),
     filamentDefinitions: definitions || [{ filamentIndex: 1, material: 'PLA', colourHex: '#000000', used: true },
@@ -36,6 +37,190 @@ function automaticFixture(t, { definitions, feeds, quantity = 4 } = {}) {
   reportAuto();
   return { ...f, id, reportAuto };
 }
+
+function stoppedFailureFixture(t, { quantity = 4, sources, definitions, feeds, model, recipeOptions, filamentRouting } = {}) {
+  const f = automaticFixture(t, { quantity, definitions, feeds, model, recipeOptions });
+  if (sources) f.setSources(f.id, sources);
+  const variant = f.store.getFdmNextJobReview({ shop, printerId: 'p1' }).target?.variantChoices[0];
+  const sent = sendNext(f, { startAutomatically: true, ...(variant ? { variantKey: variant.key } : {}),
+    ...(filamentRouting ? { filamentRouting } : {}) });
+  const command = f.claim();
+  f.complete(command);
+  f.reportAuto({ state: 'finished', jobKey: sent.run.jobKey });
+  const request = extra => ({ shop, printerId: 'p1', runId: sent.run.id,
+    expectedCycle: f.getPrinter().cycleId, idempotencyKey: 'failure-request', userId: 'Operator',
+    action: 'requeue', goodQuantity: 0, bedClear: true, ...extra });
+  return { ...f, sent, command, failureRequest: request };
+}
+
+test('operator failure returns only missing output to the existing queue and preserves failed history', t => {
+  const f = stoppedFailureFixture(t), cycle = f.getPrinter().cycleId;
+  assert.equal(f.getPrinter().canReportFailure, true);
+  const request = f.failureRequest({ goodQuantity: 1, reason: 'Layer separation' });
+  const result = f.store.reportFdmRunFailure(request);
+  assert.equal(result.run, null); assert.equal(result.command, null);
+  assert.equal(result.failedRun.state, 'cleared'); assert.equal(result.failedRun.failureAction, 'requeue');
+  assert.equal(result.failedRun.failedBy, 'Operator'); assert.ok(result.failedRun.failedAt);
+  assert.equal(result.failedRun.failureReason, 'Layer separation'); assert.equal(result.failedRun.goodQuantity, 1);
+  assert.equal(f.progress(f.id).good, 1); assert.equal(f.progress(f.id).reserved, 0); assert.equal(f.progress(f.id).remaining, 3);
+  assert.equal(f.row(f.id).stageKey, 'needs_printed');
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM print_queue_items').get().n, 1, 'reuse the request rather than duplicate its parts');
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM fdm_commands').get().n, 1, 'return-to-queue never starts a job');
+  assert.equal(f.db.prepare('SELECT status FROM fdm_commands WHERE id=?').get(f.command.id).status, 'failed');
+  assert.notEqual(f.getPrinter().cycleId, cycle); assert.equal(f.getPrinter().activeRun, null);
+  assert.equal(f.getPrinter().canReportFailure, false);
+  f.mark(f.command, 'running');
+  assert.equal(f.dashboard().runs[0].state, 'cleared', 'late bridge results cannot resurrect the failed job');
+});
+
+test('failure receipts survive retries and process reconstruction without crediting or printing twice', t => {
+  const f = stoppedFailureFixture(t), request = f.failureRequest({ goodQuantity: 1 });
+  const first = f.store.reportFdmRunFailure(request);
+  const rebuilt = createFdmDispatchStore(f.db, f.options);
+  const replay = rebuilt.reportFdmRunFailure({ ...request, userId: 'Second operator' });
+  assert.equal(replay.replayed, true); assert.equal(replay.requestId, first.requestId);
+  assert.equal(rebuilt.getFdmFailureReceipt(request).requestId, first.requestId);
+  assert.equal(f.progress(f.id).good, 1);
+  assert.equal(rebuilt.reportFdmRunFailure({ ...request, idempotencyKey: 'another-browser-key' }).replayed, true);
+  for (const changed of [{ goodQuantity: 0 }, { action: 'retry' }, { reason: 'Changed reason' }, { allowSurplus: true },
+    { expectedCycle: 'different-cycle' }, { printerId: 'different-printer' }, { runId: 'different-run' }]) {
+    assert.throws(() => rebuilt.getFdmFailureReceipt({ ...request, ...changed }), { code: 'FDM_FAILURE_CONFLICT' });
+  }
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM fdm_failure_requests').get().n, 1);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM fdm_runs').get().n, 1);
+});
+
+test('same-machine retry creates a new exact job despite a higher priority request arriving', t => {
+  const f = stoppedFailureFixture(t, { sources: [{ type: 'unpicked' }] });
+  f.recipe('recipe-b', { sku: 'B' }); const other = f.card('B', 2); f.setSources(other, [{ type: 'awaiting' }]);
+  assert.equal(f.store.getFdmNextJobReview({ shop, printerId: 'p1' }).target.queueItemId, other);
+  const request = f.failureRequest({ action: 'retry' });
+  const result = f.store.reportFdmRunFailure(request);
+  assert.notEqual(result.run.id, f.sent.run.id); assert.notEqual(result.command.id, f.command.id);
+  assert.equal(result.run.printerId, 'p1'); assert.equal(result.run.recipeId, f.sent.run.recipeId);
+  assert.equal(result.run.retryOfRunId, f.sent.run.id); assert.equal(result.failedRun.failureAction, 'retry');
+  assert.equal(result.run.state, 'queued'); assert.equal(result.command.status, 'pending');
+  assert.equal(result.run.recipe.sourceSha256, f.sent.run.recipe.sourceSha256);
+  assert.deepEqual(result.run.allocations.map(entry => [entry.queueItemId, entry.componentKey, entry.quantity]), [[f.id, 'root', 2]]);
+  assert.deepEqual(result.run.recipe.filamentSlots, f.sent.run.recipe.filamentSlots);
+  assert.equal(f.progress(f.id).reserved, 2); assert.equal(f.progress(other).reserved, 0);
+  const replay = f.store.reportFdmRunFailure(request);
+  assert.equal(replay.replayed, true); assert.equal(replay.run.id, result.run.id);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM fdm_commands').get().n, 2);
+  const next = f.claim(); assert.equal(next.runId, result.run.id);
+  assert.equal(f.store.validateFdmCommandForStart({ shop, bridgeId: 'bridge-1', id: next.id, workerId: 'worker-1' }).canStart, true);
+});
+
+test('retry preserves the same ordered colour rather than consuming a different variant', t => {
+  const f = stoppedFailureFixture(t, { sources: [{ variants: [
+    { variantId: 'black', variantTitle: 'Black', quantity: 2, context: 'part' },
+    { variantId: 'red', variantTitle: 'Red', quantity: 2, context: 'part' },
+  ] }] });
+  const result = f.store.reportFdmRunFailure(f.failureRequest({ action: 'retry' }));
+  assert.equal(result.run.recipe.selectedVariant.key, f.sent.run.recipe.selectedVariant.key);
+  assert.equal(result.run.recipe.selectedVariant.variantId, 'black');
+  assert.equal(result.run.recipe.colourHex, '#000000');
+  const variants = f.store.getFdmNextJobReview({ shop, printerId: 'p1' }).target.variantChoices;
+  assert.equal(variants.find(entry => entry.variantId === 'black').reserved, 2);
+  assert.equal(variants.find(entry => entry.variantId === 'red').reserved, 0);
+});
+
+test('partial recovery requires explicit approval to retry a full plate and records future surplus separately', t => {
+  const f = stoppedFailureFixture(t, { quantity: 2 });
+  const request = f.failureRequest({ action: 'retry', goodQuantity: 1 });
+  assert.throws(() => f.store.reportFdmRunFailure(request), { code: 'FDM_RETRY_SURPLUS_REQUIRED' });
+  assert.equal(f.progress(f.id).good, 0); assert.equal(f.progress(f.id).reserved, 2);
+  assert.equal(f.getPrinter().activeRun.state, 'finished');
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM fdm_failure_requests').get().n, 0);
+  const result = f.store.reportFdmRunFailure({ ...request, allowSurplus: true });
+  assert.equal(result.failedRun.goodQuantity, 1); assert.equal(result.run.recipe.quantityPerPlate, 2);
+  assert.equal(result.run.recipe.retrySurplusApproved, true);
+  assert.equal(result.run.allocations[0].quantity, 1);
+  const next = f.claim(); f.complete(next);
+  f.reportAuto({ state: 'finished', jobKey: result.run.jobKey });
+  f.clear({ clearOnly: true, bedClear: true });
+  assert.equal(f.progress(f.id).good, 2);
+  const stock = f.db.prepare('SELECT * FROM print_queue_items WHERE id != ?').get(f.id);
+  assert.equal(stock.quantity, 1); assert.equal(stock.stageKey, 'complete');
+});
+
+test('partial recovery can fill a repeated plate from outstanding units on the same original request without surplus', t => {
+  const f = stoppedFailureFixture(t, { quantity: 4 });
+  const result = f.store.reportFdmRunFailure(f.failureRequest({ action: 'retry', goodQuantity: 1 }));
+  assert.equal(result.run.allocations[0].queueItemId, f.id);
+  assert.equal(result.run.allocations[0].quantity, 2);
+  assert.equal(result.run.recipe.retrySurplusApproved, undefined);
+  assert.equal(f.progress(f.id).good, 1); assert.equal(f.progress(f.id).reserved, 2); assert.equal(f.progress(f.id).remaining, 1);
+});
+
+test('H2D multicolour retry retains the checked file colours, physical extruders and exact AMS routes', t => {
+  const feeds = [
+    { amsId: 0, slotId: 3, material: 'PLA', colourHex: '#000000', verified: true, observedAt: '2026-12-15T12:00:00.001Z' },
+    { amsId: 1, slotId: 2, material: 'PLA', colourHex: '#00AE42', verified: true, observedAt: '2026-12-15T12:00:00.001Z' },
+  ];
+  const f = stoppedFailureFixture(t, { model: 'H2D', recipeOptions: { extruderMapping: [0, 1] },
+    definitions: [
+      { filamentIndex: 1, material: 'PLA', colourHex: '#000000', used: true, extruder: 0 },
+      { filamentIndex: 2, material: 'PLA', colourHex: '#00AE42', used: true, extruder: 1 },
+    ], feeds, filamentRouting: [{ filamentIndex: 1, amsId: 0, slotId: 3 }, { filamentIndex: 2, amsId: 1, slotId: 2 }] });
+  const result = f.store.reportFdmRunFailure(f.failureRequest({ action: 'retry' }));
+  assert.equal(result.run.recipe.mode, 'multi_colour');
+  assert.deepEqual(result.run.recipe.extruderMapping, [0, 1]);
+  assert.deepEqual(result.run.recipe.filamentRouting, f.sent.run.recipe.filamentRouting);
+  assert.deepEqual(result.run.recipe.filamentDefinitions, f.sent.run.recipe.filamentDefinitions);
+  assert.equal(result.run.printerId, 'p1');
+  const next = f.claim();
+  assert.equal(next.runId, result.run.id);
+  assert.equal(f.store.validateFdmCommandForStart({ shop, bridgeId: 'bridge-1', id: next.id, workerId: 'worker-1' }).canStart, true);
+});
+
+test('failure recovery blocks busy, stale, mismatched and other-app printer states without changing reservations', t => {
+  for (const change of [{ state: 'printing' }, { state: 'paused' }, { state: 'offline' },
+    { state: 'finished', jobKey: 'some-other-job' }, { controllerAvailable: false, controllerOwner: 'Production' },
+    { stale: true }]) {
+    const f = stoppedFailureFixture(t);
+    if (change.stale) f.advance(100000);
+    else f.reportAuto({ state: 'finished', jobKey: f.sent.run.jobKey, ...change });
+    assert.equal(f.getPrinter().canReportFailure, false);
+    assert.ok(f.getPrinter().failureBlockReason);
+    assert.throws(() => f.store.reportFdmRunFailure(f.failureRequest()), { code: 'FDM_FAILURE_BLOCKED' });
+    assert.equal(f.progress(f.id).good, 0); assert.equal(f.progress(f.id).reserved, 2);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM fdm_failure_requests').get().n, 0);
+  }
+});
+
+test('failure recovery validates explicit outcomes, printer cycles and shop ownership', t => {
+  const f = stoppedFailureFixture(t), request = f.failureRequest();
+  for (const changes of [{ goodQuantity: undefined }, { goodQuantity: '0' }, { goodQuantity: -1 }, { goodQuantity: 3 },
+    { goodQuantity: .5 }, { bedClear: false }, { action: 'different' }, { allowSurplus: 'true' }, { userId: '' }]) {
+    assert.throws(() => f.store.reportFdmRunFailure({ ...request, ...changes }));
+  }
+  assert.throws(() => f.store.reportFdmRunFailure({ ...request, expectedCycle: 'old-cycle' }), { code: 'FDM_STALE_CYCLE' });
+  assert.throws(() => f.store.reportFdmRunFailure({ ...request, shop: 'other-shop' }), { code: 'FDM_NOT_FOUND' });
+  assert.equal(f.progress(f.id).reserved, 2); assert.equal(f.dashboard().runs.length, 1);
+});
+
+test('retry rejects changed recipes, source requests, lookahead demand and filament while queue return remains available', t => {
+  const scenarios = [
+    f => f.recipe('recipe-a', { title: 'Changed recipe' }),
+    f => f.store.saveFdmRecipeInspection({ shop, recipeId: f.sent.run.recipeId, recipeRevision: f.sent.run.recipe.revision,
+      sourceFileUrl: f.sent.run.recipe.sourceFileUrl, plateIndex: f.sent.run.recipe.plateIndex, sourceSha256: 'b'.repeat(64),
+      filamentDefinitions: [{ filamentIndex: 1, material: 'PLA', colourHex: '#000000', used: true }] }),
+    f => f.setSources(f.id, [{ variants: [{ variantId: 'green', variantTitle: 'Green', quantity: 4 }] }]),
+    f => f.setAllowance(f.id, { remainingAllowed: 0, committedRequiredQuantity: 0 }),
+    f => f.reportAuto({ state: 'finished', jobKey: f.sent.run.jobKey, filamentFeeds: [{ amsId: 0, slotId: 3,
+      material: 'PLA', colourHex: '#FF0000', verified: true, observedAt: f.options.now().toISOString() }] }),
+    f => f.reportAuto({ state: 'finished', jobKey: f.sent.run.jobKey, dispatchEnabled: false }),
+  ];
+  for (const change of scenarios) {
+    const f = stoppedFailureFixture(t, { sources: [{}] }); change(f);
+    assert.throws(() => f.store.reportFdmRunFailure(f.failureRequest({ action: 'retry' })));
+    assert.equal(f.progress(f.id).good, 0); assert.equal(f.progress(f.id).reserved, 2);
+    assert.equal(f.dashboard().runs.length, 1);
+    const returned = f.store.reportFdmRunFailure(f.failureRequest());
+    assert.equal(returned.run, null); assert.equal(f.progress(f.id).reserved, 0);
+  }
+});
 
 test('compact automatic printing defaults the sole fresh black feed without operator checkbox claims or unused-colour questions', t => {
   const f = automaticFixture(t); f.setSources(f.id, [{}]);

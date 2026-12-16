@@ -4,6 +4,7 @@ const fdmPrinterUi = {
   busyPrinters: new Set(), receipts: new Map(), goodQuantities: new Map(),
   editingMappings: {}, routingRows: [], printerSaveBusy: false, bridgeSaveBusy: false, reconcileQuantities: new Map(),
   reviews: new Map(), reviewLoads: new Set(), reviewSaves: new Set(), reviewInspections: new Set(), recipeReviewPrinter: null,
+  failureForms: new Map(),
 };
 const fdmReceiptStorage = 'fdmPrinters.clearNext.v1';
 const fdmKnownStates = new Set(['idle', 'printing', 'paused', 'finished', 'failed', 'offline']);
@@ -16,6 +17,7 @@ const fdmAutomaticStart = () => document.body?.dataset.fdmDispatchFlow === 'auto
 const fdmCompactFlow = () => fdmUploadOnly() || fdmAutomaticStart();
 const fdmCycleKey = printer => JSON.stringify([String(printer.id), String(printer.cycleId || '')]);
 const fdmUploadedStartKey = (printer, runId = printer.activeRun?.id) => JSON.stringify([String(printer.id), String(printer.cycleId || ''), 'start_uploaded', String(runId || '')]);
+const fdmFailureKey = (printer, runId = printer.activeRun?.id) => JSON.stringify([String(printer.id), String(printer.cycleId || ''), 'failure', String(runId || '')]);
 
 function fdmSetMessage(id, message, type = 'info') {
   const element = fdmElement(id);
@@ -35,7 +37,11 @@ function fdmReadReceipts() {
       // An interrupted browser request is retried only by another explicit tap.
       const saved = { ...receipt, phase: receipt.phase === 'pending' ? 'uncertain' : receipt.phase };
       if (saved.action === 'start_uploaded' && (typeof saved.runId !== 'string' || !saved.runId || saved.runId.length > 200)) continue;
+      if (saved.action === 'failure' && (typeof saved.runId !== 'string' || !saved.runId || saved.runId.length > 200
+        || !['requeue', 'retry'].includes(saved.failureAction) || !Number.isSafeInteger(saved.goodQuantity)
+        || typeof saved.reason !== 'string' || saved.reason.length > 1000)) continue;
       const key = saved.action === 'start_uploaded' ? JSON.stringify([saved.printerId, saved.cycleId, 'start_uploaded', saved.runId])
+        : saved.action === 'failure' ? JSON.stringify([saved.printerId, saved.cycleId, 'failure', saved.runId])
         : JSON.stringify([saved.printerId, saved.cycleId]);
       fdmPrinterUi.receipts.set(key, saved);
     }
@@ -121,6 +127,116 @@ function fdmCanReconcile(printer) {
     && Number.isFinite(age) && age >= -5000 && age <= 90000
     && (fdmPrinterState(printer) === 'idle' || ['finished', 'failed'].includes(fdmPrinterState(printer))
       && printer.status?.jobKey === printer.activeRun.jobKey);
+}
+
+function fdmFailureReceipt(printer) {
+  return [...fdmPrinterUi.receipts.values()].find(receipt => receipt.action === 'failure'
+    && receipt.printerId === String(printer.id) && receipt.phase !== 'accepted');
+}
+
+function fdmFailureForm(printer) {
+  const key = fdmFailureKey(printer);
+  if (!fdmPrinterUi.failureForms.has(key)) fdmPrinterUi.failureForms.set(key, {
+    open: printer.activeRun?.state === 'failed' && printer.canReportFailure === true, goodQuantity: fdmGoodQuantityValue(printer) || '0', reason: '', bedClear: false, allowSurplus: false, error: '',
+  });
+  return fdmPrinterUi.failureForms.get(key);
+}
+
+function fdmFailureOpen(printer) {
+  return Boolean(fdmFailureReceipt(printer) || printer.activeRun && fdmFailureForm(printer).open);
+}
+
+function fdmCanReportFailure(printer) {
+  return printer.canReportFailure === true && !fdmPrinterUi.error && !fdmControllerBlock(printer)
+    && !fdmPrinterUi.busyPrinters.has(String(printer.id));
+}
+
+function fdmRenderFailure(printer) {
+  const receipt = fdmFailureReceipt(printer), run = printer.activeRun;
+  if (!receipt && (!run || !['running', 'paused', 'finished', 'failed', 'unknown', 'awaiting_start'].includes(run.state))) return '';
+  const id = String(printer.id), form = fdmFailureForm(printer), open = fdmFailureOpen(printer);
+  const canReport = fdmCanReportFailure(printer), busy = fdmPrinterUi.busyPrinters.has(id);
+  if (!open) return `<div class="fdm-failure-launch"><button type="button" data-fdm-failure-open="${fdmEscape(id)}" ${canReport ? '' : 'disabled'}>Mark print failed</button>${canReport ? '' : `<p>${fdmEscape(printer.failureBlockReason || 'Stop the print on the printer before recording a failure.')}</p>`}</div>`;
+  const quantity = Number(run?.recipe?.quantityPerPlate);
+  const attributes = `data-fdm-failure-printer="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}"`;
+  if (receipt) return `<section class="fdm-failure" aria-label="Failed print recovery" role="status" aria-live="polite">
+    <h3>${busy ? receipt.failureAction === 'retry' ? 'Preparing retry…' : 'Returning parts to queue…' : 'Check failure request'}</h3>
+    <p>${fdmEscape(receipt.fileTitle || 'Failed print')}${receipt.failureAction === 'retry' ? ` · retry on ${fdmEscape(printer.name || printer.model)}` : ' · return remaining parts to queue'}</p>
+    ${busy ? '<progress aria-label="Recording failed print"></progress><p>Please wait. This request is saved across refreshes.</p>'
+      : `<p>${fdmEscape(receipt.message || 'The result was not confirmed. Check the same request before doing anything else.')}</p><button type="button" data-fdm-failure-action="${receipt.failureAction}" ${attributes}>Check the same request</button>`}
+  </section>`;
+  const ready = canReport && form.bedClear;
+  return `<section class="fdm-failure" aria-label="Failed print recovery">
+    <h3>Record failed print</h3><p>${fdmEscape(fdmRunTitle(run))}</p>
+    <label>Good parts recovered<input type="number" min="0" ${Number.isSafeInteger(quantity) ? `max="${quantity}"` : ''} step="1" inputmode="numeric" data-fdm-failure-field="goodQuantity" ${attributes} value="${fdmEscape(form.goodQuantity)}" /></label>
+    <label>What went wrong? (optional)<input type="text" maxlength="500" data-fdm-failure-field="reason" ${attributes} value="${fdmEscape(form.reason)}" /></label>
+    <label class="fdm-failure__check"><input type="checkbox" data-fdm-failure-field="bedClear" ${attributes} ${form.bedClear ? 'checked' : ''} /> Failed parts removed and bed clear.</label>
+    ${Number(form.goodQuantity) > 0 || form.needsSurplus ? `<label class="fdm-failure__check"><input type="checkbox" data-fdm-failure-field="allowSurplus" ${attributes} ${form.allowSurplus ? 'checked' : ''} /> Allow a full-plate retry; extra parts go to overstock.</label>` : ''}
+    <div class="fdm-failure__actions"><button type="button" data-fdm-failure-action="requeue" ${attributes} ${ready ? '' : 'disabled'}>Return remaining to queue</button>
+    <button type="button" data-fdm-failure-action="retry" ${attributes} ${ready ? '' : 'disabled'}>RETRY &amp; PRINT on ${fdmEscape(printer.name || printer.model)}</button></div>
+    <p>Only good parts are counted. Retry repeats this job and colour on this printer.</p>
+    ${form.error ? `<p class="fdm-failure__error" role="alert">${fdmEscape(form.error)}</p>` : ''}
+    ${canReport ? '' : `<p>${fdmEscape(printer.failureBlockReason || 'Wait for fresh stopped printer status.')}</p>`}
+    <button type="button" class="fdm-failure__cancel" data-fdm-failure-cancel="${fdmEscape(id)}">Cancel</button>
+  </section>`;
+}
+
+function fdmRenderFailureHistory(printer) {
+  const failures = fdmPrinterUi.runs.filter(run => run.printerId === printer.id && run.failedAt).slice(0, 3);
+  if (!failures.length) return '';
+  return `<details class="fdm-failure-history"><summary>Recent failed prints</summary>${failures.map(run => {
+    const variant = run.recipe?.selectedVariant?.variantTitle || run.recipe?.colour;
+    return `<div><strong>${fdmEscape(fdmRunTitle(run))}${variant ? ` · ${fdmEscape(variant)}` : ''}</strong>
+      <p>${fdmEscape(new Date(run.failedAt).toLocaleString('en-GB'))}${run.failedBy ? ` · ${fdmEscape(run.failedBy)}` : ''}<br>${fdmEscape(run.goodQuantity ?? 0)} good parts recovered · ${run.failureAction === 'retry' ? 'Retry requested on this printer' : 'Remaining parts returned to queue'}${run.failureReason ? `<br>${fdmEscape(run.failureReason)}` : ''}</p></div>`;
+  }).join('')}</details>`;
+}
+
+async function fdmReportFailure(printerId, expectedCycle, action) {
+  if (fdmMode() !== 'dashboard' || !['requeue', 'retry'].includes(action)) return;
+  const id = String(printerId), printer = fdmPrinterUi.printers.find(entry => String(entry.id) === id);
+  if (!printer || fdmPrinterUi.busyPrinters.has(id)) return;
+  let receipt = fdmFailureReceipt(printer);
+  const form = fdmFailureForm(printer);
+  if (!receipt) {
+    if (!fdmCanReportFailure(printer) || !printer.activeRun || String(printer.cycleId) !== String(expectedCycle) || !form.bedClear) return;
+    const raw = String(form.goodQuantity).trim(), count = Number(raw), quantity = Number(printer.activeRun.recipe?.quantityPerPlate);
+    if (!/^\d+$/.test(raw) || !Number.isSafeInteger(count) || count < 0 || !Number.isSafeInteger(quantity) || count > quantity) {
+      form.error = 'Enter the number of good parts recovered, from zero to the plate quantity.'; fdmRenderPrinters(); return;
+    }
+    if (typeof window.crypto?.randomUUID !== 'function') return;
+    receipt = { action: 'failure', failureAction: action, printerId: id, runId: String(printer.activeRun.id),
+      cycleId: String(printer.cycleId), idempotencyKey: window.crypto.randomUUID(), phase: 'pending', goodQuantity: count,
+      reason: String(form.reason || '').trim().slice(0, 500), allowSurplus: form.allowSurplus === true,
+      fileTitle: fdmRunTitle(printer.activeRun) };
+    fdmPrinterUi.receipts.set(fdmFailureKey(printer), receipt);
+  }
+  // An uncertain response must replay the original decision, quantity and key.
+  receipt.phase = 'pending';
+  if (!fdmSaveReceipts()) { receipt.phase = 'retry'; receipt.message = form.error = 'The request could not be saved in this browser. Nothing was sent.'; fdmRenderPrinters(); return; }
+  fdmPrinterUi.busyPrinters.add(id); fdmRenderPrinters();
+  try {
+    const result = await fdmReadResponse(await fetch(`/api/fdm/printers/${encodeURIComponent(id)}/failure`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ runId: receipt.runId, expectedCycle: receipt.cycleId, idempotencyKey: receipt.idempotencyKey,
+        action: receipt.failureAction, goodQuantity: receipt.goodQuantity, reason: receipt.reason, bedClear: true,
+        allowSurplus: receipt.allowSurplus }),
+    }));
+    receipt.phase = 'accepted'; receipt.requestId = result.requestId; receipt.message = result.message;
+    if (result.printer) fdmPrinterUi.printers = fdmPrinterUi.printers.map(entry => String(entry.id) === id ? result.printer : entry);
+    fdmPrinterUi.failureForms.delete(JSON.stringify([id, receipt.cycleId, 'failure', receipt.runId]));
+    fdmPrinterUi.reviews.delete(id);
+    fdmSetMessage('fdmPrintersStatus', result.message || (receipt.failureAction === 'retry'
+      ? 'Failed print recorded. The same job is being retried on this printer.' : 'Failed print recorded. Remaining parts returned to the queue.'), 'success');
+  } catch (error) {
+    if (Number(error.status) >= 400 && Number(error.status) < 500 && !error.data?.requestId) {
+      fdmPrinterUi.receipts.delete(JSON.stringify([id, receipt.cycleId, 'failure', receipt.runId]));
+      form.error = error.message; form.open = true;
+      if (error.data?.code === 'FDM_RETRY_SURPLUS_REQUIRED') form.needsSurplus = true;
+    } else {
+      receipt.phase = 'uncertain'; receipt.message = `${error.message} Check the same request; it will not start a second retry.`;
+    }
+    fdmSetMessage('fdmPrintersStatus', error.message, 'error');
+  } finally { fdmSaveReceipts(); fdmPrinterUi.busyPrinters.delete(id); fdmRenderPrinters(); }
 }
 
 function fdmReviewSources(target) {
@@ -709,6 +825,10 @@ function fdmRenderPrinters({ background = false } = {}) {
   const editing = document.activeElement;
   if (background && String(editing?.tagName || '').toUpperCase() === 'SELECT'
     && editing.dataset?.fdmReviewField && container.contains?.(editing)) return;
+  if (editing?.dataset?.fdmFailureField && ['text', 'number'].includes(editing.type) && container.contains?.(editing)) {
+    const printer = fdmPrinterUi.printers.find(entry => String(entry.id) === editing.dataset.fdmFailurePrinter);
+    if (printer && String(printer.cycleId) === editing.dataset.fdmCycle && fdmFailureOpen(printer)) return;
+  }
   if (editing?.dataset?.fdmGoodQuantity && container.contains?.(editing)) {
     const printer = fdmPrinterUi.printers.find(entry => String(entry.id) === editing.dataset.fdmGoodQuantity);
     if (printer?.activeRun?.state === 'failed' && String(printer.cycleId) === editing.dataset.fdmCycle
@@ -748,9 +868,10 @@ function fdmRenderPrinters({ background = false } = {}) {
       <div class="fdm-printer-card__head"><h2>${fdmEscape(printer.name || printer.model || 'Printer')}</h2><span class="fdm-printer-state" data-state="${state}">${fdmEscape(state)}</span></div>
       <p class="fdm-printer-model">${fdmEscape(printer.model || 'Model not configured')} · ${Number(printer.nozzleMm) > 0 ? `${fdmEscape(printer.nozzleMm)} mm` : 'Nozzle not set'} · ${fdmEscape(printer.material || 'Material not set')}</p>${dashboard ? `<div><button type="button" class="fdm-printer-settings" data-fdm-printer-settings="${fdmEscape(id)}">Printer settings</button></div>` : ''}
       ${controllerLabel ? `<p class="fdm-printer-model" data-fdm-controller-status>${fdmEscape(controllerLabel)}</p>` : ''}
-      <dl><dt>Current job</dt><dd>${fdmEscape(run ? fdmRunTitle(run) : printer.status?.jobKey || 'No active job')}</dd>${dashboard && !fdmCompactFlow() ? `<dt>Next job</dt><dd>${fdmEscape(next ? fdmRunTitle(next) : 'Next eligible job is selected when you press Clear & Next.')}</dd>` : ''}</dl>
+      <dl><dt>Current job</dt><dd>${fdmEscape(run ? fdmRunTitle(run) : printer.status?.jobKey || 'No active job')}${run?.retryOfRunId ? '<small class="fdm-failure-retry-note">Retry of failed print</small>' : ''}</dd>${dashboard && !fdmCompactFlow() ? `<dt>Next job</dt><dd>${fdmEscape(next ? fdmRunTitle(next) : 'Next eligible job is selected when you press Clear & Next.')}</dd>` : ''}</dl>
       ${state === 'printing' || state === 'paused' ? `<progress class="fdm-printer-progress" max="100" ${hasProgress ? `value="${progress}"` : ''} aria-label="${fdmEscape(printer.name || printer.model)} print progress"></progress><p class="fdm-printer-progress-text">${fdmEscape(progressLabel)}</p>` : ''}
-      ${dashboard ? fdmCompactFlow() ? `${fdmRenderSendNext(printer, partial)}${reconcile}` : `${fdmRenderNextReview(printer)}<div class="fdm-printer-action">${partial}${canClearOnly ? `<label class="fdm-next-review__check"><input type="checkbox" data-fdm-review-field="bedClear" data-fdm-review-printer="${fdmEscape(id)}" ${review?.bedClear ? 'checked' : ''} /> I removed the finished parts and checked the bed is clear.</label><button type="button" data-fdm-clear-finished="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}" ${control.enabled && review?.bedClear && (!receipt || receipt.clearOnly) ? '' : 'disabled'}>${receipt?.clearOnly ? 'RETRY CLEAR FINISHED PLATE' : 'Clear finished plate'}</button><p class="fdm-printer-block">Records the parts from this plate. No next print starts.</p>` : ''}<button type="button" data-fdm-clear-next="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}" ${control.enabled && reviewReady ? '' : 'disabled'}>${control.label}</button><p class="fdm-printer-block">${fdmEscape(dispatchReason)}</p><p class="fdm-printer-request" data-type="${receipt?.phase === 'uncertain' || receipt?.phase === 'retry' ? 'error' : 'info'}" role="status">${fdmEscape(receipt?.phase === 'uncertain' || receipt?.phase === 'retry' ? receipt.message || '' : '')}</p></div>${reconcile}` : ''}
+      ${dashboard ? fdmFailureOpen(printer) ? fdmRenderFailure(printer) : (fdmCompactFlow() ? `${fdmRenderSendNext(printer, partial)}${reconcile}` : `${fdmRenderNextReview(printer)}<div class="fdm-printer-action">${partial}${canClearOnly ? `<label class="fdm-next-review__check"><input type="checkbox" data-fdm-review-field="bedClear" data-fdm-review-printer="${fdmEscape(id)}" ${review?.bedClear ? 'checked' : ''} /> I removed the finished parts and checked the bed is clear.</label><button type="button" data-fdm-clear-finished="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}" ${control.enabled && review?.bedClear && (!receipt || receipt.clearOnly) ? '' : 'disabled'}>${receipt?.clearOnly ? 'RETRY CLEAR FINISHED PLATE' : 'Clear finished plate'}</button><p class="fdm-printer-block">Records the parts from this plate. No next print starts.</p>` : ''}<button type="button" data-fdm-clear-next="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}" ${control.enabled && reviewReady ? '' : 'disabled'}>${control.label}</button><p class="fdm-printer-block">${fdmEscape(dispatchReason)}</p><p class="fdm-printer-request" data-type="${receipt?.phase === 'uncertain' || receipt?.phase === 'retry' ? 'error' : 'info'}" role="status">${fdmEscape(receipt?.phase === 'uncertain' || receipt?.phase === 'retry' ? receipt.message || '' : '')}</p></div>${reconcile}`) + fdmRenderFailure(printer) : ''}
+      ${dashboard ? fdmRenderFailureHistory(printer) : ''}
     </article>`;
   }).join('');
 }
@@ -1193,6 +1314,20 @@ function fdmInitializePrinters() {
   fdmReadReceipts();
   fdmElement('fdmPrintersRefresh')?.addEventListener('click', () => fdmRefreshPrinters());
   fdmElement('fdmPrinterCards').addEventListener('click', event => {
+    const failureAction = event.target.closest('[data-fdm-failure-action]');
+    if (failureAction && !failureAction.disabled) { fdmReportFailure(failureAction.dataset.fdmFailurePrinter, failureAction.dataset.fdmCycle, failureAction.dataset.fdmFailureAction); return; }
+    const failureOpen = event.target.closest('[data-fdm-failure-open]');
+    if (failureOpen && !failureOpen.disabled) {
+      const printer = fdmPrinterUi.printers.find(entry => String(entry.id) === failureOpen.dataset.fdmFailureOpen);
+      if (printer && fdmCanReportFailure(printer)) { fdmFailureForm(printer).open = true; fdmRenderPrinters(); }
+      return;
+    }
+    const failureCancel = event.target.closest('[data-fdm-failure-cancel]');
+    if (failureCancel && !failureCancel.disabled) {
+      const printer = fdmPrinterUi.printers.find(entry => String(entry.id) === failureCancel.dataset.fdmFailureCancel);
+      if (printer && !fdmFailureReceipt(printer)) { fdmFailureForm(printer).open = false; fdmRenderPrinters(); }
+      return;
+    }
     const uploaded = event.target.closest('[data-fdm-start-uploaded]');
     if (uploaded && !uploaded.disabled) { fdmStartUploadedJob(uploaded.dataset.fdmStartUploaded, uploaded.dataset.fdmCycle); return; }
     const sendNext = event.target.closest('[data-fdm-send-next]');
@@ -1226,6 +1361,15 @@ function fdmInitializePrinters() {
     fdmClearAndNext(button.dataset.fdmClearNext, button.dataset.fdmCycle);
   });
   fdmElement('fdmPrinterCards').addEventListener('input', event => {
+    const failure = event.target.closest('[data-fdm-failure-field]');
+    if (failure) {
+      const printer = fdmPrinterUi.printers.find(entry => String(entry.id) === failure.dataset.fdmFailurePrinter);
+      if (printer && String(printer.cycleId) === failure.dataset.fdmCycle && !fdmFailureReceipt(printer)) {
+        const form = fdmFailureForm(printer), field = failure.dataset.fdmFailureField;
+        if (['goodQuantity', 'reason'].includes(field)) form[field] = failure.value;
+      }
+      return;
+    }
     const recovered = event.target.closest('[data-fdm-reconcile-good]');
     if (recovered) { fdmPrinterUi.reconcileQuantities.set(recovered.dataset.fdmRun, recovered.value); return; }
     const input = event.target.closest('[data-fdm-good-quantity]');
@@ -1234,12 +1378,22 @@ function fdmInitializePrinters() {
     if (printer && String(printer.cycleId) === input.dataset.fdmCycle) fdmPrinterUi.goodQuantities.set(fdmCycleKey(printer), input.value);
   });
   fdmElement('fdmPrinterCards').addEventListener('change', event => {
+    const failure = event.target.closest('[data-fdm-failure-field]');
+    if (failure) {
+      const printer = fdmPrinterUi.printers.find(entry => String(entry.id) === failure.dataset.fdmFailurePrinter);
+      if (printer && String(printer.cycleId) === failure.dataset.fdmCycle && !fdmFailureReceipt(printer)) {
+        const field = failure.dataset.fdmFailureField;
+        if (['bedClear', 'allowSurplus'].includes(field)) fdmFailureForm(printer)[field] = failure.checked === true;
+        fdmRenderPrinters();
+      }
+      return;
+    }
     const input = event.target.closest('[data-fdm-review-field]');
     if (input) fdmChangeReview(input.dataset.fdmReviewPrinter, input.dataset.fdmReviewField,
       input.type === 'checkbox' ? input.checked : input.value);
   });
   fdmElement('fdmPrinterCards').addEventListener('focusout', event => {
-    if (event.target.closest('[data-fdm-good-quantity]')) window.setTimeout(fdmRenderPrinters, 0);
+    if (event.target.closest('[data-fdm-good-quantity], [data-fdm-failure-field]')) window.setTimeout(fdmRenderPrinters, 0);
   });
   fdmElement('fdmRecipeNew')?.addEventListener('click', () => fdmOpenRecipe());
   fdmElement('fdmRecipeCancel')?.addEventListener('click', () => { if (!fdmPrinterUi.recipeBusy) fdmElement('fdmRecipeEditor').open = false; });

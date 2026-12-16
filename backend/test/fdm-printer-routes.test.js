@@ -100,6 +100,103 @@ function automaticStatus(f, extra = {}) {
       observedAt: '2026-12-15T12:00:00.001Z' }], ...extra });
 }
 
+const failureRequest = extra => ({ runId: 'failed-run', expectedCycle: 'failed-cycle',
+  idempotencyKey: 'failure-once', goodQuantity: 0, action: 'requeue', bedClear: true, ...extra });
+
+test('failure recovery is an authenticated same-origin employee action with trusted printer and operator identity', async t => {
+  const events = [];
+  const f = fixture(t, { refreshQueue: async args => { events.push({ kind: 'refresh', ...args }); } });
+  f.store.getFdmFailureReceipt = args => { events.push({ kind: 'receipt', ...args }); return null; };
+  f.store.reportFdmRunFailure = args => { events.push({ kind: 'recover', ...args }); return { action: args.action,
+    failedRun: { id: args.runId }, run: null, command: null, message: 'Missing parts returned to the queue.' }; };
+  const route = '/api/fdm/printers/:id/failure', params = { id: 'printer-a' };
+  const body = failureRequest({ shop: otherShop, userId: 'Forged', printerId: 'foreign-printer',
+    reason: 'Failed bed adhesion', allowSurplus: false });
+  assert.equal((await f.call('POST', route, { params, body, auth: null })).status, 401);
+  assert.equal((await f.call('POST', route, { params, body, auth: { shop } })).status, 401);
+  assert.equal((await f.call('POST', route, { params, body, headers: { origin: 'https://foreign.fixture' } })).status, 403);
+  assert.deepEqual(events, []);
+  const result = await f.call('POST', route, { params, body });
+  assert.equal(result.status, 200); assert.equal(result.data.success, true);
+  assert.equal(result.headers['cache-control'], 'no-store');
+  const trusted = { shop, userId: 'Operator A', printerId: 'printer-a', ...failureRequest(),
+    reason: 'Failed bed adhesion', allowSurplus: false };
+  assert.deepEqual(events, [{ kind: 'receipt', ...trusted }, { kind: 'refresh', shop, userId: 'Operator A', force: true },
+    { kind: 'recover', ...trusted }]);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM fdm_commands').get().n, 0);
+});
+
+test('a failure receipt replays before queue refresh or printer mutation and receives the complete original outcome', async t => {
+  const receipts = []; let mutations = 0, refreshes = 0;
+  const f = fixture(t, { refreshQueue: async () => { refreshes++; throw new Error('Queue connection unavailable'); } });
+  const original = { requestId: 'accepted-failure', action: 'retry', replayed: true,
+    failedRun: { id: 'failed-run' }, run: { id: 'new-retry-run' }, command: { id: 'new-retry-command' },
+    printer: { id: 'printer-a' }, message: 'Retry already queued.' };
+  f.store.getFdmFailureReceipt = args => { receipts.push(args); return original; };
+  f.store.reportFdmRunFailure = () => { mutations++; throw new Error('Must not create a second retry'); };
+  const body = failureRequest({ action: 'retry', goodQuantity: 1, reason: 'One good part', allowSurplus: true });
+  const result = await f.call('POST', '/api/fdm/printers/:id/failure', { params: { id: 'printer-a' }, body });
+  assert.equal(result.status, 200); assert.equal(result.headers['cache-control'], 'no-store');
+  assert.deepEqual(result.data, { success: true, ...original });
+  assert.deepEqual(receipts, [{ shop, userId: 'Operator A', printerId: 'printer-a', ...body }]);
+  assert.equal(refreshes, 0); assert.equal(mutations, 0);
+});
+
+test('failure recovery rejects malformed outcomes before reading receipts or refreshing demand', async t => {
+  let receipts = 0, refreshes = 0, mutations = 0;
+  const f = fixture(t, { refreshQueue: async () => { refreshes++; } });
+  f.store.getFdmFailureReceipt = () => { receipts++; return null; };
+  f.store.reportFdmRunFailure = () => { mutations++; return {}; };
+  for (const changes of [{ action: 'clear' }, { action: true }, { goodQuantity: '0' }, { goodQuantity: -1 },
+    { goodQuantity: 1.5 }, { goodQuantity: Number.MAX_SAFE_INTEGER + 1 }, { goodQuantity: null },
+    { runId: '' }, { runId: '../another' }, { expectedCycle: 25 }, { idempotencyKey: null },
+    { bedClear: false }, { bedClear: 'true' }, { reason: {} }, { reason: 'x'.repeat(1001) }, { allowSurplus: 'true' }]) {
+    const response = await f.call('POST', '/api/fdm/printers/:id/failure', { params: { id: 'printer-a' }, body: failureRequest(changes) });
+    assert.equal(response.status, 400, JSON.stringify(changes)); assert.equal(response.data.success, false);
+  }
+  assert.equal(receipts, 0); assert.equal(refreshes, 0); assert.equal(mutations, 0);
+});
+
+test('failure recovery waits for forced demand refresh and leaves its outcome untouched when refresh fails', async t => {
+  const events = []; let started, finish;
+  const began = new Promise(resolve => { started = resolve; });
+  const f = fixture(t, { refreshQueue: async args => {
+    events.push({ kind: 'refresh', ...args }); started(); await new Promise(resolve => { finish = resolve; });
+  } });
+  f.store.getFdmFailureReceipt = () => null;
+  f.store.reportFdmRunFailure = args => { events.push({ kind: 'recover', ...args }); return { action: args.action }; };
+  const pending = f.call('POST', '/api/fdm/printers/:id/failure', { params: { id: 'printer-a' }, body: failureRequest({ action: 'retry' }) });
+  await began;
+  assert.deepEqual(events, [{ kind: 'refresh', shop, userId: 'Operator A', force: true }]);
+  finish(); const response = await pending;
+  assert.equal(response.status, 200); assert.equal(events[1].kind, 'recover');
+  const failed = fixture(t, { refreshQueue: async () => { throw new Error('Private upstream error'); } });
+  failed.store.getFdmFailureReceipt = () => null;
+  failed.store.reportFdmRunFailure = () => { throw new Error('A stale retry must never be created'); };
+  const rejected = await failed.call('POST', '/api/fdm/printers/:id/failure', { params: { id: 'printer-a' }, body: failureRequest() });
+  assert.equal(rejected.status, 500); assert.equal(rejected.data.error, 'The FDM operation could not be completed.');
+  assert.doesNotMatch(JSON.stringify(rejected.data), /Private upstream|stale retry/);
+});
+
+test('failure receipt conflicts and unavailable printers retain the store error without creating a fallback retry', async t => {
+  let refreshes = 0, mutations = 0;
+  const f = fixture(t, { refreshQueue: async () => { refreshes++; } });
+  f.store.getFdmFailureReceipt = () => { throw Object.assign(new Error('This failure request belongs to another run.'),
+    { status: 409, code: 'FDM_FAILURE_STALE' }); };
+  f.store.reportFdmRunFailure = () => { mutations++; return {}; };
+  const route = '/api/fdm/printers/:id/failure', params = { id: 'printer-a' }, body = failureRequest();
+  const conflict = await f.call('POST', route, { params, body });
+  assert.equal(conflict.status, 409); assert.equal(conflict.data.code, 'FDM_FAILURE_STALE');
+  assert.equal(refreshes, 0); assert.equal(mutations, 0);
+  f.store.getFdmFailureReceipt = () => null;
+  f.store.reportFdmRunFailure = () => { mutations++; throw Object.assign(new Error('Stop the print on the printer first.'),
+    { status: 409, code: 'FDM_PRINTER_UNAVAILABLE' }); };
+  const busy = await f.call('POST', route, { params, body });
+  assert.equal(busy.status, 409); assert.equal(busy.data.code, 'FDM_PRINTER_UNAVAILABLE');
+  assert.equal(refreshes, 1); assert.equal(mutations, 1);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM fdm_commands').get().n, 0);
+});
+
 test('compact Send and Print auto-inspects its sole file and freezes reported routing without checkbox fields', async t => {
   let inspections = 0, refreshes = 0;
   const f = fixture(t, { refreshQueue: async () => { refreshes++; }, inspectRecipe: async () => { inspections++; return inspectedFile(); } });

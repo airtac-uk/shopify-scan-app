@@ -128,7 +128,8 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
     db.exec('ALTER TABLE fdm_runs ADD COLUMN clearanceJobKey TEXT');
   }
   for (const [name, type] of Object.entries({ reconciledAt: 'TEXT', reconciledBy: 'TEXT',
-    reconciliationResolution: 'TEXT', reconciledGoodQuantity: 'INTEGER', uploadedFileName: 'TEXT', uploadedAt: 'TEXT' })) {
+    reconciliationResolution: 'TEXT', reconciledGoodQuantity: 'INTEGER', uploadedFileName: 'TEXT', uploadedAt: 'TEXT',
+    failedAt: 'TEXT', failedBy: 'TEXT', failureReason: 'TEXT', failureAction: 'TEXT', retryOfRunId: 'TEXT' })) {
     if (!db.prepare('PRAGMA table_info(fdm_runs)').all().some(column => column.name === name)) {
       db.exec(`ALTER TABLE fdm_runs ADD COLUMN ${name} ${type}`);
     }
@@ -136,6 +137,11 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
   db.exec(`CREATE TABLE IF NOT EXISTS fdm_start_requests (
     shop TEXT NOT NULL, idempotencyKey TEXT NOT NULL, printerId TEXT NOT NULL,
     runId TEXT NOT NULL, cycleId TEXT NOT NULL, resultJson TEXT NOT NULL, createdAt TEXT NOT NULL,
+    PRIMARY KEY(shop,idempotencyKey), UNIQUE(shop,runId)
+  )`);
+  db.exec(`CREATE TABLE IF NOT EXISTS fdm_failure_requests (
+    shop TEXT NOT NULL, idempotencyKey TEXT NOT NULL, printerId TEXT NOT NULL,
+    runId TEXT NOT NULL, cycleId TEXT NOT NULL, requestJson TEXT NOT NULL, resultJson TEXT NOT NULL, createdAt TEXT NOT NULL,
     PRIMARY KEY(shop,idempotencyKey), UNIQUE(shop,runId)
   )`);
   const time = () => new Date(now()).toISOString();
@@ -155,6 +161,8 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
     createdAt: row.createdAt, startedAt: row.startedAt, finishedAt: row.finishedAt, clearedAt: row.clearedAt,
     goodQuantity: row.goodQuantity, surplusQuantity: row.surplusQuantity,
     surplusQueueItemId: row.surplusQueueItemId, error: row.error,
+    failedAt: row.failedAt || null, failedBy: row.failedBy || null, failureReason: row.failureReason || null,
+    failureAction: row.failureAction || null, retryOfRunId: row.retryOfRunId || null,
     reconciliation: row.reconciledAt ? { at: row.reconciledAt, by: row.reconciledBy,
       resolution: row.reconciliationResolution, goodQuantity: row.reconciledGoodQuantity } : null,
     allocations: allocations(row.shop, row.id) } : null;
@@ -203,6 +211,19 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
       : run.state === 'unknown' ? 'The previous file handoff is uncertain. Check the printer before continuing.' : 'A file handoff is already active.';
     return null;
   }
+  function failureBlock(row) {
+    const run = activeRun(row.shop, row.id), status = decode(row.statusJson);
+    if (!run) return 'There is no current printer job to mark as failed.';
+    if (['queued', 'claimed', 'preparing', 'sent'].includes(run.state)) return 'Wait for the current file preparation or start request to finish before recording its outcome.';
+    if (!['running', 'paused', 'finished', 'failed', 'unknown', 'awaiting_start'].includes(run.state)) return 'This printer job cannot be recovered.';
+    if (!fresh(status)) return 'Wait for fresh printer status before recording the failed print.';
+    const controllerError = controllerBlock(status); if (controllerError) return controllerError;
+    if (['printing', 'paused'].includes(status.state)) return 'Stop the print on the printer, then clear its bed before recording the failure.';
+    if (!(status.state === 'idle' || ['finished', 'failed'].includes(status.state) && status.jobKey === run.jobKey)) {
+      return 'The stopped job on this printer does not match this run. Check the printer before recording its outcome.';
+    }
+    return null;
+  }
   function readPrinter(row) {
     if (!row) return null;
     const blockReason = printerBlock(row);
@@ -211,6 +232,7 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
       status: decode(row.statusJson), cycleId: row.cycleId, expectedCycle: row.cycleId,
       activeRun: readRun(activeRun(row.shop, row.id)), canClearAndNext: !blockReason,
       canSendNext: !uploadBlock(row), sendBlockReason: uploadBlock(row),
+      canReportFailure: !failureBlock(row), failureBlockReason: failureBlock(row),
       blockReason, createdAt: row.createdAt, updatedAt: row.updatedAt };
   }
   function cardTargets(row) {
@@ -670,6 +692,98 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
       .run(shop, recipe.sku, recipe.sku, recipe.title || recipe.sku, count,
         `Overstock produced by FDM run ${run.id}`, userId || null, timestamp, timestamp, timestamp);
     return Number(result.lastInsertRowid);
+  }
+  function clearRunOutput(shop, run, count, timestamp, userId) {
+    let remaining = count;
+    const assigned = allocations(shop, run.id);
+    for (const allocation of assigned) {
+      const credited = Math.min(remaining, allocation.quantity);
+      db.prepare('UPDATE fdm_run_allocations SET goodQuantity=? WHERE shop=? AND runId=? AND queueItemId=? AND componentKey=?')
+        .run(credited, shop, run.id, allocation.queueItemId, allocation.componentKey);
+      remaining -= credited;
+    }
+    const stockId = surplusCard(shop, run, remaining, timestamp, text(userId));
+    db.prepare("UPDATE fdm_runs SET state='cleared',clearedAt=?,goodQuantity=?,surplusQuantity=?,surplusQueueItemId=? WHERE shop=? AND id=?")
+      .run(timestamp, count, remaining, stockId, shop, run.id);
+    finishCardProgress(shop, assigned.map(entry => entry.queueItemId), timestamp);
+    return assigned;
+  }
+  function failureRequest(args) {
+    const shop = normalizeShop(args.shop), printerId = required(args.printerId, 'printer ID'),
+      runId = required(args.runId, 'run ID'), cycleId = required(args.expectedCycle, 'printer cycle'),
+      idempotencyKey = required(args.idempotencyKey, 'request ID');
+    if (!['requeue', 'retry'].includes(args.action)) throw error('Choose return to queue or retry on this printer.', 'FDM_INVALID', 400);
+    if (!whole(args.goodQuantity)) throw error('Enter the exact number of good parts, including zero.', 'FDM_GOOD_QUANTITY_REQUIRED', 400);
+    if (args.bedClear !== true) throw error('Confirm the failed print has stopped and the printer bed is clear.', 'FDM_REVIEW_CONFIRMATION_REQUIRED', 400);
+    if (args.allowSurplus != null && typeof args.allowSurplus !== 'boolean'
+      || args.reason != null && typeof args.reason !== 'string') throw error('The failure details are invalid.', 'FDM_INVALID', 400);
+    const request = { printerId, runId, cycleId, action: args.action, goodQuantity: args.goodQuantity,
+      reason: safeErrorText(args.reason), allowSurplus: args.allowSurplus === true };
+    return { shop, printerId, runId, cycleId, idempotencyKey, request, requestJson: encode(request) };
+  }
+  function failureReceipt(value) {
+    const previous = db.prepare('SELECT * FROM fdm_failure_requests WHERE shop=? AND idempotencyKey=?').get(value.shop, value.idempotencyKey)
+      || db.prepare('SELECT * FROM fdm_failure_requests WHERE shop=? AND runId=?').get(value.shop, value.runId);
+    if (!previous) return null;
+    if (previous.requestJson !== value.requestJson) throw error('This printer failure has already been recorded with different details.', 'FDM_FAILURE_CONFLICT');
+    return { ...decode(previous.resultJson), replayed: true };
+  }
+  function retryFailedCandidate(shop, printer, oldRun, oldAllocations, allowSurplus) {
+    const original = decode(oldRun.recipeJson), status = decode(printer.statusJson);
+    const candidate = readRecipes(shop).find(recipe => recipe.id === oldRun.recipeId && recipe.revision === original.revision);
+    if (!candidate?.enabled || !candidate.inspection?.sourceSha256 || !original.sourceSha256
+      || candidate.inspection.sourceSha256 !== original.sourceSha256 || candidate.sourceFileUrl !== original.sourceFileUrl
+      || candidate.plateIndex !== original.plateIndex || candidate.quantityPerPlate !== original.quantityPerPlate) {
+      throw error('The original prepared recipe has changed or needs its file checked. Return the parts to the queue and select a current recipe.', 'FDM_RETRY_RECIPE');
+    }
+    const targets = dispatchTargets(shop), proposed = [], sourceSnapshot = original.reviewedRequest;
+    let remaining = original.quantityPerPlate, selectedVariant = null;
+    for (const assigned of oldAllocations) {
+      const credited = db.prepare('SELECT goodQuantity FROM fdm_run_allocations WHERE shop=? AND runId=? AND queueItemId=? AND componentKey=?')
+        .get(shop, oldRun.id, assigned.queueItemId, assigned.componentKey)?.goodQuantity || 0;
+      const shortage = assigned.quantity - credited;
+      if (shortage <= 0) continue;
+      const target = targets.find(part => part.queueItemId === assigned.queueItemId && part.componentKey === assigned.componentKey && part.sku === assigned.sku);
+      if (!target || !recipeMatches(candidate, target)) continue;
+      if (target.requiresReview && !sourceSnapshot) throw error('This order needs its current recipe and variant reviewed. Return the parts to the queue first.', 'FDM_RETRY_REQUEST_CHANGED');
+      if (sourceSnapshot && (sourceSnapshot.queueItemId !== target.queueItemId || sourceSnapshot.componentKey !== target.componentKey
+        || sourceSnapshot.sku !== target.sku || sourceSnapshot.sourcesSignature !== sourceSignature(target.requestSources))) {
+        throw error('The original order or variant changed. Return the remaining parts to the queue and review the current request.', 'FDM_RETRY_REQUEST_CHANGED');
+      }
+      let available = target.remaining;
+      if (original.selectedVariant) {
+        const currentVariants = variantChoices(shop, target);
+        const variant = currentVariants.variantChoices.find(entry => entry.key === original.selectedVariant.key
+          && entry.orderId === original.selectedVariant.orderId);
+        if (currentVariants.variantBlockReason || !variant) throw error('The failed print’s ordered variant is no longer available. Return its parts to the queue.', 'FDM_RETRY_REQUEST_CHANGED');
+        selectedVariant = { ...variant, sku: target.sku };
+        available = Math.min(available, variant.remaining);
+      }
+      // Pending units on the same original request/variant can use the rest
+      // of the repeated plate too. Never replace them with a different global
+      // queue target or call needed units surplus merely because the old
+      // allocation was smaller than the request's outstanding quantity.
+      const quantity = Math.min(remaining, available);
+      if (quantity > 0) proposed.push({ queueItemId: target.queueItemId, componentKey: target.componentKey, sku: target.sku, quantity });
+      remaining -= quantity;
+      if (!remaining) break;
+    }
+    if (!proposed.length) throw error('None of the failed print’s parts are still required. Return its outcome to the queue without starting a retry.', 'FDM_RETRY_NOT_REQUIRED');
+    if (remaining > 0 && !allowSurplus) throw error('Retrying this file prints its full plate quantity. Confirm that extra parts may become overstock, or return the shortage to the queue for a smaller recipe.', 'FDM_RETRY_SURPLUS_REQUIRED');
+    const ready = automaticStartBlock(printer);
+    if (ready) throw error(ready, 'FDM_PRINTER_UNAVAILABLE');
+    let routing;
+    const options = startFilamentOptions(candidate, selectedVariant, status);
+    if (original.filamentRouting?.length) {
+      if (!loadedColourMatches(original, status)) throw error('The original filament slots or colours have changed. Return the parts to the queue and choose the current slots.', 'FDM_FILAMENT_CHANGED');
+      routing = options.requiredFilaments.map(required => original.filamentRouting.find(entry => entry.filamentIndex === required.filamentIndex));
+    }
+    const recipe = withStartRouting({ ...candidate, ...(sourceSnapshot ? { reviewedRequest: sourceSnapshot } : {}),
+      ...(selectedVariant ? { selectedVariant } : {}), ...(original.colour ? { colour: original.colour } : {}),
+      ...(original.colourHex ? { colourHex: original.colourHex } : {}), retryOfRunId: oldRun.id,
+      ...(remaining > 0 ? { allowOverstock: true, retrySurplusApproved: true } : {}) }, selectedVariant, status, routing, printer.model);
+    if (!compatible(recipe, printer)) throw error('The printer, nozzle or loaded material no longer matches this recipe.', 'FDM_PRINTER_UNAVAILABLE');
+    return { recipe, allocations: proposed };
   }
   function ownedCommand({ shop, bridgeId, id, workerId }) {
     const tenant = normalizeShop(shop), bridge = required(bridgeId, 'bridge ID'), key = required(id, 'command ID');
@@ -1133,6 +1247,64 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
       const record = previous || db.prepare('SELECT * FROM fdm_clearance_requests WHERE shop=? AND printerId=? AND cycleId=?').get(tenant, id, cycle);
       return record ? { ...decode(record.resultJson), replayed: true } : null;
     },
+    getFdmFailureReceipt(args) {
+      return failureReceipt(failureRequest(args));
+    },
+    reportFdmRunFailure(args) {
+      const value = failureRequest(args), { shop: tenant, printerId, runId, cycleId, request } = value;
+      const operator = text(args.userId);
+      if (!operator) throw error('An operator is required to record the print failure.', 'FDM_INVALID', 400);
+      return db.transaction(() => {
+        const previous = failureReceipt(value);
+        if (previous) return previous;
+        const printer = printerRow(tenant, printerId), failed = runRow(tenant, runId);
+        if (!printer || !failed || failed.printerId !== printerId || activeRun(tenant, printerId)?.id !== runId) {
+          throw error('The current printer run was not found.', 'FDM_NOT_FOUND', 404);
+        }
+        if (printer.cycleId !== cycleId) throw error('The printer bed cycle changed. Refresh before recording this failure.', 'FDM_STALE_CYCLE');
+        const blockReason = failureBlock(printer);
+        if (blockReason) throw error(blockReason, 'FDM_FAILURE_BLOCKED');
+        if (request.goodQuantity > decode(failed.recipeJson).quantityPerPlate) {
+          throw error('Good quantity cannot exceed this plate’s printed quantity.', 'FDM_GOOD_QUANTITY_REQUIRED', 400);
+        }
+        const timestamp = time();
+        // Keep a failed outcome in history even though its reservation is now
+        // cleared. Recovery never edits the old command back into a new start.
+        db.prepare(`UPDATE fdm_runs SET failedAt=?,failedBy=?,failureReason=?,failureAction=?,
+          finishedAt=COALESCE(finishedAt,?),error=? WHERE shop=? AND id=?`)
+          .run(timestamp, operator, request.reason || null, request.action, timestamp,
+            request.reason || 'Operator marked this print as failed.', tenant, runId);
+        const assigned = clearRunOutput(tenant, failed, request.goodQuantity, timestamp, operator);
+        db.prepare("UPDATE fdm_commands SET status='failed',error=?,updatedAt=? WHERE shop=? AND runId=?")
+          .run('This print was marked failed and its output was reconciled by an operator.', timestamp, tenant, runId);
+        let run = null, command = null;
+        if (request.action === 'retry') {
+          const proposed = retryFailedCandidate(tenant, printer, failed, assigned, request.allowSurplus);
+          const retryId = createId(), commandId = createId();
+          db.prepare(`INSERT INTO fdm_runs(shop,id,printerId,recipeId,recipeJson,state,jobKey,clearanceJobKey,createdBy,createdAt,retryOfRunId)
+            VALUES(?,?,?,?,?,'queued',?,?,?,?,?)`).run(tenant, retryId, printerId, proposed.recipe.id, encode(proposed.recipe),
+              retryId, decode(printer.statusJson).jobKey || null, operator, timestamp, runId);
+          for (const allocation of proposed.allocations) db.prepare(`INSERT INTO fdm_run_allocations(shop,runId,queueItemId,componentKey,sku,quantity)
+            VALUES(?,?,?,?,?,?)`).run(tenant, retryId, allocation.queueItemId, allocation.componentKey, allocation.sku, allocation.quantity);
+          db.prepare(`INSERT INTO fdm_commands(shop,id,runId,printerId,bridgeId,status,createdAt,updatedAt)
+            VALUES(?,?,?,?,?,'pending',?,?)`).run(tenant, commandId, retryId, printerId, printer.bridgeId, timestamp, timestamp);
+          finishCardProgress(tenant, proposed.allocations.map(entry => entry.queueItemId), timestamp);
+          run = readRun(runRow(tenant, retryId));
+          command = readCommand(db.prepare('SELECT * FROM fdm_commands WHERE shop=? AND id=?').get(tenant, commandId));
+        }
+        // Consume this physical clearance for both choices. A future request
+        // must use a fresh cycle, even if it arrived with another browser key.
+        db.prepare('UPDATE fdm_printers SET cycleId=?,updatedAt=? WHERE shop=? AND id=?').run(createId(), timestamp, tenant, printerId);
+        const result = { requestId: createId(), action: request.action,
+          failedRun: readRun(runRow(tenant, runId)), run, command,
+          printer: readPrinter(printerRow(tenant, printerId)), replayed: false,
+          message: run ? 'Failure recorded. The same job is queued to print again on this printer.'
+            : 'Failure recorded. Good parts were kept and the remaining parts are back in the print queue.' };
+        db.prepare(`INSERT INTO fdm_failure_requests(shop,idempotencyKey,printerId,runId,cycleId,requestJson,resultJson,createdAt)
+          VALUES(?,?,?,?,?,?,?,?)`).run(tenant, value.idempotencyKey, printerId, runId, cycleId, value.requestJson, encode(result), timestamp);
+        return result;
+      }).immediate();
+    },
     requestFdmClearAndNext({ shop, printerId, expectedCycle, idempotencyKey, userId, goodQuantity, reviewId, bedClear, clearOnly = false,
       dispatchMode, recipeId, variantKey, expectedFingerprint, expectedUploadFingerprint, filamentRouting }) {
       const tenant = normalizeShop(shop), id = required(printerId, 'printer ID'), requestKey = required(idempotencyKey, 'request ID');
@@ -1173,18 +1345,7 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
           if (current.state === 'failed' && goodQuantity == null && current.reconciledGoodQuantity == null) throw error('Enter how many good parts were recovered from the failed print, including zero.', 'FDM_GOOD_QUANTITY_REQUIRED', 400);
           const count = goodQuantity == null ? current.reconciledGoodQuantity ?? decode(current.recipeJson).quantityPerPlate : Number(goodQuantity);
           if (!whole(count) || count > decode(current.recipeJson).quantityPerPlate) throw error('Good quantity must be between zero and the plate quantity.', 'FDM_INVALID', 400);
-          let remaining = count;
-          const assigned = allocations(tenant, current.id);
-          for (const allocation of assigned) {
-            const credited = Math.min(remaining, allocation.quantity);
-            db.prepare('UPDATE fdm_run_allocations SET goodQuantity = ? WHERE shop = ? AND runId = ? AND queueItemId = ? AND componentKey = ?')
-              .run(credited, tenant, current.id, allocation.queueItemId, allocation.componentKey);
-            remaining -= credited;
-          }
-          const stockId = surplusCard(tenant, current, remaining, timestamp, text(userId));
-          db.prepare("UPDATE fdm_runs SET state='cleared',clearedAt=?,goodQuantity=?,surplusQuantity=?,surplusQueueItemId=? WHERE shop=? AND id=?")
-            .run(timestamp, count, remaining, stockId, tenant, current.id);
-          finishCardProgress(tenant, assigned.map(entry => entry.queueItemId), timestamp);
+          clearRunOutput(tenant, current, count, timestamp, userId);
         }
         const proposed = compact ? uploadCandidate(tenant, printer, { recipeId, variantKey, startAutomatically: automatic, filamentRouting,
           expectedFingerprint: expectedUploadFingerprint || (current?.state === 'failed' ? undefined : expectedFingerprint) })

@@ -121,6 +121,35 @@ test('one explicit request prepares and starts the matching black plate once wit
   assert.equal(f.counts.starts, 1); assert.equal(f.counts.uploads, 1);
 });
 
+test('an explicit failed-print retry releases the old controller lease and starts a new copy of the same job once', async t => {
+  const f = await fixture(t), original = f.send();
+  await f.tick(f.bridge);
+  Object.assign(f.raw, { gcode_state: 'FAILED' });
+  await f.bridge.report(f.printerId, f.driver);
+  const stopped = f.dashboard().printers[0];
+  assert.equal(stopped.activeRun.state, 'failed');
+  assert.equal(stopped.canReportFailure, true);
+  const input = { shop: f.shop, printerId: f.printerId, runId: original.run.id,
+    expectedCycle: stopped.cycleId, idempotencyKey: crypto.randomUUID(), userId: 'Operator',
+    goodQuantity: 0, bedClear: true, action: 'retry', reason: 'Plate did not adhere' };
+  const retry = f.store.reportFdmRunFailure(input);
+  assert.notEqual(retry.run.id, original.run.id);
+  assert.equal(retry.run.printerId, original.run.printerId);
+  assert.equal(retry.run.retryOfRunId, original.run.id);
+  assert.equal(retry.failedRun.failedBy, 'Operator');
+  assert.deepEqual(retry.run.allocations, original.run.allocations);
+  assert.equal(f.counts.starts, 1, 'recording the explicit request does not bypass the bridge');
+  await f.tick(f.bridge);
+  assert.equal(f.dashboard().printers[0].activeRun.state, 'running');
+  assert.equal(f.counts.starts, 2);
+  assert.equal(f.counts.payload.print.subtask_name, retry.run.id);
+  assert.equal(f.store.reportFdmRunFailure(input).replayed, true);
+  const restarted = f.makeBridge(); await restarted.recover(); await f.tick(restarted);
+  assert.equal(f.counts.starts, 2, 'replayed requests and bridge restarts cannot start another retry');
+  const progress = f.store.getFdmProgress({ shop: f.shop, id: 1 });
+  assert.equal(progress.good, 0); assert.equal(progress.reserved, 1);
+});
+
 test('an uploaded plate starts with the same reservation and file, without another upload or preparation', async t => {
   const f = await fixture(t, { printingEnabled: false }), uploaded = f.send(false);
   await f.tick(f.bridge);

@@ -69,6 +69,30 @@
 .fdm-bridge-token input { width: 100%; min-height: 48px; box-sizing: border-box; padding: 10px; font-family: monospace; font-size: 15px; }
 .fdm-printer-reconcile { margin: 16px 0 0; padding: 14px; border: 1px solid #aa6c4d; border-radius: 8px; }
 .fdm-printer-reconcile p { font-size: 14px; line-height: 1.5; }
+.fdm-failure-launch { margin-top: 14px; }
+.fdm-failure-launch button, .fdm-failure .fdm-failure__cancel { min-height: 44px; width: auto; margin: 0; padding: 10px 14px; background: #283b50; font-size: 14px; }
+.fdm-failure-launch p { margin: 6px 0; font-size: 13px; color: #a7b6c6; }
+.fdm-failure { margin-top: 16px; padding: 16px; border: 1px solid #aa6c4d; border-radius: 9px; background: #40291e33; }
+.fdm-failure h3 { margin: 0 0 10px; font-size: 19px; }
+.fdm-failure p { font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
+.fdm-failure label { display: grid; gap: 8px; margin: 14px 0; font-size: 14px; }
+.fdm-failure input:not([type="checkbox"]) { width: 100%; min-height: 48px; box-sizing: border-box; padding: 10px; font-size: 17px; }
+.fdm-failure .fdm-failure__check { display: flex; align-items: flex-start; gap: 10px; line-height: 1.5; }
+.fdm-failure__check input { width: 24px; height: 24px; flex: 0 0 auto; margin: 0; }
+.fdm-failure__actions { display: grid; gap: 10px; }
+.fdm-failure button { width: 100%; min-height: 52px; padding: 12px; font-size: 15px; white-space: normal; }
+.fdm-failure progress { width: 100%; }
+.fdm-failure__error { color: #ffaba5; }
+.fdm-failure-retry-note { display: block; margin-top: 7px; color: #ffc0a5; font-size: 13px; }
+.fdm-failure-history { margin-top: 16px; padding-top: 12px; border-top: 1px solid #445b73; font-size: 13px; overflow-wrap: anywhere; }
+.fdm-failure-history summary { cursor: pointer; min-height: 32px; color: #ffc0a5; }
+.fdm-failure-history > div { margin-top: 10px; }
+.fdm-failure-history p { margin: 5px 0 12px; color: #a7b6c6; font-size: 13px; line-height: 1.5; }
+html.theme-light .fdm-failure { background: #fff5ed; }
+html.theme-light .fdm-failure__error { color: #a42720; }
+html.theme-light .fdm-failure-retry-note { color: #9b431e; }
+html.theme-light .fdm-failure-history summary { color: #9b431e; }
+html.theme-light .fdm-failure-history p { color: #43596c; }
 .fdm-reconcile-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .fdm-reconcile-actions button { width: 100%; min-height: 52px; padding: 10px; font-size: 14px; }
 .fdm-next-review { margin: 16px 0; padding: 14px; border: 1px solid #536f8e; border-radius: 8px; overflow-wrap: anywhere; }

@@ -98,6 +98,21 @@ test('loading, polling and restoring an interrupted request never send a printer
   assert.equal(f.run('fdmPrinterUi.receipts.values().next().value.phase'), 'uncertain');
 });
 
+test('recorded failures stay visible after refresh with recovered quantities and safely escaped reasons', async () => {
+  const f = fixture();
+  f.state.data.runs = [{ id: 'failed-run', printerId: 'test-h2s', state: 'cleared', failedAt: timestamp,
+    failedBy: 'Operator', failureAction: 'requeue', goodQuantity: 1, failureReason: '<img src=x onerror=alert(1)>',
+    recipe: { title: 'Test plate', quantityPerPlate: 5, selectedVariant: { variantTitle: 'Black' } } }];
+  await f.refresh();
+  const html = f.element('fdmPrinterCards').innerHTML;
+  assert.match(html, /Recent failed prints/);
+  assert.match(html, /1 good parts recovered/);
+  assert.match(html, /Remaining parts returned to queue/);
+  assert.match(html, /Test plate · 5 parts · Black/);
+  assert.match(html, /&lt;img/); assert.doesNotMatch(html, /<img/);
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+});
+
 test('Clear & Next sends one explicit request bound to the displayed printer cycle', async () => {
   const f = fixture(); await f.refresh();
   let finish;
@@ -1075,4 +1090,141 @@ test('automatic printing refreshes the completed bed cycle so Clear & Print Next
   assert.equal(f.run('fdmAutomaticControl(fdmPrinterUi.printers[0]).enabled'), true);
   assert.equal(f.run('fdmAutomaticControl(fdmPrinterUi.printers[0]).label'), 'CLEAR & PRINT NEXT');
   assert.ok(f.calls.every(call => call.method === 'GET'), 'a new cycle refresh never starts a print without a tap');
+});
+
+function failurePrinter(overrides = {}) {
+  return printer({ canReportFailure: true, failureBlockReason: null,
+    activeRun: { id: 'failed-run', state: 'failed', jobKey: 'failed-run', recipe: recipe() },
+    status: { state: 'failed', observedAt: timestamp, jobKey: 'failed-run' }, ...overrides });
+}
+
+const readyFailure = f => f.run('Object.assign(fdmFailureForm(fdmPrinterUi.printers[0]), { open:true, bedClear:true });');
+
+test('failure recovery is read-only on summaries and opens only by an operator for a finished print', async () => {
+  const summary = fixture({ mode: 'summary', printers: [failurePrinter()] }); await summary.refresh();
+  assert.doesNotMatch(summary.element('fdmPrinterCards').innerHTML, /data-fdm-failure|Record failed print/);
+  await summary.run('fdmReportFailure("test-h2s","test-cycle-1","retry")');
+  assert.ok(summary.calls.every(call => call.method === 'GET'));
+  const finished = fixture({ printers: [failurePrinter({ activeRun: { id: 'failed-run', state: 'finished', recipe: recipe() } })] });
+  await finished.refresh();
+  assert.match(finished.element('fdmPrinterCards').innerHTML, /Mark print failed/);
+  assert.doesNotMatch(finished.element('fdmPrinterCards').innerHTML, /Record failed print/);
+  readyFailure(finished); finished.run('fdmRenderPrinters()');
+  assert.match(finished.element('fdmPrinterCards').innerHTML, /Record failed print/);
+  assert.ok(finished.calls.every(call => call.method === 'GET'));
+});
+
+test('failed print recovery defaults to zero good parts and only the explicit requeue button records its outcome', async () => {
+  const f = fixture({ printers: [failurePrinter()] }); await f.refresh();
+  assert.match(f.element('fdmPrinterCards').innerHTML, /Record failed print/);
+  assert.equal(f.run('fdmFailureForm(fdmPrinterUi.printers[0]).goodQuantity'), '0');
+  await f.run('fdmReportFailure("test-h2s","test-cycle-1","requeue")');
+  assert.ok(f.calls.every(call => call.method === 'GET'), 'bed clearance is required before releasing reservations');
+  readyFailure(f);
+  f.run('fdmFailureForm(fdmPrinterUi.printers[0]).reason = "  Came loose  ";');
+  f.state.postHandler = (call, response) => response({ success: true, requestId: 'failure-recorded', action: call.body.action,
+    run: null, command: null, printer: failurePrinter({ activeRun: null, cycleId: 'after-failure' }), message: 'Remaining parts returned to queue.' });
+  await f.run('fdmReportFailure("test-h2s","test-cycle-1","requeue")');
+  const posts = f.calls.filter(call => call.method === 'POST');
+  assert.equal(posts.length, 1); assert.equal(posts[0].url, '/api/fdm/printers/test-h2s/failure');
+  assert.deepEqual(posts[0].body, { runId: 'failed-run', expectedCycle: 'test-cycle-1',
+    idempotencyKey: '00000000-0000-4000-8000-000000000001', action: 'requeue', goodQuantity: 0,
+    reason: 'Came loose', bedClear: true, allowSurplus: false });
+  assert.equal(f.run('fdmPrinterUi.printers[0].activeRun'), null);
+  assert.match(f.element('fdmPrintersStatus').textContent, /returned to queue/);
+});
+
+test('retry failed print uses the failure endpoint with the original run, never global Clear and Next', async () => {
+  const f = fixture({ printers: [failurePrinter()] }); await f.refresh(); readyFailure(f);
+  f.run('Object.assign(fdmFailureForm(fdmPrinterUi.printers[0]), { goodQuantity:"2", allowSurplus:true });');
+  f.state.postHandler = (_call, response) => response({ success: true, requestId: 'retry-recorded', action: 'retry',
+    run: { id: 'new-run' }, command: { id: 'new-command' }, printer: failurePrinter({ cycleId: 'new-cycle', activeRun: {
+      id: 'new-run', state: 'queued', recipe: recipe(), retryOfRunId: 'failed-run' } }), message: 'Same print queued on this printer.' });
+  await f.run('fdmReportFailure("test-h2s","test-cycle-1","retry")');
+  const posts = f.calls.filter(call => call.method === 'POST');
+  assert.equal(posts.length, 1); assert.match(posts[0].url, /\/failure$/);
+  assert.equal(posts[0].body.action, 'retry'); assert.equal(posts[0].body.runId, 'failed-run');
+  assert.equal(posts[0].body.goodQuantity, 2); assert.equal(posts[0].body.allowSurplus, true);
+  assert.match(f.element('fdmPrinterCards').innerHTML, /Retry of failed print/);
+});
+
+test('failure controls reject invalid recovered counts, stale cycles and printers that cannot report failure', async () => {
+  for (const count of ['', '-1', '1.5', '6', '9007199254740992', 'nan']) {
+    const f = fixture({ printers: [failurePrinter()] }); await f.refresh(); readyFailure(f);
+    f.run(`fdmFailureForm(fdmPrinterUi.printers[0]).goodQuantity = ${JSON.stringify(count)};`);
+    await f.run('fdmReportFailure("test-h2s","test-cycle-1","retry")');
+    assert.ok(f.calls.every(call => call.method === 'GET'), `invalid count ${count} must not dispatch`);
+    assert.match(f.element('fdmPrinterCards').innerHTML, /number of good parts recovered/);
+  }
+  for (const overrides of [
+    { canReportFailure: false, status: { state: 'printing', observedAt: timestamp }, failureBlockReason: 'Stop the print first.' },
+    { canReportFailure: false, status: { state: 'offline', observedAt: timestamp } },
+    { status: { state: 'failed', observedAt: timestamp, controllerAvailable: false, controllerOwner: 'Production' } },
+  ]) {
+    const f = fixture({ printers: [failurePrinter(overrides)] }); await f.refresh(); readyFailure(f);
+    await f.run('fdmReportFailure("test-h2s","test-cycle-1","requeue")');
+    assert.ok(f.calls.every(call => call.method === 'GET'));
+  }
+  const stale = fixture({ printers: [failurePrinter()] }); await stale.refresh(); readyFailure(stale);
+  await stale.run('fdmReportFailure("test-h2s","older-cycle","requeue")');
+  assert.ok(stale.calls.every(call => call.method === 'GET'));
+});
+
+test('double tapping failed-print retry sends one request and shows loading while it is pending', async () => {
+  const f = fixture({ printers: [failurePrinter()] }); await f.refresh(); readyFailure(f);
+  let finish;
+  f.state.postHandler = (_call, response) => new Promise(resolve => { finish = () => resolve(response({ success: true,
+    requestId: 'retry', printer: failurePrinter({ cycleId: 'new-cycle', activeRun: { id: 'new-run', state: 'queued', recipe: recipe() } }) })); });
+  const pending = f.run('fdmReportFailure("test-h2s","test-cycle-1","retry")');
+  await f.run('fdmReportFailure("test-h2s","test-cycle-1","retry")');
+  assert.equal(f.calls.filter(call => call.method === 'POST').length, 1);
+  assert.match(f.element('fdmPrinterCards').innerHTML, /Preparing retry|Recording failed print/);
+  assert.doesNotMatch(f.element('fdmPrinterCards').innerHTML, /data-fdm-failure-action/);
+  finish(); await pending;
+});
+
+test('uncertain failure recovery survives reload and replays the original outcome even after the printer cycle changes', async () => {
+  const first = fixture({ printers: [failurePrinter()] }); await first.refresh(); readyFailure(first);
+  first.run('Object.assign(fdmFailureForm(fdmPrinterUi.printers[0]), { goodQuantity:"2", reason:"Bed adhesion", allowSurplus:true });');
+  first.state.postHandler = () => { throw new Error('Connection lost'); };
+  await first.run('fdmReportFailure("test-h2s","test-cycle-1","retry")');
+  const original = first.calls.find(call => call.method === 'POST').body;
+  const reloaded = fixture({ storage: first.storage, printers: [failurePrinter({ cycleId: 'new-cycle', activeRun: null })] });
+  reloaded.run('fdmReadReceipts(); fdmScheduleRefresh();'); await reloaded.refresh(); await reloaded.timers[0]();
+  assert.ok(reloaded.calls.every(call => call.method === 'GET'), 'loading and polling never replay a failure command');
+  assert.match(reloaded.element('fdmPrinterCards').innerHTML, /Check the same request/);
+  assert.doesNotMatch(reloaded.element('fdmPrinterCards').innerHTML, /data-fdm-clear-next|data-fdm-send-next/);
+  reloaded.run('Object.assign(fdmFailureForm(fdmPrinterUi.printers[0]), { goodQuantity:"5", reason:"Edited", allowSurplus:false, bedClear:true });');
+  await reloaded.run('fdmReportFailure("test-h2s","new-cycle","requeue")');
+  assert.deepEqual(reloaded.calls.find(call => call.method === 'POST').body, original);
+});
+
+test('failure recovery sends nothing when its durable browser receipt cannot be stored', async () => {
+  const f = fixture({ printers: [failurePrinter()] }); await f.refresh(); readyFailure(f);
+  f.state.storageFails = true;
+  await f.run('fdmReportFailure("test-h2s","test-cycle-1","retry")');
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+  assert.equal(f.run('fdmFailureReceipt(fdmPrinterUi.printers[0]).phase'), 'retry');
+});
+
+test('a surplus confirmation error leaves the failed job editable without retaining a retry command', async () => {
+  const f = fixture({ printers: [failurePrinter()] }); await f.refresh(); readyFailure(f);
+  f.state.postHandler = (_call, response) => response({ success: false, error: 'Confirm the surplus.', code: 'FDM_RETRY_SURPLUS_REQUIRED' }, 409);
+  await f.run('fdmReportFailure("test-h2s","test-cycle-1","retry")');
+  assert.equal(f.run('fdmFailureReceipt(fdmPrinterUi.printers[0])'), undefined);
+  assert.match(f.element('fdmPrinterCards').innerHTML, /allowSurplus|extra parts go to overstock/);
+  assert.match(f.element('fdmPrinterCards').innerHTML, /Confirm the surplus/);
+  assert.equal(f.run('fdmFailureForm(fdmPrinterUi.printers[0]).allowSurplus'), false);
+});
+
+test('failed-print form retains typed recovery details across polling and escapes operator text', async () => {
+  const f = fixture({ printers: [failurePrinter()] }); await f.refresh(); readyFailure(f);
+  const reason = '<img src=x onerror=alert(1)>';
+  f.run(`Object.assign(fdmFailureForm(fdmPrinterUi.printers[0]), { goodQuantity:"3", reason:${JSON.stringify(reason)} });`);
+  f.run('fdmScheduleRefresh()'); await f.timers[0]();
+  assert.equal(f.run('fdmFailureForm(fdmPrinterUi.printers[0]).goodQuantity'), '3');
+  assert.equal(f.run('fdmFailureForm(fdmPrinterUi.printers[0]).reason'), reason);
+  assert.match(f.element('fdmPrinterCards').innerHTML, /&lt;img src=x onerror=alert\(1\)&gt;/);
+  assert.doesNotMatch(f.element('fdmPrinterCards').innerHTML, /<img/);
+  assert.ok(f.calls.every(call => call.method === 'GET'));
 });

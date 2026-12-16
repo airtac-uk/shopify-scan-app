@@ -166,6 +166,28 @@ function createFdmPrinterRouter({ store, resolveAuth, openFile, refreshQueue = a
       goodQuantity: req.body?.goodQuantity, bedClear: req.body?.bedClear, clearOnly: true });
     res.json({ success: true, ...result });
   }));
+  router.post('/api/fdm/printers/:id/failure', employee, wrap(async (req, res) => {
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)
+      || !['requeue', 'retry'].includes(body.action)
+      || !['runId', 'expectedCycle', 'idempotencyKey'].every(key => typeof body[key] === 'string'
+        && /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,199}$/.test(body[key]))
+      || !Number.isSafeInteger(body.goodQuantity) || body.goodQuantity < 0
+      || body.bedClear !== true
+      || body.reason != null && (typeof body.reason !== 'string' || body.reason.length > 1000)
+      || body.allowSurplus != null && typeof body.allowSurplus !== 'boolean') {
+      throw invalid('Choose a failure recovery action, enter the good quantity and confirm the bed is clear.');
+    }
+    const request = { shop: req.fdmAuth.shop, userId: req.fdmAuth.userId, printerId: req.params.id,
+      runId: body.runId, expectedCycle: body.expectedCycle, idempotencyKey: body.idempotencyKey,
+      goodQuantity: body.goodQuantity, reason: body.reason, action: body.action,
+      bedClear: true, allowSurplus: body.allowSurplus === true };
+    const prior = store.getFdmFailureReceipt(request);
+    res.set('Cache-Control', 'no-store');
+    if (prior) return res.json({ success: true, ...prior });
+    await refreshQueue({ ...req.fdmAuth, force: true });
+    res.json({ success: true, ...store.reportFdmRunFailure(request) });
+  }));
   router.get('/api/fdm/printers/:id/next-review', employee, wrap(async (req, res) => {
     const review = store.getFdmNextJobReview({ shop: req.fdmAuth.shop, printerId: req.params.id });
     res.set('Cache-Control', 'no-store'); res.json({ success: true, review });
