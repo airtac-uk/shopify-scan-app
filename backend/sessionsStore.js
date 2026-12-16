@@ -3731,8 +3731,12 @@ module.exports = {
   },
 
   getFdmLookaheadOrderTrackers({ shop }) {
-    return db.prepare(`SELECT orderId,barcode,orderNumber,currentStageKey,currentStageIsTerminal,workflowStatus
-      FROM order_trackers WHERE shop=?`).all(String(shop || '').trim());
+    return db.prepare(`SELECT orderId,barcode,orderNumber,currentStageKey,currentStageIsTerminal,workflowStatus,
+      CASE WHEN currentStageKey='awaiting_parts' THEN lineItemsJson ELSE NULL END AS variantLineItemsJson
+      FROM order_trackers WHERE shop=?`).all(String(shop || '').trim()).map(row => {
+        const { variantLineItemsJson, ...tracker } = row;
+        return { ...tracker, ...(variantLineItemsJson ? { lineItems: safeJsonParse(variantLineItemsJson, []) } : {}) };
+      });
   },
 
   getOrderPageSummary({ shop, staff, now = new Date() }) {

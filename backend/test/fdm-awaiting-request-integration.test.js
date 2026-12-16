@@ -6,6 +6,7 @@ const vm = require('node:vm');
 const Database = require('better-sqlite3');
 const { createFdmDispatchStore } = require('../fdmDispatchStore');
 const { createFdmLookaheadStore } = require('../fdmLookaheadStore');
+const { buildFdmOrderPartVariants } = require('../fdmLookaheadService');
 const queueService = require('../printQueueService');
 
 function fixture(t) {
@@ -27,7 +28,7 @@ function fixture(t) {
   const store = createFdmLookaheadStore(db, { now: () => new Date(clock), createQueueItems: create });
   const skuMap = new Map([['A', { sku: 'A', type: 'FDM', title: 'Part A', rsq: 100 }]]);
   const source = fs.readFileSync(path.join(__dirname, '../routes.js'), 'utf8');
-  const context = vm.createContext({ ...queueService, Map, Set,
+  const context = vm.createContext({ ...queueService, Map, Set, buildFdmOrderPartVariants,
     normalizeSku: value => String(value || '').trim().toUpperCase(),
     getPrintQueueLabel: key => queueService.getPrintQueueConfig(key).label,
     collectPrintQueueCardSkus: items => items.map(item => item.sku),
@@ -40,8 +41,8 @@ function fixture(t) {
     createdAt: '2026-12-14T12:00:00Z' });
   return { db, store, shop, create, demand,
     scan: (demands, extra = {}) => { clock++; return store.reconcileFdmLookahead({ shop, demands, ...extra }); },
-    request: (orderId, quantity) => context.syncAwaitingPartsToPrintQueue({ shop, orderId, orderNumber: `#${orderId}`,
-      staff: 'Operator', items: quantity ? [{ sku: 'A', quantity }] : [], skuMap }),
+    request: (orderId, quantity, lineItems) => context.syncAwaitingPartsToPrintQueue({ shop, orderId, orderNumber: `#${orderId}`,
+      staff: 'Operator', items: quantity ? [{ sku: 'A', quantity }] : [], skuMap, lineItems }),
     active: () => db.prepare('SELECT * FROM print_queue_items WHERE removedAt IS NULL AND putAwayAt IS NULL ORDER BY id').all(),
   };
 }
@@ -101,4 +102,17 @@ test('an older in-flight lookahead snapshot cannot replace an immediate awaiting
   assert.equal(f.active()[0].quantity, 1);
   f.request('one', 0);
   assert.equal(f.active().length, 0);
+});
+
+test('a fresh Awaiting Parts request carries each ordered variant even when only one unit is missing', t => {
+  const f = fixture(t);
+  const result = f.request('one', 1, [
+    { id: 'tan', sku: 'A', title: 'Part A', quantity: 2, variantId: 'variant-tan', variantTitle: 'Tan' },
+    { id: 'black', sku: 'A', title: 'Part A', quantity: 3, variantId: 'variant-black', variantTitle: 'Black' },
+  ]);
+  assert.equal(result.createdCount, 1); assert.equal(f.active()[0].quantity, 1);
+  const source = f.store.getFdmPrintRequestSources({ shop: f.shop })[f.active()[0].id][0];
+  assert.equal(source.type, 'awaiting'); assert.equal(source.quantity, 1);
+  assert.deepEqual(source.variants.map(variant => [variant.variantTitle, variant.quantity]), [['Black', 3], ['Tan', 2]]);
+  assert.equal(f.request('one', 1).createdCount, 0);
 });

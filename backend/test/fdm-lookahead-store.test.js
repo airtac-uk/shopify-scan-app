@@ -532,3 +532,44 @@ test('immediate operator requests advance the stale-scan boundary without postpo
   empty.store.syncFdmAwaitingPartsRequest({ shop, orderId: 'new', items: [{ sku: 'A', quantity: 1 }], createdBy: 'Operator' });
   assert.equal(empty.store.getFdmLookaheadStatus({ shop }).lastScannedAt, null);
 });
+
+test('order variants survive restart and Awaiting Parts without changing or duplicating print quantities', t => {
+  const f = fixture(t), variants = [
+    { variantId: 'tan', variantTitle: 'Tan', quantity: 2, context: 'part', sourceSku: 'A', sourceTitle: 'Part A' },
+    { variantId: 'black', variantTitle: 'Black', quantity: 3, context: 'part', sourceSku: 'A', sourceTitle: 'Part A' },
+  ];
+  f.scan([f.demand('one', 'A', 5, { variants })]);
+  const id = f.active()[0].id;
+  assert.deepEqual(f.store.getFdmPrintRequestSources({ shop })[id][0].variants, variants);
+  const restored = createFdmLookaheadStore(f.db, { now: () => new Date('2026-12-15T08:00:00.001Z'),
+    createQueueItems() { throw new Error('Must reuse the existing request'); } });
+  assert.deepEqual(restored.getFdmPrintRequestSources({ shop })[id][0].variants, variants);
+  const result = restored.syncFdmAwaitingPartsRequest({ shop, orderId: 'one', items: [{ sku: 'A', quantity: 1 }], createdBy: 'Operator' });
+  assert.equal(result.createdCount, 0); assert.equal(f.active().length, 1); assert.equal(f.active()[0].id, id);
+  assert.equal(f.active()[0].quantity, 1);
+  const source = restored.getFdmPrintRequestSources({ shop })[id][0];
+  assert.equal(source.quantity, 1); assert.equal(source.type, 'awaiting');
+  assert.deepEqual(source.variants, variants, 'full order context is retained instead of inventing which variant was missing');
+  f.scan([f.demand('one', 'A', 1, { demandType: 'awaiting' })]);
+  assert.deepEqual(f.store.getFdmPrintRequestSources({ shop })[id][0].variants, variants);
+});
+
+test('updated order variant details replace previous metadata and a default variant clears it without adding a print job', t => {
+  const f = fixture(t);
+  const variants = [{ variantTitle: 'Tan', quantity: 2, sourceSku: 'A' }];
+  f.scan([f.demand('one', 'A', 2, { variants })]); const id = f.active()[0].id;
+  const changed = f.scan([f.demand('one', 'A', 2, { variants: [{ variantTitle: 'Black', quantity: 2, sourceSku: 'A' }] })]);
+  assert.equal(changed.addedQuantity, 0); assert.equal(f.active().length, 1); assert.equal(f.active()[0].id, id);
+  assert.equal(f.store.getFdmPrintRequestSources({ shop })[id][0].variants[0].variantTitle, 'Black');
+  f.scan([f.demand('one', 'A', 2, { variants: [] })]);
+  assert.equal(f.store.getFdmPrintRequestSources({ shop })[id][0].variants, undefined);
+});
+
+test('invalid variant quantities cannot alter the existing demand, queue target or source metadata', t => {
+  const f = fixture(t); f.scan([f.demand()]);
+  const cards = f.active(), sources = f.store.getFdmPrintRequestSources({ shop });
+  for (const quantity of [-1, 0, .5, 1000001, NaN]) {
+    assert.throws(() => f.scan([f.demand('order-1', 'A', 2, { variants: [{ variantTitle: 'Tan', quantity }] })]), /Variant quantities/);
+  }
+  assert.deepEqual(f.active(), cards); assert.deepEqual(f.store.getFdmPrintRequestSources({ shop }), sources);
+});

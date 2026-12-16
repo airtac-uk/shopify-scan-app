@@ -71,7 +71,7 @@ const { createPreformProjectRouter, serializePreformProject, prepareAndSavePrefo
 const { createPrintUploadRouter } = require('./printUploadRoutes');
 const { createFdmPrinterRouter } = require('./fdmPrinterRoutes');
 const { openFdmDriveFile } = require('./fdmDriveFiles');
-const { createFdmLookaheadService, fetchFdmUnpickedOrders } = require('./fdmLookaheadService');
+const { createFdmLookaheadService, fetchFdmUnpickedOrders, buildFdmOrderPartVariants } = require('./fdmLookaheadService');
 const { startFdmLookaheadScheduler } = require('./fdmLookaheadScheduler');
 const fdmLookaheadService = createFdmLookaheadService({
   store: sessionsStore,
@@ -2927,7 +2927,7 @@ function formatPrintPutAwayAwaitingPartsChat({ item, matches, staff, secondaryLo
   return lines.join('\n');
 }
 
-function syncAwaitingPartsToPrintQueue({ shop, staff, orderId, orderNumber, items, skuMap }) {
+function syncAwaitingPartsToPrintQueue({ shop, staff, orderId, orderNumber, items, skuMap, lineItems }) {
   const makeQueueResult = (queueKey) => ({
     queueKey,
     label: getPrintQueueLabel(queueKey),
@@ -2970,6 +2970,11 @@ function syncAwaitingPartsToPrintQueue({ shop, staff, orderId, orderNumber, item
   );
   const queueItemsToCreate = [];
   const fdmItems = [];
+  let orderVariants;
+  if (Array.isArray(lineItems) && lineItems.length) {
+    try { orderVariants = buildFdmOrderPartVariants({ skuMap, lineItems }); }
+    catch (_) { console.error('Order variant details could not be read for the FDM request.'); }
+  }
 
   (Array.isArray(items) ? items : []).forEach((item) => {
     const sku = normalizeSku(item?.sku || item?.partSku);
@@ -2996,7 +3001,8 @@ function syncAwaitingPartsToPrintQueue({ shop, staff, orderId, orderNumber, item
       // for the same SKU must never stand in for its required fresh parts.
       fdmItems.push({ sku, quantity: Math.max(1, Math.floor(Number(item?.quantity) || 1)),
         title: String(sheetRow.title || sku).trim(), location: String(sheetRow.location || '').trim(),
-        isRework: /^yes$/i.test(String(sheetRow.rework || '').trim()) });
+        isRework: /^yes$/i.test(String(sheetRow.rework || '').trim()),
+        ...(orderVariants ? { variants: orderVariants.get(sku) || [] } : {}) });
       return;
     }
 
@@ -5049,6 +5055,7 @@ router.post('/api/awaiting-parts', async (req, res) => {
       }
     }
 
+    const existingTrackerRecord = sessionsStore.getOrderTrackerByOrderId(order.id);
     let typedAwaitingPartsItems = normalizedAwaitingPartsItems.map((item) => ({
       partSku: normalizeSku(item.sku),
       partTypeRaw: 'UNKNOWN',
@@ -5096,6 +5103,7 @@ router.post('/api/awaiting-parts', async (req, res) => {
           orderNumber: order.name,
           items: normalizedAwaitingPartsItems,
           skuMap: pickListSheet?.skuMap || new Map(),
+          lineItems: existingTrackerRecord?.lineItems,
         });
       } catch (printQueueErr) {
         console.error('Failed to sync awaiting parts to print queue:', printQueueErr);
@@ -5112,7 +5120,6 @@ router.post('/api/awaiting-parts', async (req, res) => {
       createdAt: new Date().toISOString(),
     });
 
-    const existingTrackerRecord = sessionsStore.getOrderTrackerByOrderId(order.id);
     const fallbackTrackerStageKey = Array.isArray(existingTrackerRecord?.events)
       ? [...existingTrackerRecord.events]
           .reverse()

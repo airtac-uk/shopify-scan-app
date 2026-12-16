@@ -266,3 +266,51 @@ test('historical request sources are labelled without claiming completion, prese
   assert.doesNotMatch(html, /<AT123>|ATINVALID|Order completed/);
   assert.doesNotMatch(fixture('sls').card(value), /fdm-request-sources|Requested for|Previous request/);
 });
+
+test('shared-SKU order sources keep each meaningful variant and its ordered quantity visible', () => {
+  const value = item({ quantity: 5, fdmRequestSources: [{ type: 'unpicked', orderId: 'one', orderNumber: 'AT123',
+    sku: 'TEST-PART', quantity: 5, active: true, variants: [
+      { variantId: 'tan', variantTitle: 'Tan / Short', quantity: 2, context: 'part', sourceSku: 'TEST-PART' },
+      { variantId: 'black', variantTitle: 'Black / Long', quantity: 3, context: 'part', sourceSku: 'TEST-PART' },
+    ] }] });
+  const html = fixture().card(value);
+  assert.match(html, /<strong>AT123<\/strong> ×5<span>Unpicked order/);
+  assert.match(html, /Order variants/);
+  assert.match(html, /<strong>Tan \/ Short<\/strong> ×2/);
+  assert.match(html, /<strong>Black \/ Long<\/strong> ×3/);
+  assert.doesNotMatch(html, /From TEST-PART/);
+});
+
+test('partial and historical cards show full order variant context without relabelling their allocated quantities', () => {
+  const value = item({ quantity: 1, fdmRequestSources: [{ type: 'awaiting', orderId: 'one', orderNumber: 'AT123',
+    sku: 'TEST-PART', quantity: 1, active: false, variants: [
+      { variantId: 'tan', variantTitle: 'Tan / K2 Grip', quantity: 2, context: 'parent', sourceSku: 'HYP-MP5' },
+      { variantId: 'black', variantTitle: 'Black / MOE Grip', quantity: 3, context: 'parent', sourceTitle: 'HYP AR receiver' },
+    ] }] });
+  const html = fixture().card(value);
+  assert.match(html, /<strong>AT123<\/strong> ×1<span>Awaiting parts · Previous request/);
+  assert.match(html, /Order variants/);
+  assert.match(html, /<strong>Tan \/ K2 Grip<\/strong> ×2<span>From HYP-MP5<\/span>/);
+  assert.match(html, /<strong>Black \/ MOE Grip<\/strong> ×3<span>From HYP AR receiver<\/span>/);
+  assert.doesNotMatch(html, /<strong>AT123<\/strong> ×5/);
+});
+
+test('empty and default variants remain hidden and manual requests never infer variants from notes', () => {
+  const source = { type: 'unpicked', orderId: 'one', orderNumber: 'AT123', sku: 'TEST-PART', quantity: 2, variants: [
+    { variantTitle: ' Default Title ', quantity: 1 }, { variantTitle: 'DEFAULTTITLE', quantity: 1 },
+    { variantTitle: '', quantity: 2 }, { variantTitle: 'Tan', quantity: 0 }, { variantTitle: 'Black', quantity: 'invalid' },
+  ] };
+  const f = fixture();
+  assert.doesNotMatch(f.card(item({ fdmRequestSources: [source] })), /Order variants|fdm-request-variants/);
+  assert.doesNotMatch(f.card(item({ notes: 'Tan / K2 Grip ×2' })), /Order variants|fdm-request-variants/);
+});
+
+test('variant and parent labels remain escaped text and the extra variant display stays FDM-only', () => {
+  const value = item({ fdmRequestSources: [{ type: 'unpicked', orderId: 'one', orderNumber: 'AT123', sku: 'TEST-PART', quantity: 2,
+    variants: [{ variantTitle: '<img src=x onerror=alert(1)>', quantity: 2, context: 'parent', sourceSku: '<HYP>' }] }] });
+  const html = fixture().card(value);
+  assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;<\/strong> ×2/);
+  assert.match(html, /From &lt;HYP&gt;/);
+  assert.doesNotMatch(html, /<img|<HYP>/);
+  assert.doesNotMatch(fixture('sls').card(value), /Order variants|fdm-request-variants|onerror/);
+});

@@ -1,7 +1,8 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { buildFdmLookaheadDemand, fetchFdmUnpickedOrders, createFdmLookaheadService, isUnpickedOrder, awaitingDemands } = require('../fdmLookaheadService');
+const { buildFdmLookaheadDemand, fetchFdmUnpickedOrders, createFdmLookaheadService, isUnpickedOrder, awaitingDemands,
+  buildFdmOrderPartVariants } = require('../fdmLookaheadService');
 
 const shop = 'lookahead-shop';
 const row = (sku, options = {}) => [sku, { sku, title: sku, type: 'FDM', pickType: 'DESK ITEM', components: [], ...options }];
@@ -49,6 +50,80 @@ test('HYP grip variants expand their independently pickable FDM components witho
   skuMap.get('TM-MWS-HYP-556-S2').components = [];
   const built = buildFdmLookaheadDemand({ skuMap, orders: [order('one', [hyp('k2', 'K2 Style Grip', 2), hyp('dd', 'Textured Dead Drop Grip', 3)])] });
   assert.deepEqual(built.totals.map(part => [part.sku, part.quantity]), [['GRIP-INSERT', 2], ['OTHER-INSERT', 3]]);
+});
+
+test('shared-SKU variants retain exact per-variant remaining quantities without duplicating demand', () => {
+  const built = buildFdmLookaheadDemand({ skuMap: sheet(), orders: [order('one', [
+    line('PART', 4, { id: 'black', variantId: 'variant-black', variantTitle: 'Black', unfulfilledQuantity: 2 }),
+    line('PART', 3, { id: 'tan', variantId: 'variant-tan', variantTitle: 'Tan' }),
+    line('PART', 1, { id: 'black-again', variantId: 'variant-black', variantTitle: 'Black' }),
+  ])] });
+  assert.equal(built.demands.length, 1);
+  assert.equal(built.demands[0].quantity, 6);
+  assert.deepEqual(built.demands[0].variants, [
+    { variantId: 'variant-black', variantTitle: 'Black', quantity: 3, context: 'part', sourceSku: 'PART', sourceTitle: 'PART' },
+    { variantId: 'variant-tan', variantTitle: 'Tan', quantity: 3, context: 'part', sourceSku: 'PART', sourceTitle: 'PART' },
+  ]);
+});
+
+test('sub-SKU variants describe their ordered parent and use the correct BOM and parent-cell note multipliers', () => {
+  const skuMap = new Map([
+    row('ASSEMBLY', { type: 'ADAPTER', components: ['PART'], componentItems: [{ sku: 'PART', quantityMultiplier: 2, note: '3PCS' }] }),
+    row('PART'),
+  ]);
+  const built = buildFdmLookaheadDemand({ skuMap, orders: [order('one', [
+    line('ASSEMBLY', 2, { id: 'black', title: 'Assembly', variantId: 'black', variantTitle: 'Black' }),
+    line('ASSEMBLY', 1, { id: 'tan', title: 'Assembly', variantId: 'tan', variantTitle: 'Tan' }),
+    line('PART', 2, { id: 'red', title: 'Loose part', variantId: 'red', variantTitle: 'Red' }),
+  ])] });
+  const part = built.demands[0];
+  assert.equal(part.quantity, 20);
+  assert.deepEqual(part.variants.map(variant => [variant.context, variant.sourceSku, variant.variantTitle, variant.quantity]),
+    [['parent', 'ASSEMBLY', 'Black', 12], ['parent', 'ASSEMBLY', 'Tan', 6], ['part', 'PART', 'Red', 2]]);
+  assert.equal(part.variants.reduce((sum, variant) => sum + variant.quantity, 0), part.quantity);
+});
+
+test('derived HYP grip parts keep the original HYP variant as parent context', () => {
+  const skuMap = new Map([
+    row('TM-MWS-HYP-556-S2', { type: 'ADAPTER', pickType: 'RACKED', components: ['T2-GRIP'] }),
+    row('T2-GRIP', { type: 'SLS', components: ['GRIP-INSERT'] }), row('GRIP-INSERT'),
+  ]);
+  const built = buildFdmLookaheadDemand({ skuMap, orders: [order('one', [line('TM-MWS-HYP-556-S2', 2, {
+    id: 'hyp', title: 'HYP-AR receiver', variantId: 'hyp-black', variantTitle: 'Black / K2 Style Grip',
+    selectedOptions: [{ name: 'Grip Type', value: 'K2 Style Grip' }],
+  })])] });
+  assert.equal(built.demands.length, 1);
+  assert.equal(built.demands[0].quantity, 2);
+  assert.deepEqual(built.demands[0].variants, [{ variantId: 'hyp-black', variantTitle: 'Black / K2 Style Grip',
+    quantity: 2, context: 'parent', sourceSku: 'TM-MWS-HYP-556-S2', sourceTitle: 'HYP-AR receiver' }]);
+});
+
+test('default variants are quiet while meaningful selected options and cross-order totals retain their quantities', () => {
+  const built = buildFdmLookaheadDemand({ skuMap: sheet(), orders: [order('one', [
+    line('PART', 2, { id: 'default', variantId: 'default', variantTitle: 'Default Title', selectedOptions: [{ name: 'Title', value: 'Default Title' }] }),
+    line('PART', 3, { id: 'black', variantId: 'black', selectedOptions: [{ name: 'Colour', value: 'Black' }] }),
+  ]), order('two', [line('PART', 4, { variantId: 'black', variantTitle: 'Black' })])] });
+  assert.equal(built.demands[0].quantity, 5);
+  assert.equal(built.demands[0].variants.length, 1);
+  assert.equal(built.demands[0].variants[0].quantity, 3);
+  assert.equal(built.totals[0].quantity, 9);
+  assert.equal(built.totals[0].variants[0].quantity, 7);
+});
+
+test('explicit order variant lookup accepts GraphQL lines and includes parts excluded from automatic lookahead', () => {
+  const skuMap = new Map([row('PART', { skipFdmLookahead: true })]);
+  const value = order('one', [line('PART', 3, { variantId: 'tan', variantTitle: 'Tan' })]);
+  assert.equal(buildFdmLookaheadDemand({ skuMap, orders: [value] }).demands.length, 0);
+  const variants = buildFdmOrderPartVariants({ skuMap, lineItems: connection(value.lineItems) });
+  assert.equal(variants.get('PART')[0].variantTitle, 'Tan');
+  assert.equal(variants.get('PART')[0].quantity, 3);
+});
+
+test('inconsistent expanded variant quantities fail instead of overstating a part’s provenance', () => {
+  assert.throws(() => buildFdmLookaheadDemand({ skuMap: sheet(), orders: [order()], buildPickList: () => ({
+    totals: { deskItems: [{ sku: 'PART', quantity: 1 }] },
+    lineItems: [{ orderLineId: 'line-PART', sku: 'PART', variantTitle: 'Black', deskItems: [{ sku: 'PART', quantity: 2 }] }],
+  }) }), /variants exceed/);
 });
 
 test('rework FDM requirements stay in demand while non-FDM sheet types stay out', () => {
@@ -324,4 +399,42 @@ test('an immediate Awaiting Parts update replaces cached status and supersedes a
 test('Awaiting Parts provenance carries the reporting operator from the local order request', () => {
   const demands = awaitingDemands([{ partSku: 'PART', orders: [{ orderId: 'one', quantity: 2, reportedBy: 'Operator' }] }]);
   assert.equal(demands[0].requestedBy, 'Operator');
+});
+
+test('Awaiting Parts keeps full order variant context from cached lines without expanding the selected print quantity', async () => {
+  const f = serviceFixture({
+    fetchSheet: async () => ({ skuMap: new Map([row('PART', { skipFdmLookahead: true })]) }),
+    getTrackers: async () => [{ orderId: 'awaiting', currentStageKey: 'awaiting_parts', lineItems: [
+      line('PART', 2, { id: 'black', variantId: 'black', variantTitle: 'Black' }),
+      line('PART', 3, { id: 'tan', variantId: 'tan', variantTitle: 'Tan' }),
+    ] }],
+    getAwaitingParts: async () => [{ partSku: 'PART', orders: [{ orderId: 'awaiting', quantity: 1 }] }],
+  });
+  f.setOrders([]); await f.service.refresh({ shop });
+  const demand = f.calls[0].demands[0];
+  assert.equal(demand.quantity, 1);
+  assert.equal(demand.demandType, 'awaiting');
+  assert.deepEqual(demand.variants.map(variant => [variant.variantTitle, variant.quantity]), [['Black', 2], ['Tan', 3]]);
+});
+
+test('fresh Shopify order lines take precedence over cached variant descriptions for awaiting requests', async () => {
+  const f = serviceFixture({
+    getTrackers: async () => [{ orderId: 'order-1', currentStageKey: 'awaiting_parts', lineItems: [line('PART', 1, { variantTitle: 'Stale colour' })] }],
+    getAwaitingParts: async () => [{ partSku: 'PART', orders: [{ orderId: 'order-1', quantity: 1 }] }],
+  });
+  f.setOrders([order('order-1', [line('PART', 2, { variantId: 'tan', variantTitle: 'Tan' })])]);
+  await f.service.refresh({ shop });
+  assert.deepEqual(f.calls[0].demands[0].variants.map(variant => [variant.variantTitle, variant.quantity]), [['Tan', 2]]);
+});
+
+test('unavailable order lines omit variant updates while explicit awaiting metadata passes through', async () => {
+  const variants = [{ variantId: 'tan', variantTitle: 'Tan', quantity: 2, context: 'part', sourceSku: 'PART', sourceTitle: 'Part' }];
+  const f = serviceFixture({ getAwaitingParts: async () => [{ partSku: 'PART', orders: [
+    { orderId: 'with-context', quantity: 1, variants }, { orderId: 'without-context', quantity: 1 },
+  ] }] });
+  f.setOrders([]); await f.service.refresh({ shop });
+  const withContext = f.calls[0].demands.find(part => part.orderId === 'with-context');
+  const withoutContext = f.calls[0].demands.find(part => part.orderId === 'without-context');
+  assert.deepEqual(withContext.variants, variants);
+  assert.equal(Object.hasOwn(withoutContext, 'variants'), false);
 });

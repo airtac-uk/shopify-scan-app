@@ -75,6 +75,58 @@ function remainingLineItems(order) {
   return result;
 }
 
+function variantDescription(line) {
+  const title = clean(line?.variantTitle);
+  if (title && !/^default title$/i.test(title)) return title;
+  return (Array.isArray(line?.selectedOptions) ? line.selectedOptions : [])
+    .map(option => clean(option?.value)).filter(value => value && !/^default title$/i.test(value)).join(' / ');
+}
+
+function mergeVariantQuantities(previous = [], incoming = []) {
+  const entries = new Map();
+  for (const variant of [...previous, ...incoming]) {
+    const id = JSON.stringify([variant.context, variant.sourceSku, variant.variantId, variant.variantTitle]);
+    const entry = entries.get(id);
+    if (entry) entry.quantity += variant.quantity;
+    else entries.set(id, { ...variant });
+    if (!whole(entries.get(id).quantity)) throw fail('A combined part variant quantity is too large.', 'FDM_LOOKAHEAD_INCOMPLETE');
+  }
+  return [...entries.values()].sort((a, b) => a.context.localeCompare(b.context)
+    || a.sourceSku.localeCompare(b.sourceSku) || a.variantTitle.localeCompare(b.variantTitle) || a.variantId.localeCompare(b.variantId));
+}
+
+function partVariantBreakdowns({ skuMap, lineItems, pick }) {
+  const sourceLines = new Map(lineItems.map(line => [line.id, line]));
+  const variants = new Map();
+  for (const line of Array.isArray(pick?.lineItems) ? pick.lineItems : []) {
+    const sourceLine = sourceLines.get(clean(line.hypGripSource?.orderLineId || line.orderLineId));
+    const variantTitle = variantDescription(sourceLine) || variantDescription(line) || clean(line.hypGripSource?.variantTitle);
+    if (!variantTitle || /^default title$/i.test(variantTitle)) continue;
+    const variantId = clean(sourceLine?.variantId || line.variantId);
+    const sourceSku = normalizeSku(sourceLine?.sku || line.hypGripSource?.sku || line.originalSku || line.sku);
+    const sourceTitle = clean(sourceLine?.title || line.title);
+    for (const row of [...(line.mustPick || []), ...(line.deskItems || []), ...(line.reviewItems || [])]) {
+      const sku = normalizeSku(row.sku), source = skuMap.get(sku);
+      if (!sku || !isPrintableSheetType(source?.type || source?.pickType || row.typeRaw, 'fdm')) continue;
+      const quantity = Number(row.quantity) * noteMultiplier(row.note);
+      if (!whole(quantity) || !quantity) throw fail('A part variant has an invalid manufacturing quantity.', 'FDM_LOOKAHEAD_INCOMPLETE');
+      variants.set(sku, mergeVariantQuantities(variants.get(sku), [{ variantId, variantTitle, quantity,
+        context: sku === normalizeSku(line.sku) && !line.hypGripSource ? 'part' : 'parent', sourceSku, sourceTitle }]));
+    }
+  }
+  return variants;
+}
+
+// Explicit Awaiting Parts uses the same order variants even for parts excluded
+// from automatic lookahead. A component retains its ordered parent's context.
+function buildFdmOrderPartVariants({ skuMap, lineItems, buildPickList = buildPickListForOrder } = {}) {
+  if (!(skuMap instanceof Map)) throw fail('The pick-list sheet is required for order variants.');
+  const remaining = remainingLineItems({ lineItems });
+  const manufacturingSheet = new Map([...skuMap].map(([sku, row]) => [sku, { ...row, hideOwnPickRow: false }]));
+  const pick = buildPickList({ skuMap: manufacturingSheet, lineItems: remaining });
+  return partVariantBreakdowns({ skuMap, lineItems: remaining, pick });
+}
+
 function buildFdmLookaheadDemand({ orders, skuMap, trackers = [], excludedOrderIds = [], buildPickList = buildPickListForOrder } = {}) {
   if (!Array.isArray(orders) || !(skuMap instanceof Map)) throw fail('A complete order snapshot and pick-list sheet are required.');
   const localTrackers = trackerMap(trackers), excluded = new Set(excludedOrderIds.map(clean));
@@ -87,7 +139,8 @@ function buildFdmLookaheadDemand({ orders, skuMap, trackers = [], excludedOrderI
     if (!orderId || seenOrders.has(orderId)) throw fail('The order snapshot contains missing or repeated order IDs.', 'FDM_LOOKAHEAD_INCOMPLETE');
     seenOrders.add(orderId);
     if (!isUnpickedOrder(order, localTrackers.get(orderId), excluded)) continue;
-    const pick = buildPickList({ skuMap: manufacturingSheet, lineItems: remainingLineItems(order) });
+    const remaining = remainingLineItems(order);
+    const pick = buildPickList({ skuMap: manufacturingSheet, lineItems: remaining });
     const parts = new Map();
     const rows = [...(pick?.totals?.mustPick || []), ...(pick?.totals?.deskItems || []), ...(pick?.totals?.reviewItems || [])];
     for (const row of rows) {
@@ -99,10 +152,16 @@ function buildFdmLookaheadDemand({ orders, skuMap, trackers = [], excludedOrderI
       const quantity = Number(row.quantity) * noteMultiplier(row.note);
       if (!whole(quantity) || !quantity) throw fail('A pick-list component has an invalid manufacturing quantity.', 'FDM_LOOKAHEAD_INCOMPLETE');
       const part = parts.get(sku) || { sku, title: clean(source?.title || sku), quantity: 0,
-        isRework: /^yes$/i.test(clean(source?.rework)), location: clean(source?.location) };
+        isRework: /^yes$/i.test(clean(source?.rework)), location: clean(source?.location), variants: [] };
       part.quantity += quantity;
       if (!whole(part.quantity)) throw fail('The order demand is too large.', 'FDM_LOOKAHEAD_INCOMPLETE');
       parts.set(sku, part);
+    }
+    const variants = partVariantBreakdowns({ skuMap, lineItems: remaining, pick });
+    for (const part of parts.values()) {
+      part.variants = variants.get(part.sku) || [];
+      const quantity = part.variants.reduce((sum, variant) => sum + variant.quantity, 0);
+      if (!whole(quantity) || quantity > part.quantity) throw fail('Part variants exceed the required manufacturing quantity.', 'FDM_LOOKAHEAD_INCOMPLETE');
     }
     if (!parts.size) continue;
     const summary = { orderId, orderNumber: clean(order.name || order.orderNumber || orderId), createdAt: clean(order.createdAt),
@@ -110,8 +169,9 @@ function buildFdmLookaheadDemand({ orders, skuMap, trackers = [], excludedOrderI
     demandOrders.push(summary);
     for (const part of summary.parts) {
       demands.push({ orderId, orderNumber: summary.orderNumber, createdAt: summary.createdAt, ...part });
-      const total = totals.get(part.sku) || { ...part, quantity: 0, orderCount: 0, oldestOrderAt: summary.createdAt };
+      const total = totals.get(part.sku) || { ...part, quantity: 0, variants: [], orderCount: 0, oldestOrderAt: summary.createdAt };
       total.quantity += part.quantity; total.orderCount++;
+      total.variants = mergeVariantQuantities(total.variants, part.variants);
       if (summary.createdAt < total.oldestOrderAt) total.oldestOrderAt = summary.createdAt;
       if (!whole(total.quantity)) throw fail('The combined demand is too large.', 'FDM_LOOKAHEAD_INCOMPLETE');
       totals.set(part.sku, total);
@@ -264,6 +324,7 @@ function awaitingDemands(value) {
         sku, title: clean(row.title || sku), quantity: 0, location: clean(row.location), isRework: row.isRework === true,
         demandType: 'awaiting', requestedBy: clean(order.reportedBy || row.reportedBy) };
       entry.quantity += quantity;
+      if (Array.isArray(order.variants)) entry.variants = order.variants;
       if (!whole(entry.quantity)) throw fail('Awaiting-parts quantities are too large.', 'FDM_LOOKAHEAD_INCOMPLETE');
       demands.set(key, entry);
     }
@@ -311,11 +372,20 @@ function createFdmLookaheadService({ store, fetchOrders, fetchSheet, getTrackers
         // An operator's missing-parts selection overrides batch-stock policy:
         // SKIP FDM LOOKAHEAD never blocks an explicit Awaiting Parts request.
         const demands = [...built.demands.filter(part => !awaitingOrderIds.has(part.orderId)).map(part => ({ ...part, demandType: 'unpicked' })), ...actual];
+        const orderSnapshots = new Map(snapshot.orders.map(order => [clean(order.id), order]));
+        const localTrackers = trackerMap(trackers), orderVariants = new Map();
         for (const part of actual) {
           const row = sheet.skuMap.get(part.sku);
           part.title = clean(row?.title || part.title);
           part.location = clean(row?.location || part.location);
           part.isRework = row ? /^yes$/i.test(clean(row.rework)) : part.isRework;
+          if (!orderVariants.has(part.orderId)) {
+            const candidates = [orderSnapshots.get(part.orderId)?.lineItems, localTrackers.get(part.orderId)?.lineItems];
+            const lines = candidates.find(value => Array.isArray(value) ? value.length > 0 : value?.edges?.length > 0);
+            orderVariants.set(part.orderId, lines ? buildFdmOrderPartVariants({ skuMap: sheet.skuMap, lineItems: lines, buildPickList }) : null);
+          }
+          const variants = orderVariants.get(part.orderId);
+          if (variants) part.variants = variants.get(part.sku) || [];
         }
         const orderCount = new Set(demands.map(part => part.orderId)).size;
         const unpickedOrderCount = new Set(demands.filter(part => part.demandType === 'unpicked').map(part => part.orderId)).size;
@@ -354,4 +424,4 @@ function createFdmLookaheadService({ store, fetchOrders, fetchSheet, getTrackers
 }
 
 module.exports = { buildFdmLookaheadDemand, fetchFdmUnpickedOrders, createFdmLookaheadService, isUnpickedOrder,
-  remainingLineItems, awaitingDemands, UNPICKED_QUERY };
+  remainingLineItems, awaitingDemands, buildFdmOrderPartVariants, UNPICKED_QUERY };

@@ -10,6 +10,27 @@ function required(value, label) {
   return result;
 }
 function parse(value) { try { return JSON.parse(value || '[]'); } catch (_) { return []; } }
+function variantInput(input) {
+  if (input === undefined) return undefined;
+  if (!Array.isArray(input) || input.length > 10000) throw fail('A bounded order-variant list is required.');
+  const result = new Map();
+  for (const entry of input) {
+    const variantTitle = text(entry?.variantTitle, 500);
+    if (!variantTitle || /^default\s*title$/i.test(variantTitle)) continue;
+    const quantity = Number(entry.quantity);
+    if (!whole(quantity) || quantity < 1 || quantity > 1000000) throw fail('Variant quantities must be positive whole numbers.');
+    const value = { variantId: text(entry.variantId, 200), variantTitle, quantity,
+      context: entry.context === 'parent' ? 'parent' : 'part', sourceSku: upper(text(entry.sourceSku, 200)),
+      sourceTitle: text(entry.sourceTitle, 500) };
+    const id = JSON.stringify([value.variantId, value.variantTitle, value.context, value.sourceSku]);
+    const previous = result.get(id);
+    if (previous) {
+      previous.quantity += quantity;
+      if (previous.quantity > 1000000) throw fail('The combined variant quantity is too large.');
+    } else result.set(id, value);
+  }
+  return [...result.values()];
+}
 
 function createFdmLookaheadStore(db, { createQueueItems, now = () => new Date() } = {}) {
   db.exec(`CREATE TABLE IF NOT EXISTS fdm_lookahead_demands (
@@ -42,6 +63,9 @@ function createFdmLookaheadStore(db, { createQueueItems, now = () => new Date() 
   }
   if (!db.prepare('PRAGMA table_info(fdm_lookahead_cards)').all().some(column => column.name === 'orderId')) {
     db.exec("ALTER TABLE fdm_lookahead_cards ADD COLUMN orderId TEXT NOT NULL DEFAULT ''");
+  }
+  if (!db.prepare('PRAGMA table_info(fdm_lookahead_demands)').all().some(column => column.name === 'variantsJson')) {
+    db.exec("ALTER TABLE fdm_lookahead_demands ADD COLUMN variantsJson TEXT NOT NULL DEFAULT '[]'");
   }
   const timestamp = () => new Date(now()).toISOString();
   const rows = shop => db.prepare('SELECT * FROM fdm_lookahead_demands WHERE shop=? ORDER BY orderCreatedAt,orderId,sku').all(shop);
@@ -102,11 +126,12 @@ function createFdmLookaheadStore(db, { createQueueItems, now = () => new Date() 
       if (!Number.isFinite(created.getTime())) throw fail('A valid order creation time is required.');
       const value = { orderId, sku, quantity, demandType, orderNumber: text(entry.orderNumber || orderId),
         title: text(entry.title || sku), location: text(entry.location), isRework: entry.isRework === true,
-        orderCreatedAt: created.toISOString(), requestedBy: text(entry.requestedBy) };
+        orderCreatedAt: created.toISOString(), requestedBy: text(entry.requestedBy), variants: variantInput(entry.variants) };
       const id = key(orderId, sku), previous = merged.get(id);
       if (!previous) merged.set(id, value);
       else if (previous.demandType === demandType) {
         previous.quantity += quantity;
+        if (value.variants !== undefined) previous.variants = variantInput([...(previous.variants || []), ...value.variants]);
         if (previous.quantity > 1000000) throw fail('The combined demand quantity is too large.');
       } else if (demandType === 'awaiting') merged.set(id, value);
     }
@@ -166,13 +191,15 @@ function createFdmLookaheadStore(db, { createQueueItems, now = () => new Date() 
         if (oldState?.snapshotStartedAt && started < oldState.snapshotStartedAt) throw fail('A newer FDM demand snapshot has already been saved.', 'FDM_LOOKAHEAD_STALE', 409);
         db.prepare('UPDATE fdm_lookahead_demands SET active=0,inactiveAt=COALESCE(inactiveAt,?) WHERE shop=?').run(at, tenant);
         const saveDemand = db.prepare(`INSERT INTO fdm_lookahead_demands
-          (shop,orderId,sku,orderNumber,quantity,demandType,title,location,isRework,orderCreatedAt,active,firstSeenAt,lastSeenAt,inactiveAt,requestedBy)
-          VALUES (?,?,?,?,?,?,?,?,?,?,1,?,?,NULL,?) ON CONFLICT(shop,orderId,sku) DO UPDATE SET orderNumber=excluded.orderNumber,
+          (shop,orderId,sku,orderNumber,quantity,demandType,title,location,isRework,orderCreatedAt,active,firstSeenAt,lastSeenAt,inactiveAt,requestedBy,variantsJson)
+          VALUES (?,?,?,?,?,?,?,?,?,?,1,?,?,NULL,?,?) ON CONFLICT(shop,orderId,sku) DO UPDATE SET orderNumber=excluded.orderNumber,
           quantity=excluded.quantity,demandType=excluded.demandType,title=excluded.title,location=excluded.location,isRework=excluded.isRework,
           orderCreatedAt=excluded.orderCreatedAt,active=1,lastSeenAt=excluded.lastSeenAt,inactiveAt=NULL,
-          requestedBy=CASE WHEN excluded.requestedBy != '' THEN excluded.requestedBy ELSE fdm_lookahead_demands.requestedBy END`);
+          requestedBy=CASE WHEN excluded.requestedBy != '' THEN excluded.requestedBy ELSE fdm_lookahead_demands.requestedBy END,
+          variantsJson=CASE WHEN ? THEN excluded.variantsJson ELSE fdm_lookahead_demands.variantsJson END`);
         for (const entry of normalized) saveDemand.run(tenant, entry.orderId, entry.sku, entry.orderNumber, entry.quantity,
-          entry.demandType, entry.title, entry.location, entry.isRework ? 1 : 0, entry.orderCreatedAt, at, at, entry.requestedBy);
+          entry.demandType, entry.title, entry.location, entry.isRework ? 1 : 0, entry.orderCreatedAt, at, at, entry.requestedBy,
+          JSON.stringify(entry.variants || []), entry.variants !== undefined ? 1 : 0);
         const allDemands = new Map(rows(tenant).map(row => [key(row.orderId, row.sku), row]));
         const previous = allocations(tenant), resourceMap = resources(tenant), used = new Map(), covered = new Map(), next = new Map();
         const previousCreation = new Map(previous.map(row => [JSON.stringify([row.orderId, row.sku, row.queueItemId, row.componentKey]), row.createdAt]));
@@ -411,7 +438,8 @@ function createFdmLookaheadStore(db, { createQueueItems, now = () => new Date() 
         (result[allocation.queueItemId] ||= []).push({ type: demand.demandType, orderId: demand.orderId,
           orderNumber: demand.orderNumber, sku: demand.sku, componentKey: allocation.componentKey,
           quantity: allocation.quantity, active: Boolean(demand.active),
-          requestedBy: demand.requestedBy || '', createdAt: allocation.createdAt, orderCreatedAt: demand.orderCreatedAt });
+          requestedBy: demand.requestedBy || '', createdAt: allocation.createdAt, orderCreatedAt: demand.orderCreatedAt,
+          ...(parse(demand.variantsJson).length ? { variants: parse(demand.variantsJson) } : {}) });
       }
       return result;
     },

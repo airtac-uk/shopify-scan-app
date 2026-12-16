@@ -1236,6 +1236,21 @@ function isLookaheadManagedFdmTarget(item) {
   return PRINT_QUEUE_KEY === 'fdm' && item?.fdmLookahead?.managed === true;
 }
 
+function renderFdmOrderVariants(source, item) {
+  const variants = (Array.isArray(source.variants) ? source.variants : []).filter(variant => {
+    const title = String(variant?.variantTitle || '').trim();
+    return title && !/^default\s*title$/i.test(title)
+      && Number.isSafeInteger(Number(variant.quantity)) && Number(variant.quantity) > 0;
+  });
+  if (!variants.length) return '';
+  return `<div class="fdm-request-variants"><span class="fdm-request-variants__label">Order variants</span><ul>${variants.map(variant => {
+    const sourceSku = String(variant.sourceSku || '').trim();
+    const origin = variant.context === 'parent' || sourceSku && sourceSku !== String(item.sku || '').trim()
+      ? sourceSku || String(variant.sourceTitle || '').trim() : '';
+    return `<li><strong>${escapeHtml(String(variant.variantTitle).trim())}</strong> ×${Number(variant.quantity)}${origin ? `<span>From ${escapeHtml(origin)}</span>` : ''}</li>`;
+  }).join('')}</ul></div>`;
+}
+
 function renderFdmRequestSources(item) {
   if (PRINT_QUEUE_KEY !== 'fdm') return '';
   const sources = (Array.isArray(item.fdmRequestSources) ? item.fdmRequestSources : [])
@@ -1253,7 +1268,7 @@ function renderFdmRequestSources(item) {
     const order = String(source.orderNumber || source.orderId).trim();
     const part = String(source.sku || '').trim();
     const showPart = part && (part !== String(item.sku || '').trim() || item.childItems?.length > 0);
-    return `<li${source.active === false ? ' class="fdm-request-sources__previous"' : ''}><strong>${escapeHtml(order)}</strong> ×${Number(source.quantity)}${showPart ? ` · ${escapeHtml(part)}` : ''}<span>${source.type === 'awaiting' ? 'Awaiting parts' : 'Unpicked order'}${source.active === false ? ' · Previous request' : ''}${source.requestedBy ? ` · Requested by ${escapeHtml(source.requestedBy)}` : ''}</span></li>`;
+    return `<li${source.active === false ? ' class="fdm-request-sources__previous"' : ''}><strong>${escapeHtml(order)}</strong> ×${Number(source.quantity)}${showPart ? ` · ${escapeHtml(part)}` : ''}<span>${source.type === 'awaiting' ? 'Awaiting parts' : 'Unpicked order'}${source.active === false ? ' · Previous request' : ''}${source.requestedBy ? ` · Requested by ${escapeHtml(source.requestedBy)}` : ''}</span>${renderFdmOrderVariants(source, item)}</li>`;
   }).join('')}</ul></div>`;
 }
 
