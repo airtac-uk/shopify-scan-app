@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SLS Builds</title>
-  <link rel="stylesheet" href="css/style.css?v=build-file-preflight-20261216" />
+  <link rel="stylesheet" href="css/style.css?v=build-fresh-workspace-20261216" />
   <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.164.1/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.164.1/examples/jsm/"}}</script>
   <script src="/js/theme-secret.js" defer></script>
 </head>
@@ -20,24 +20,28 @@
     <p>Prepare queued parts, review and edit the downloaded FORM in PreForm, then approve your builds.</p>
   </header>
   <section class="print-queue-controls">
-    <div class="print-build-selectors">
-      <label>Project <select id="buildProjectSelect" aria-label="Saved project"></select></label>
-      <label>Build <select id="buildSceneSelect" aria-label="Build within project"></select></label>
-    </div>
     <div class="print-queue-actions">
-      <button id="buildPrepare" type="button" disabled>Prepare SLS Builds</button>
-      <a id="buildReviewDownload" class="print-queue-status-action" hidden>Download for review (.form)</a>
-      <button id="buildRepack" type="button" disabled>Repack all builds</button>
-      <button id="buildReturnToQueue" type="button" disabled>Return parts to queue</button>
+      <button id="buildPrepare" type="button" disabled>Prepare new builds</button>
       <button id="buildRefresh" type="button">Refresh</button>
     </div>
+    <p class="print-queue-muted">Packs parts in Needs Printed that aren't already saved in a build.</p>
+    <div class="print-build-selectors">
+      <label>Saved project <select id="buildProjectSelect" aria-label="Saved project"><option value="">Start fresh — no project selected</option></select></label>
+      <label id="buildSceneField" hidden>Build <select id="buildSceneSelect" aria-label="Build within project"></select></label>
+    </div>
+    <div id="buildSavedActions" class="print-queue-actions" hidden>
+      <a id="buildReviewDownload" class="print-queue-status-action" hidden>Download for review (.form)</a>
+      <button id="buildRepack" type="button" disabled>Repack this project</button>
+      <button id="buildReturnToQueue" type="button" disabled>Return parts to queue</button>
+      <button id="buildStartFresh" type="button">Start fresh</button>
+    </div>
     <p id="buildReviewWarning" class="print-project-review-warning print-project-review-banner" role="alert" hidden></p>
-    <p class="print-queue-muted">The FORM download includes every build. Review and make any changes in PreForm, then approve the project below.</p>
+    <p id="buildSavedHelp" class="print-queue-muted" hidden>Repack rearranges the parts in this saved project. The FORM download includes all its builds.</p>
     <div id="buildApprovalActions" class="print-build-approval" hidden>
       <button id="buildApprove" class="print-build-approve" type="button" disabled>BUILDS APPROVED</button>
       <p id="buildApprovalSummary" class="print-queue-muted" role="status" aria-live="polite">Once you are happy with the downloaded builds, mark them approved. Move jobs through the print queue yourself.</p>
     </div>
-    <p id="buildStatus" class="print-queue-status" role="status">Loading saved builds…</p>
+    <p id="buildStatus" class="print-queue-status" role="status">Loading saved project list…</p>
     <div id="buildTaskProgress" class="preform-task-progress" hidden>
       <strong id="buildTaskProgressLabel" role="status" aria-live="polite"></strong>
       <progress id="buildTaskProgressBar" aria-label="Current build preparation step"></progress>
@@ -120,6 +124,6 @@
 <script src="/js/auth-guard.js"></script>
 <script src="/js/employee-shell.js"></script>
 <script src="/js/preform-task-progress.js?v=cage-review-20261214-2"></script>
-<script src="/js/print-build.js?v=build-file-preflight-20261216"></script>
+<script src="/js/print-build.js?v=build-fresh-workspace-20261216"></script>
 </body>
 </html>

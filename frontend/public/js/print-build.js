@@ -30,6 +30,28 @@ const percent = (value) => `${Math.round((Number(value) || 0) * 100)}%`;
 const isReturnedBuildProject = () => Boolean(savedProject?.returnedToQueueAt || savedProject?.returnedToQueue || savedProject?.isRedundant);
 const projectSelectorLabel = project => `${new Date(project.createdAt).toLocaleString('en-GB')} · ${project.builds.length} builds${project.approvedAt ? ' · approved' : ''}${project.hasIssues ? ' · missing models' : project.reviewStatus?.level === 'error' ? ' · needs attention' : project.reviewStatus?.level === 'warning' ? ' · review required' : ''}`;
 
+function renderSavedProjectChoices(selectedId = savedProject?.id || '') {
+  const projects = savedProject && !savedProjectList.some(project => project.id === savedProject.id)
+    ? [savedProject, ...savedProjectList] : savedProjectList;
+  $('buildProjectSelect').innerHTML = '<option value="">Start fresh — no project selected</option>'
+    + projects.map(project => `<option value="${escapeHtml(project.id)}">${project.returnedToQueueAt || project.isRedundant
+      ? `${escapeHtml(new Date(project.createdAt).toLocaleString('en-GB'))} · redundant — parts returned to queue`
+      : escapeHtml(projectSelectorLabel(project))}</option>`).join('');
+  $('buildProjectSelect').value = selectedId;
+}
+
+function clearSavedBuildView() {
+  savedProject = null; activeBuildKey = ''; buildContentsScope = 'build'; stockCart = [];
+  incomingQueue = []; selectedIncoming = null; buildRecovery = null;
+  buildRecoverySequence += 1; buildViewSequence += 1;
+  buildViewRequested = false; buildViewReady = false; buildViewLoading = false;
+  if (buildViewer) { buildViewer.destroy(); buildViewer = null; }
+  $('buildSceneSelect').innerHTML = ''; $('buildSceneSelect').value = '';
+  $('buildViewerContainer').hidden = true;
+  $('buildStatusActions').innerHTML = '';
+  renderSavedProjectChoices(''); renderBuildProject();
+}
+
 function clearReturnedBuildDownloads(projectId) {
   const key = 'printQueue.latestPreformDownloadActions';
   try {
@@ -357,7 +379,7 @@ function renderBuildContentsTable() {
 }
 
 function renderBuildRecovery() {
-  if (!savedProject) return;
+  if (!savedProject) { $('buildIssues').hidden = true; return; }
   $('buildIssues').hidden = !savedProject.hasIssues || isReturnedBuildProject();
   if (!savedProject.hasIssues || isReturnedBuildProject()) return;
   const recovery = buildRecovery?.projectId === savedProject.id && buildRecovery.revision === savedProject.revision ? buildRecovery : null;
@@ -410,7 +432,7 @@ function renderBuildControls() {
   const editable = !!build && !buildBusy && !returned;
   if ($('buildPrepare')) {
     $('buildPrepare').disabled = buildBusy;
-    $('buildPrepare').textContent = buildBusy && activeBuildOperation === 'prepare' ? 'Preparing builds…' : 'Prepare SLS Builds';
+    $('buildPrepare').textContent = buildBusy && activeBuildOperation === 'prepare' ? 'Preparing builds…' : 'Prepare new builds';
   }
   if ($('buildClearUnusedOrientations')) $('buildClearUnusedOrientations').disabled = buildBusy || buildOrientationsBusy;
   const approval = $('buildApprove');
@@ -429,6 +451,9 @@ function renderBuildControls() {
   $('buildRetry').disabled = buildBusy || returned;
   $('buildLoadView').disabled = buildBusy || buildViewLoading;
   $('buildRepack').disabled = buildBusy || returned || !savedProject?.builds.length;
+  $('buildRepack').textContent = buildBusy && activeBuildOperation === 'repack' ? 'Repacking project…' : 'Repack this project';
+  for (const id of ['buildSavedActions', 'buildSavedHelp', 'buildSceneField']) if ($(id)) $(id).hidden = !savedProject;
+  if ($('buildStartFresh')) $('buildStartFresh').disabled = buildBusy;
   const returnButton = $('buildReturnToQueue');
   if (returnButton) {
     returnButton.hidden = !savedProject || returned || savedProject.canReturnToQueue === false;
@@ -447,9 +472,7 @@ function renderBuildProject() {
     ? `Approved ${new Date(savedProject.approvedAt).toLocaleString('en-GB')}. Move jobs through the print queue yourself as work progresses.`
     : 'Once you are happy with the downloaded builds, mark them approved. Move jobs through the print queue yourself.';
   if (returned) {
-    const projects = [savedProject, ...savedProjectList.filter(project => project.id !== savedProject.id)];
-    $('buildProjectSelect').innerHTML = projects.map(project => `<option value="${escapeHtml(project.id)}">${project.id === savedProject.id ? `${escapeHtml(new Date(project.createdAt).toLocaleString('en-GB'))} · redundant — parts returned to queue` : escapeHtml(projectSelectorLabel(project))}</option>`).join('');
-    $('buildProjectSelect').value = savedProject.id;
+    renderSavedProjectChoices();
   }
   $('buildReviewDownload').hidden = !savedProject?.reviewDownloadUrl;
   if (savedProject?.reviewDownloadUrl) $('buildReviewDownload').href = savedProject.reviewDownloadUrl;
@@ -462,7 +485,7 @@ function renderBuildProject() {
       ? `Printer batch ${batch.number} · build ${batch.position} of 4${batch.awaitingCount
         ? ` · ${batch.awaitingCount} ${batch.awaitingCount === 1 ? 'part' : 'parts'} for waiting orders` : ''}` : '';
   }
-  if (!build) return;
+  if (!build) { renderBuildRecovery(); renderBuildControls(); return; }
   const previewWarnings = build.previewWarnings || [];
   $('buildPreviewNotice').hidden = !previewWarnings.length;
   $('buildPreviewNotice').textContent = [...new Set(previewWarnings.map((warning) => warning.message))].join(' ');
@@ -516,18 +539,20 @@ function renderIncomingJobs() {
   }).join('');
   renderBuildControls();
 }
-async function loadSavedBuild(projectId = null) {
+async function loadSavedBuild(projectId = undefined) {
   if (buildRequestBusy) return;
   setBuildBusy(true);
   setBuildStatus('Loading saved build…');
   try {
     const list = await readBuildResponse(await fetch('/api/preform-projects', { headers: { Accept: 'application/json' } }));
     savedProjectList = list.projects || [];
-    $('buildProjectSelect').innerHTML = savedProjectList.map((project) => `<option value="${escapeHtml(project.id)}">${escapeHtml(projectSelectorLabel(project))}</option>`).join('');
-    const id = projectId || new URLSearchParams(window.location.search).get('project') || savedProjectList[0]?.id;
+    const id = projectId === undefined ? new URLSearchParams(window.location.search).get('project') : projectId;
     if (!id) {
-      savedProject = null; activeBuildKey = ''; renderBuildProject();
-      setBuildStatus('No saved SLS builds yet. Choose Prepare SLS Builds to pack the available work in Needs Printed.');
+      clearSavedBuildView();
+      const url = new URL(window.location.href);
+      url.searchParams.delete('project');
+      window.history.replaceState(null, '', url);
+      setBuildStatus('Choose Prepare new builds to pack work in Needs Printed, or select a saved project to review it.');
       refreshOtherBuildRecovery();
       return;
     }
@@ -536,7 +561,7 @@ async function loadSavedBuild(projectId = null) {
     if (isReturnedBuildProject()) {
       clearReturnedBuildDownloads(savedProject.id);
     }
-    $('buildProjectSelect').value = id;
+    renderSavedProjectChoices(id);
     if (!currentBuild()) activeBuildKey = savedProject.builds[0]?.key;
     const url = new URL(window.location.href);
     url.searchParams.set('project', id);
@@ -820,13 +845,11 @@ function initializeBuildTasks() {
       if (!savedProject || task.operation === 'prepare' || task.projectId !== savedProject.id) {
         const requestedProject = new URLSearchParams(window.location.search).get('project');
         if (task.status === 'succeeded' && resultProject?.id) {
-          if (!savedProject && !requestedProject) await loadSavedBuild(resultProject.id);
-          else {
-            // A shop-wide task can belong to another project. Preserve this
-            // page's selected build and any overstock the operator is choosing.
-            setBuildStatus('A build task completed. Your selected project is unchanged.', 'info');
-            $('buildStatusActions').innerHTML = `<a class="print-queue-status-action" href="/print_build.html?project=${encodeURIComponent(resultProject.id)}">Review the completed build</a>`;
-          }
+          // A shop-wide task can belong to another operator. Keep a fresh
+          // workspace empty until a project is deliberately opened.
+          setBuildStatus(savedProject || requestedProject ? 'A build task completed. Your selected project is unchanged.'
+            : 'A build task completed. Open its saved project to review it.', 'info');
+          $('buildStatusActions').innerHTML = `<a class="print-queue-status-action" href="/print_build.html?project=${encodeURIComponent(resultProject.id)}">Review the completed build</a>`;
         }
         else if (task.status !== 'succeeded') showBuildPreparationError(buildTaskFailure(task), false);
         return;
@@ -869,8 +892,7 @@ async function actOnBuild(operation, extra = {}, task = null) {
     savedProject = data.project;
     if (operation === 'approve') {
       savedProjectList = [savedProject, ...savedProjectList.filter(project => project.id !== savedProject.id)];
-      $('buildProjectSelect').innerHTML = savedProjectList.map(project => `<option value="${escapeHtml(project.id)}">${escapeHtml(projectSelectorLabel(project))}</option>`).join('');
-      $('buildProjectSelect').value = savedProject.id;
+      renderSavedProjectChoices();
       renderBuildProject();
       const review = getSavedBuildReviewStatus();
       setBuildStatus(`Builds approved. Move jobs through the print queue yourself. Queue stages are unchanged.${review.level !== 'ok' ? ` Saved-file warning: ${review.message}` : ''}`,
@@ -904,7 +926,7 @@ async function actOnBuild(operation, extra = {}, task = null) {
     setBuildStatus(review.level !== 'ok' ? `REVIEW ONLY — ${review.message} The saved file remains available for inspection.` : operation === 'overstock'
       ? `Saved. Added ${partsLabel(data.acceptedParts || []) || data.addedCount} to the build and print list.${data.layoutRepacked ? ' The complete layout was repacked with its cages; review the updated FORM before printing.' : ''}${data.notFitParts?.length ? ` Did not fit and were left out: ${data.notFitParts.map((part) => part.fillRemaining ? `${part.sku} (no space remaining)` : partsLabel([part])).join(', ')}.` : ''}${data.cageFillLimitReached ? ' Added the limit of 1,000 parts in one attempt; use Fill again if you want to add more.' : ''}`
       : operation === 'fill_queue' ? `Saved. ${data.addedCount} parts added here.${data.layoutRepacked ? ' The complete layout was repacked with its cages; review the updated FORM before printing.' : ''}${data.createdBuildCount ? ` ${data.createdBuildCount} further builds saved for the remaining work.` : ''}${data.unavailableParts?.length ? ` Missing files were skipped: ${partsLabel(data.unavailableParts)}.` : ''}`
-        : operation === 'repack' ? `All saved builds repacked. Download the updated .form file for review, then approve the builds again. Queue stages are unchanged.${savedProject.hasIssues ? ' Missing model files remain listed below.' : ''}`
+        : operation === 'repack' ? `This project's builds have been repacked. Download the updated .form file for review, then approve the builds again. Queue stages are unchanged.${savedProject.hasIssues ? ' Missing model files remain listed below.' : ''}`
           : operation === 'rebuild' ? `Builds regenerated with the recovered models. Download the updated .form file for review, then approve the builds again.${savedProject.hasIssues ? ' Remaining missing models are listed above.' : ''}`
           : 'Saved build updated.', review.level !== 'ok' ? review.level : data.notFitCount ? 'info' : 'success');
   } catch (err) {
@@ -1038,6 +1060,7 @@ document.addEventListener('DOMContentLoaded', () => {
   $('buildPrepare')?.addEventListener('click', () => prepareSlsBuilds());
   $('buildClearUnusedOrientations')?.addEventListener('click', clearUnusedBuildOrientations);
   $('buildProjectSelect').addEventListener('change', () => { activeBuildKey = ''; buildContentsScope = 'build'; stockCart = []; selectedIncoming = null; buildViewRequested = false; loadSavedBuild($('buildProjectSelect').value); });
+  $('buildStartFresh')?.addEventListener('click', () => loadSavedBuild(''));
   $('buildSceneSelect').addEventListener('change', async () => {
     activeBuildKey = $('buildSceneSelect').value; buildContentsScope = 'build'; stockCart = []; renderBuildProject(); await showBuildContents();
   });
@@ -1054,7 +1077,7 @@ document.addEventListener('DOMContentLoaded', () => {
     buildContentsScope = 'build'; stockCart = [];
     renderBuildProject(); await showBuildContents();
   });
-  $('buildRefresh').addEventListener('click', () => { selectedIncoming = null; loadStockCatalog(); loadSavedBuild(savedProject?.id); fetchBuildOrientations(); });
+  $('buildRefresh').addEventListener('click', () => { selectedIncoming = null; loadStockCatalog(); loadSavedBuild(savedProject?.id || ''); fetchBuildOrientations(); });
   $('buildResetView').addEventListener('click', () => buildViewer?.reset());
   $('buildLoadView').addEventListener('click', () => { buildViewRequested = true; showBuildContents(); });
   $('buildRetry').addEventListener('click', () => actOnBuild('rebuild'));

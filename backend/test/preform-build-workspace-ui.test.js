@@ -64,7 +64,7 @@ test('SLS workspace can prepare its first build without a saved project or the p
   const f = fixture();
   await f.run('loadSavedBuild()');
   assert.equal(f.element('buildPrepare').disabled, false);
-  assert.match(f.element('buildStatus').textContent, /Choose Prepare SLS Builds/);
+  assert.match(f.element('buildStatus').textContent, /Choose Prepare new builds/);
   await f.run('prepareSlsBuilds()');
   const post = f.calls.find(call => call.url === '/api/print-queue/preform-build');
   assert.equal(post.url, '/api/print-queue/preform-build');
@@ -72,6 +72,58 @@ test('SLS workspace can prepare its first build without a saved project or the p
   assert.equal(f.run('savedProject.id'), 'new-project');
   assert.equal(f.element('buildWorkspace').hidden, false);
   assert.equal(f.element('buildStatus').dataset.type, 'success');
+});
+
+test('opening SLS builds starts with no project selected even when saved projects exist', async () => {
+  const f = fixture();
+  f.state.projects = [project('latest'), project('older')];
+  await f.run('loadSavedBuild()');
+  assert.equal(f.run('savedProject'), null);
+  assert.equal(f.element('buildProjectSelect').value, '');
+  assert.match(f.element('buildProjectSelect').innerHTML, /Start fresh.*latest.*older/);
+  assert.equal(f.element('buildWorkspace').hidden, true);
+  assert.equal(f.element('buildSavedActions').hidden, true);
+  assert.equal(f.element('buildSceneField').hidden, true);
+  assert.equal(f.element('buildPrepare').disabled, false);
+  assert.equal(f.element('buildRepack').disabled, true);
+  assert.ok(!f.calls.some(call => /^\/api\/preform-projects\/[^/]+$/.test(call.url)), 'does not load a project implicitly');
+  assert.equal(f.location.search, '');
+});
+
+test('an explicit project link still opens, and Start fresh clears its view and URL without changing saved work', async () => {
+  const f = fixture();
+  f.state.projects = [project('chosen')];
+  f.location.href += '?project=chosen'; f.location.search = '?project=chosen';
+  await f.run('loadSavedBuild()');
+  assert.equal(f.run('savedProject.id'), 'chosen');
+  assert.equal(f.element('buildSavedActions').hidden, false);
+  assert.equal(f.element('buildRepack').textContent, 'Repack this project');
+  f.element('buildIssues').hidden = false;
+  f.run("stockCart=[{sku:'OLD',quantity:2}]; buildViewRequested=true; buildViewer={destroy(){ window.viewerDestroyed=true; }};");
+  await f.run("loadSavedBuild('')");
+  assert.equal(f.run('savedProject'), null);
+  assert.equal(f.run('stockCart.length'), 0);
+  assert.equal(f.run('window.viewerDestroyed'), true);
+  assert.equal(f.element('buildIssues').hidden, true);
+  assert.equal(f.element('buildSceneSelect').innerHTML, '');
+  assert.equal(f.element('buildProjectSelect').value, '');
+  assert.equal(f.location.search, '');
+  assert.equal(f.state.projects[0].id, 'chosen');
+  assert.ok(f.calls.every(call => !call.options.method), 'clearing the view does not modify builds or queue reservations');
+  await f.run("loadSavedBuild('chosen')");
+  assert.equal(f.run('savedProject.id'), 'chosen');
+});
+
+test('discovered completed tasks offer a review link without reopening a project on the fresh workspace', async () => {
+  const f = fixture();
+  f.state.projects = [project('older')];
+  await f.run('loadSavedBuild(); initializeBuildTasks();');
+  await f.state.monitorOptions.onFinished({ id: 'another-task', operation: 'prepare', status: 'succeeded',
+    result: { success: true, project: project('completed') } });
+  assert.equal(f.run('savedProject'), null);
+  assert.equal(f.element('buildWorkspace').hidden, true);
+  assert.match(f.element('buildStatusActions').innerHTML, /project=completed/);
+  assert.ok(!f.calls.some(call => call.url === '/api/preform-projects/completed'));
 });
 
 test('preparation started in this workspace reconnects and opens its new project rather than the old selection', async () => {

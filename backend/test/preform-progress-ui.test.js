@@ -182,7 +182,7 @@ test('review actions request async work once, stay busy, then apply the saved ta
   await f.tick();
   assert.equal(f.run('buildBusy'), false);
   assert.equal(f.run('savedProject.revision'), 2);
-  assert.match(f.element('buildStatus').textContent, /All saved builds repacked/);
+  assert.match(f.element('buildStatus').textContent, /This project's builds have been repacked/);
 });
 
 test('an old backend without task routes falls back to synchronous actions without disabling the queue', async () => {
