@@ -26,9 +26,10 @@ function fixture(t) {
     return { ...item, id: Number(inserted.lastInsertRowid) };
   });
   lookahead = createFdmLookaheadStore(db, { now, createQueueItems: create });
+  const skuMap = new Map(['A', 'B'].map(sku => [sku, { sku, type: 'FDM', title: sku, components: [] }]));
   const service = createFdmLookaheadService({ store: lookahead, now,
     fetchOrders: async () => ({ complete: true, orders }),
-    fetchSheet: async () => ({ skuMap: new Map(['A', 'B'].map(sku => [sku, { sku, type: 'FDM', title: sku, components: [] }])) }),
+    fetchSheet: async () => ({ skuMap }),
     getTrackers: async () => trackers, getAwaitingParts: async () => awaiting });
   const order = (id, sku, quantity) => ({ id, name: `#${id}`, createdAt: '2026-12-14T00:00:00Z', tags: ['new_order'],
     lineItems: [{ id: `${id}-line`, sku, quantity, currentQuantity: quantity, unfulfilledQuantity: quantity }] });
@@ -43,6 +44,7 @@ function fixture(t) {
     dispatch.reportFdmPrinter({ shop, printerId: 'printer', status: { state: 'idle', observedAt: now().toISOString(), nozzleMm: .4, material: 'PLA' } });
   };
   return { db, shop, dispatch, lookahead, service, order, create, cards, scan, printer, now,
+    setSkipLookahead: (sku, value) => { skuMap.get(sku).skipFdmLookahead = value; },
     setOrders: value => { orders = value; }, setTrackers: value => { trackers = value; }, setAwaiting: value => { awaiting = value; } };
 }
 
@@ -67,6 +69,49 @@ test('unchanged orders retain their own fresh FDM requests without adopting unre
   sources = f.lookahead.getFdmPrintRequestSources({ shop: f.shop });
   assert.equal(sources[manual.id], undefined);
   assert.equal(sources[orderCard.id][0].orderId, 'one');
+});
+
+test('a new skip flag removes only untouched forecast work and an operator can still request that part', async t => {
+  const f = fixture(t), manual = f.create({ items: [{ sku: 'A', quantity: 100 }] })[0];
+  f.setOrders([f.order('one', 'A', 2), f.order('two', 'B', 1)]); await f.scan();
+  const sources = f.lookahead.getFdmPrintRequestSources({ shop: f.shop });
+  const forecast = f.cards().find(card => sources[card.id]?.[0].orderId === 'one');
+  f.setSkipLookahead('A', true);
+  const skipped = await f.scan();
+  assert.equal(skipped.requiredQuantity, 1); assert.equal(skipped.removedQuantity, 2);
+  assert.equal(f.cards().some(card => card.id === forecast.id), false);
+  assert.equal(f.cards().find(card => card.id === manual.id).quantity, 100);
+  assert.deepEqual(f.cards().filter(card => card.id !== manual.id).map(card => [card.sku, card.quantity]), [['B', 1]]);
+  const update = f.lookahead.syncFdmAwaitingPartsRequest({ shop: f.shop, orderId: 'one', orderNumber: '#one',
+    items: [{ sku: 'A', quantity: 1 }], createdBy: 'Operator' });
+  assert.deepEqual(update.addedQuantityBySku, { A: 1 });
+  f.setTrackers([{ orderId: 'one', currentStageKey: 'awaiting_parts' }]);
+  f.setAwaiting([{ partSku: 'A', orders: [{ orderId: 'one', quantity: 1, reportedBy: 'Operator', createdAt: '2026-12-15' }] }]);
+  const again = await f.scan(); assert.equal(again.addedQuantity, 0); assert.equal(again.requiredQuantity, 2);
+  const requested = f.lookahead.getFdmPrintRequestSources({ shop: f.shop });
+  const explicit = f.cards().filter(card => requested[card.id]?.[0].orderId === 'one');
+  assert.equal(explicit.length, 1); assert.equal(explicit[0].quantity, 1);
+  assert.equal(requested[explicit[0].id][0].type, 'awaiting');
+});
+
+test('skipping a reserved forecast preserves printer history and Awaiting Parts restores the same order request', async t => {
+  const f = fixture(t); f.setOrders([f.order('one', 'A', 3)]); await f.scan(); f.printer();
+  const printer = f.dispatch.getFdmDashboard({ shop: f.shop }).printers[0];
+  f.dispatch.requestFdmClearAndNext({ shop: f.shop, printerId: printer.id, expectedCycle: printer.cycleId,
+    idempotencyKey: 'skip-flag-clear', userId: 'Operator' });
+  const command = f.dispatch.claimFdmCommand({ shop: f.shop, bridgeId: 'bridge', workerId: 'worker' });
+  const original = f.cards()[0], runs = f.db.prepare('SELECT * FROM fdm_runs').all(), allocations = f.db.prepare('SELECT * FROM fdm_run_allocations').all();
+  f.setSkipLookahead('A', true); await f.scan();
+  assert.deepEqual(f.cards()[0], original);
+  assert.equal(f.lookahead.getFdmLookaheadQueueAllowance({ shop: f.shop, id: original.id }).remainingAllowed, 0);
+  assert.throws(() => f.dispatch.validateFdmCommandForStart({ shop: f.shop, bridgeId: 'bridge', id: command.id, workerId: 'worker' }), /Order demand changed/);
+  const update = f.lookahead.syncFdmAwaitingPartsRequest({ shop: f.shop, orderId: 'one', orderNumber: '#one',
+    items: [{ sku: 'A', quantity: 3 }], createdBy: 'Operator' });
+  assert.equal(update.createdCount, 0); assert.equal(f.cards().length, 1); assert.equal(f.cards()[0].id, original.id);
+  assert.equal(f.lookahead.getFdmLookaheadQueueAllowance({ shop: f.shop, id: original.id }).remainingAllowed, 2);
+  assert.equal(f.lookahead.getFdmPrintRequestSources({ shop: f.shop })[original.id][0].type, 'awaiting');
+  assert.deepEqual(f.db.prepare('SELECT * FROM fdm_runs').all(), runs);
+  assert.deepEqual(f.db.prepare('SELECT * FROM fdm_run_allocations').all(), allocations);
 });
 
 test('an order moving into Awaiting Parts retains just its actual missing FDM requirement', async t => {

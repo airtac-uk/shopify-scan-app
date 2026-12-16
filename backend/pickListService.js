@@ -219,6 +219,7 @@ function buildRowsFromTable(table) {
   const rsqIdx = headers.findIndex((h) => h === 'RSQ');
   const reworkIdx = headers.findIndex((h) => h === 'REWORK');
   const cageIdx = headers.includes('CAGE') ? headers.indexOf('CAGE') : headers.indexOf('REQUIRESCAGE');
+  const skipFdmLookaheadIdx = headers.findIndex((h) => h === 'SKIPFDMLOOKAHEAD');
   const titleIdx = headers.findIndex((h) => (
     h === 'TITLE'
     || h === 'NAME'
@@ -264,6 +265,8 @@ function buildRowsFromTable(table) {
       rsq,
       rework: reworkIdx >= 0 ? getCellValue(rowCells[reworkIdx]) : '',
       cage: cageIdx >= 0 ? getCellValue(rowCells[cageIdx]) : '',
+      skipFdmLookahead: skipFdmLookaheadIdx >= 0
+        && /^(?:yes|true)$/i.test(String(getCellValue(rowCells[skipFdmLookaheadIdx])).trim()),
       hideOwnPickRow: showPick.toUpperCase() === 'NO',
       components: [],
       componentItems: [],
@@ -420,6 +423,7 @@ function classifyComponent(skuMap, sku) {
       rsq: 0,
       rework: '',
       cage: '',
+      skipFdmLookahead: false,
       secondaryLocation: '',
       classification: 'review',
     };
@@ -437,6 +441,7 @@ function classifyComponent(skuMap, sku) {
       rsq: sheetRow.rsq || 0,
       rework: sheetRow.rework || '',
       cage: sheetRow.cage || '',
+      skipFdmLookahead: sheetRow.skipFdmLookahead === true,
       secondaryLocation: sheetRow.secondaryLocation || '',
       classification: 'desk',
     };
@@ -452,6 +457,7 @@ function classifyComponent(skuMap, sku) {
       rsq: sheetRow.rsq || 0,
       rework: sheetRow.rework || '',
       cage: sheetRow.cage || '',
+      skipFdmLookahead: sheetRow.skipFdmLookahead === true,
       secondaryLocation: sheetRow.secondaryLocation || '',
       classification: 'pick',
     };
@@ -466,6 +472,7 @@ function classifyComponent(skuMap, sku) {
     rsq: sheetRow.rsq || 0,
     rework: sheetRow.rework || '',
     cage: sheetRow.cage || '',
+    skipFdmLookahead: sheetRow.skipFdmLookahead === true,
     secondaryLocation: sheetRow.secondaryLocation || '',
     classification: 'review',
   };
@@ -531,6 +538,7 @@ function mapCountsToDisplayRows({ skuMap, counts }) {
       rework: meta.rework || '',
       cage: meta.cage || '',
       requiresCage: /^(?:yes|true)$/i.test(String(meta.cage || '').trim()),
+      skipFdmLookahead: meta.skipFdmLookahead === true,
       secondaryLocation: meta.secondaryLocation || '',
       classification: meta.classification,
     };
@@ -678,6 +686,7 @@ function buildPickListForOrder({ skuMap, lineItems }) {
       rework: lineMeta.rework || '',
       cage: lineMeta.cage || '',
       requiresCage: /^(?:yes|true)$/i.test(String(lineMeta.cage || '').trim()),
+      skipFdmLookahead: lineMeta.skipFdmLookahead === true,
       secondaryLocation: lineMeta.secondaryLocation || '',
       classification: lineMeta.classification,
       hiddenByShowPick: Boolean(sheetRow?.hideOwnPickRow),
@@ -806,6 +815,7 @@ function buildPutAwaySkuLookup({ skuMap, sku }) {
       location: componentRow?.location || componentMeta.location || '',
       secondaryLocation: componentRow?.secondaryLocation || '',
       requiresCage: /^(?:yes|true)$/i.test(String(componentRow?.cage || '').trim()),
+      skipFdmLookahead: componentRow?.skipFdmLookahead === true,
       rsq: componentRow?.rsq || 0,
       note: component.note || '',
       classification: componentMeta.classification,
@@ -840,6 +850,7 @@ function buildPutAwaySkuLookup({ skuMap, sku }) {
     location: row.location || meta.location || '',
     secondaryLocation: row.secondaryLocation || '',
     requiresCage: /^(?:yes|true)$/i.test(String(row.cage || '').trim()),
+    skipFdmLookahead: row.skipFdmLookahead === true,
     rsq: row.rsq || 0,
     note: row.note || meta.note || '',
     classification: meta.classification,
@@ -889,6 +900,7 @@ function buildPartExplorerCatalogFromSheet({ skuMap }) {
         location: String(row?.location || '').trim(),
         secondaryLocation: String(row?.secondaryLocation || '').trim(),
         requiresCage: /^(?:yes|true)$/i.test(String(row?.cage || '').trim()),
+        skipFdmLookahead: row?.skipFdmLookahead === true,
         note: String(row?.note || '').trim(),
         rsq: Math.max(0, Math.floor(Number(row?.rsq) || 0)),
         hideOwnPickRow: Boolean(row?.hideOwnPickRow),

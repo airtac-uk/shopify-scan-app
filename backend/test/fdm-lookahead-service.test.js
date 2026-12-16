@@ -57,6 +57,37 @@ test('rework FDM requirements stay in demand while non-FDM sheet types stay out'
   assert.deepEqual(built.demands.map(part => [part.sku, part.quantity, part.isRework]), [['REWORK', 2, true]]);
 });
 
+test('SKIP FDM LOOKAHEAD suppresses the flagged expanded part without suppressing its parent or other components', () => {
+  const skuMap = new Map([
+    row('ADAPTER', { type: 'ADAPTER', pickType: 'RACKED', components: ['PARENT'] }),
+    row('PARENT', { components: ['BATCHED', 'FRESH'] }),
+    row('BATCHED', { skipFdmLookahead: true, components: ['INSERT'] }), row('INSERT'), row('FRESH'),
+  ]);
+  const built = buildFdmLookaheadDemand({ skuMap, orders: [order('one', [line('ADAPTER', 2)])] });
+  assert.deepEqual(built.demands.map(part => [part.sku, part.quantity]), [['FRESH', 2], ['INSERT', 2], ['PARENT', 2]]);
+  assert.equal(skuMap.get('BATCHED').skipFdmLookahead, true);
+});
+
+test('direct flagged FDM products are skipped while blank, No and other unflagged parts still look ahead', () => {
+  const skuMap = new Map([row('BATCHED', { skipFdmLookahead: true }), row('NO', { skipFdmLookahead: false }), row('BLANK')]);
+  const built = buildFdmLookaheadDemand({ skuMap, orders: [order('one', [line('BATCHED', 3), line('NO', 2), line('BLANK')]),
+    order('batched-only', [line('BATCHED', 10)])] });
+  assert.deepEqual(built.totals.map(part => [part.sku, part.quantity]), [['BLANK', 1], ['NO', 2]]);
+  assert.equal(built.orderCount, 1); assert.equal(built.partQuantity, 3);
+});
+
+test('an operator can request a skipped FDM part through Awaiting Parts while other orders still skip it', async () => {
+  const f = serviceFixture({ fetchSheet: async () => ({ skuMap: new Map([row('PART', { skipFdmLookahead: true })]) }),
+    getAwaitingParts: async () => [{ partSku: 'PART', orders: [{ orderId: 'awaiting', orderNumber: '#awaiting', quantity: 3,
+      createdAt: '2026-12-15T11:00:00Z', reportedBy: 'Operator' }] }] });
+  f.setOrders([order('forecast', [line('PART', 5)]), order('awaiting', [line('PART', 8)])]);
+  const result = await f.service.refresh({ shop });
+  assert.deepEqual(f.calls[0].demands.map(part => [part.orderId, part.sku, part.quantity, part.demandType]),
+    [['awaiting', 'PART', 3, 'awaiting']]);
+  assert.equal(f.calls[0].demands[0].requestedBy, 'Operator');
+  assert.equal(result.unpickedOrderCount, 0); assert.equal(result.awaitingOrderCount, 1);
+});
+
 test('cancelled, closed, fulfilled, held or already picked orders cannot generate lookahead demand even with a stale new_order tag', () => {
   const rejected = [order('cancel', undefined, { cancelledAt: 'today' }), order('closed', undefined, { closedAt: 'today' }),
     order('fulfil', undefined, { displayFulfillmentStatus: 'FULFILLED' }), order('refund', undefined, { displayFinancialStatus: 'REFUNDED' }),

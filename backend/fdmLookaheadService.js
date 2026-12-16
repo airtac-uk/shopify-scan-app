@@ -93,6 +93,9 @@ function buildFdmLookaheadDemand({ orders, skuMap, trackers = [], excludedOrderI
     for (const row of rows) {
       const sku = normalizeSku(row.sku), source = skuMap.get(sku);
       if (!sku || !isPrintableSheetType(source?.type || source?.pickType || row.typeRaw, 'fdm')) continue;
+      // Batch-stock parts opt out only of automatic forecasts. Check each
+      // expanded part, so its parent and other components keep their demand.
+      if (source?.skipFdmLookahead === true) continue;
       const quantity = Number(row.quantity) * noteMultiplier(row.note);
       if (!whole(quantity) || !quantity) throw fail('A pick-list component has an invalid manufacturing quantity.', 'FDM_LOOKAHEAD_INCOMPLETE');
       const part = parts.get(sku) || { sku, title: clean(source?.title || sku), quantity: 0,
@@ -305,6 +308,8 @@ function createFdmLookaheadService({ store, fetchOrders, fetchSheet, getTrackers
         const [trackers, awaiting] = await Promise.all([getTrackers({ shop: tenant }), getAwaitingParts({ shop: tenant })]);
         const built = buildFdmLookaheadDemand({ orders: snapshot.orders, skuMap: sheet.skuMap, trackers, buildPickList });
         const actual = awaitingDemands(awaiting), awaitingOrderIds = new Set(actual.map(part => part.orderId));
+        // An operator's missing-parts selection overrides batch-stock policy:
+        // SKIP FDM LOOKAHEAD never blocks an explicit Awaiting Parts request.
         const demands = [...built.demands.filter(part => !awaitingOrderIds.has(part.orderId)).map(part => ({ ...part, demandType: 'unpicked' })), ...actual];
         for (const part of actual) {
           const row = sheet.skuMap.get(part.sku);

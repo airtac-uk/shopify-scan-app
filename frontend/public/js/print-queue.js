@@ -1264,8 +1264,8 @@ function renderFdmLookaheadCard(item) {
   const printed = count(lookahead.printedQuantity), excess = count(lookahead.excessQuantity);
   if (!lookahead.redundant && !excess && lookahead.canCloseRemainder !== true) return '';
   const note = lookahead.redundant
-    ? 'No further units are required by the current orders.'
-    : `${excess} unprinted ${excess === 1 ? 'unit is' : 'units are'} no longer needed by the current orders.`;
+    ? 'No current print request remains for this card.'
+    : `${excess} unprinted ${excess === 1 ? 'unit is' : 'units are'} not required by the current print requests.`;
   const canClose = lookahead.canCloseRemainder === true && item.stageKey !== 'complete';
   return `<div class="fdm-lookahead-card-note"><p>${escapeHtml(note)} Already printed parts stay recorded.</p>
     ${canClose ? `<p>${printed} ${printed === 1 ? 'unit is' : 'units are'} already printed. Close the unused remainder to put ${printed === 1 ? 'it' : 'them'} away.</p><button type="button" class="print-queue-put-away-btn" data-fdm-lookahead-close="${escapeHtmlAttribute(item.id)}" ${printQueueLoading ? 'disabled' : ''}>Close unused remainder</button>` : ''}</div>`;

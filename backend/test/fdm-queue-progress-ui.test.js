@@ -174,7 +174,7 @@ test('closing an unused lookahead remainder is explicit, sent once and preserves
     canCloseRemainder: true, printedQuantity: 4 },
     fdmProgress: { required: 10, good: 4, reserved: 0, remaining: 6 } });
   const f = fixture('fdm', [value]), html = f.card(value);
-  assert.match(html, /No further units are required by the current orders/);
+  assert.match(html, /No current print request remains for this card/);
   assert.match(html, /Already printed parts stay recorded/);
   assert.match(html, /4 units are already printed.*Close the unused remainder/);
   assert.match(html, /data-fdm-lookahead-close="1"[^>]*>Close unused remainder/);
@@ -195,7 +195,7 @@ test('ordinary excess notes do not expose closure unless the server allows it, a
   const value = item({ fdmLookahead: { managed: true, lookahead: true, excessQuantity: 2,
     printedQuantity: 2, canCloseRemainder: false } });
   const html = fixture().card(value);
-  assert.match(html, /2 unprinted units are no longer needed/);
+  assert.match(html, /2 unprinted units are not required by the current print requests/);
   assert.doesNotMatch(html, /data-fdm-lookahead-close/);
   for (const [queue, entry] of [
     ['fdm', value], ['fdm', item()],
