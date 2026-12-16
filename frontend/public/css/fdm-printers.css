@@ -97,8 +97,18 @@
 .fdm-send-next button { width: 100%; min-height: 48px; margin-top: 10px; padding: 10px; font-size: 14px; }
 .fdm-send-next .fdm-send-next__primary { min-height: 64px; font-size: 19px; font-weight: 800; }
 .fdm-send-next .fdm-send-next__setup, .fdm-send-next .fdm-send-next__reload { width: auto; min-height: 38px; background: #283b50; }
-.fdm-send-next__ready { margin: 10px 0 16px; padding: 12px; border: 1px solid #3e9369; border-radius: 7px; color: #a9edce; }
+.fdm-send-progress { display: grid; grid-template-columns: 36px minmax(0, 1fr); align-content: center; column-gap: 14px; row-gap: 8px; min-height: 156px; box-sizing: border-box; margin: 10px 0 16px; padding: 22px 18px; border: 1px solid #548fcf; border-radius: 10px; background: radial-gradient(ellipse at top left, #244e7b55, transparent 75%), #152638; color: #e1efff; }
+.fdm-send-progress__spinner { grid-column: 1; grid-row: 1 / 3; align-self: center; width: 36px; height: 36px; box-sizing: border-box; border: 4px solid #79b3fb33; border-top-color: #91c2ff; border-radius: 50%; animation: fdm-send-spin .85s linear infinite; }
+.fdm-send-progress__title { grid-column: 2; margin: 0; font-size: 19px; font-weight: 800; line-height: 1.35; }
+.fdm-send-progress .fdm-send-progress__detail { grid-column: 2; margin: 0; color: #bbd3ed; font-size: 14px; line-height: 1.5; }
+.fdm-send-progress__bar { grid-column: 1 / -1; width: 100%; height: 7px; margin-top: 12px; border: 0; border-radius: 20px; overflow: hidden; accent-color: #80b8ff; background: #0c1c2d; }
+.fdm-send-progress__bar::-webkit-progress-bar { border-radius: 20px; background: #0c1c2d; }
+.fdm-send-progress__bar::-webkit-progress-value { border-radius: 20px; background: #80b8ff; }
+.fdm-send-progress__bar::-moz-progress-bar { border-radius: 20px; background: #80b8ff; }
+.fdm-send-next__ready { margin: 10px 0 16px; padding: 18px; border: 1px solid #3e9369; border-radius: 10px; background: #18372a66; color: #a9edce; }
+.fdm-send-next__ready > strong { display: block; font-size: 19px; }
 .fdm-send-next__source, .fdm-send-next__recipe { color: #a7b6c6; }
+@keyframes fdm-send-spin { to { transform: rotate(360deg); } }
 html.theme-light .fdm-printer-card { background: #fff; border-color: #c7d2de; }
 html.theme-light .fdm-printer-model, html.theme-light .fdm-printer-card dt, html.theme-light .fdm-printer-progress-text, html.theme-light .fdm-printer-block, html.theme-light .fdm-printer-request, html.theme-light .fdm-recipes-heading p, html.theme-light .fdm-recipe-row p { color: #43596c; }
 html.theme-light .fdm-printers-status[data-type="error"], html.theme-light .fdm-printer-request[data-type="error"] { color: #a42720; }
@@ -110,7 +120,17 @@ html.theme-light .fdm-next-review__sources li > div { color: #43596c; }
 html.theme-light .fdm-next-review__warning { color: #9b431e; }
 html.theme-light .fdm-next-review__suggestion { color: #245b96; }
 html.theme-light .fdm-next-review__ready { color: #246744; }
-html.theme-light .fdm-send-next__ready { color: #246744; }
+html.theme-light .fdm-send-progress { border-color: #82a8d1; background: radial-gradient(ellipse at top left, #d4e8ff, transparent 75%), #f0f6fd; color: #183b61; }
+html.theme-light .fdm-send-progress__spinner { border-color: #3a7ac52b; border-top-color: #2c70bb; }
+html.theme-light .fdm-send-progress .fdm-send-progress__detail { color: #365d85; }
+html.theme-light .fdm-send-progress__bar { background: #cbdff3; }
+html.theme-light .fdm-send-progress__bar::-webkit-progress-bar { background: #cbdff3; }
+html.theme-light .fdm-send-next__ready { background: #eaf6ee; color: #246744; }
 html.theme-light .fdm-send-next__source, html.theme-light .fdm-send-next__recipe { color: #43596c; }
+@media (prefers-reduced-motion: reduce) {
+  .fdm-send-progress__spinner, .fdm-send-progress__bar { animation: none; }
+  .fdm-send-progress__bar::-webkit-progress-value { animation: none; }
+  .fdm-send-progress__bar::-moz-progress-bar { animation: none; }
+}
 @media (max-width: 1000px) { .fdm-printer-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .fdm-printer-card { padding: 18px; } }
 @media (max-width: 650px) { .fdm-printer-grid { grid-template-columns: 1fr; } .fdm-recipe-form, .fdm-advanced-profiles { grid-template-columns: 1fr; } .fdm-recipes-panel { padding: 16px; } .fdm-recipes-panel details { padding: 12px; } .fdm-recipe-row { align-items: flex-start; } }

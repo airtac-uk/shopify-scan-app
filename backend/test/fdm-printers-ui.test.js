@@ -837,3 +837,98 @@ test('the final finished or failed plate clears through send-next with no next t
     assert.equal(f.run('fdmPrinterUi.printers[0].activeRun'), null);
   }
 });
+
+test('sending a file immediately shows indeterminate loading and hides only that printer’s request controls', async () => {
+  const other = printer({ id: 'other-printer', name: 'Other printer', cycleId: 'other-cycle', activeRun: null });
+  const f = fixture({ dispatchFlow: 'printer_screen', reviewReady: false, printers: [printer(), other] });
+  f.state.preview = handoffPreview(); await f.refresh();
+  f.run(`fdmPrinterUi.reviews.set("other-printer", {data:${JSON.stringify(handoffPreview({ printerId: 'other-printer', cycleId: 'other-cycle' }))},recipeId:"recipe-1",stale:false});`);
+  let finish;
+  f.state.postHandler = (_call, response) => new Promise(resolve => { finish = () => resolve(response({ success: true,
+    requestId: 'sending', dispatchMode: 'printer_screen' })); });
+  const pending = f.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
+  const sending = f.run('fdmRenderSendNext(fdmPrinterUi.printers[0])');
+  assert.match(sending, /fdm-send-progress__spinner/);
+  assert.match(sending, /role="status"|aria-live="polite"/);
+  const progress = sending.match(/<progress\b[^>]*>/)?.[0];
+  assert.ok(progress, 'file sending has a visible progress indicator');
+  assert.doesNotMatch(progress, /\bvalue\s*=/, 'file transfer must not invent a completion percentage');
+  assert.doesNotMatch(sending, /data-fdm-send-next=|data-fdm-review-field=|data-fdm-review-recipe=|data-fdm-review-open=/);
+  assert.match(f.run('fdmRenderSendNext(fdmPrinterUi.printers[1])'), /data-fdm-send-next="other-printer"/);
+  await f.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
+  assert.equal(f.calls.filter(call => call.method === 'POST').length, 1);
+  finish(); await pending;
+});
+
+test('file loading follows queued and claimed work until the uploaded file is ready, without resending', async () => {
+  const f = fixture({ dispatchFlow: 'printer_screen', reviewReady: false });
+  f.state.preview = handoffPreview(); await f.refresh();
+  const withRun = state => printer({ status: { state: 'idle', observedAt: timestamp },
+    activeRun: { id: 'file-run', state, recipe: recipe(), ...(state === 'awaiting_start'
+      ? { uploadedFileName: 'airtac-TEST-PART--file-run.gcode.3mf' } : {}) } });
+  f.state.postHandler = (_call, response) => {
+    f.state.data.printers[0] = withRun('queued');
+    return response({ success: true, requestId: 'accepted', printer: f.state.data.printers[0], dispatchMode: 'printer_screen' });
+  };
+  await f.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
+  assert.match(f.element('fdmPrinterCards').innerHTML, /fdm-send-progress__spinner/);
+  assert.match(f.element('fdmPrinterCards').innerHTML, /Waiting|Queued|workshop Mac|controller/i);
+  f.state.data.printers[0] = withRun('claimed'); await f.refresh();
+  assert.match(f.element('fdmPrinterCards').innerHTML, /fdm-send-progress__spinner/);
+  assert.match(f.element('fdmPrinterCards').innerHTML, /Preparing|sending|transferring/i);
+  f.state.data.printers[0] = withRun('awaiting_start'); await f.refresh();
+  assert.match(f.element('fdmPrinterCards').innerHTML, /Ready on printer/);
+  assert.match(f.element('fdmPrinterCards').innerHTML, /READY ON PRINTER/);
+  assert.match(f.element('fdmPrinterCards').innerHTML, /airtac-TEST-PART--file-run\.gcode\.3mf/);
+  assert.doesNotMatch(f.element('fdmPrinterCards').innerHTML, /fdm-send-progress__spinner/);
+  assert.equal(f.calls.filter(call => call.method === 'POST').length, 1);
+});
+
+test('refresh restores server-side file loading without a local receipt or a new send request', async () => {
+  for (const state of ['queued', 'claimed', 'preparing', 'sent']) {
+    const f = fixture({ dispatchFlow: 'printer_screen', reviewReady: false,
+      printers: [printer({ status: { state: 'idle', observedAt: timestamp },
+        activeRun: { id: 'existing-send', state, recipe: recipe() } })] });
+    f.state.preview = handoffPreview(); await f.refresh();
+    assert.match(f.element('fdmPrinterCards').innerHTML, /fdm-send-progress__spinner/, state);
+    assert.ok(f.calls.every(call => call.method === 'GET'), 'restoring loading never resends');
+  }
+});
+
+test('finished, failed and uncertain printer outcomes replace accepted-send loading with actionable status', async () => {
+  for (const state of ['running', 'finished', 'failed', 'unknown']) {
+    const f = fixture({ dispatchFlow: 'printer_screen', reviewReady: false,
+      printers: [printer({ status: { state: state === 'running' ? 'printing' : state, observedAt: timestamp },
+        activeRun: { id: 'file-run', state, error: state === 'failed' ? 'File preparation failed' : null, recipe: recipe() } })] });
+    f.state.preview = handoffPreview(); await f.refresh();
+    f.run('fdmPrinterUi.receipts.set(fdmCycleKey(fdmPrinterUi.printers[0]),{phase:"accepted",sendOnly:true,message:"Waiting for workshop Mac"});fdmRenderPrinters();');
+    const html = f.element('fdmPrinterCards').innerHTML;
+    assert.doesNotMatch(html, /fdm-send-progress__spinner/, state);
+    assert.doesNotMatch(f.run('fdmRenderSendNext(fdmPrinterUi.printers[0])'), /FILE REQUEST ACCEPTED|Waiting for workshop Mac/, state);
+    if (state === 'failed') assert.match(html, /failed|File preparation failed/i);
+    if (state === 'unknown') assert.match(html, /uncertain|Check.*printer/i);
+    assert.ok(f.calls.every(call => call.method === 'GET'));
+  }
+});
+
+test('a failed HTTP handoff stops the spinner and a clear-only request does not pretend to send a file', async () => {
+  const failed = fixture({ dispatchFlow: 'printer_screen', reviewReady: false });
+  failed.state.preview = handoffPreview(); await failed.refresh();
+  failed.state.postHandler = () => { throw new Error('Connection lost'); };
+  await failed.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
+  assert.doesNotMatch(failed.element('fdmPrinterCards').innerHTML, /fdm-send-progress__spinner/);
+  assert.match(failed.element('fdmPrinterCards').innerHTML, /Connection lost|not confirmed|RETRY FILE SEND/i);
+
+  const clearing = fixture({ dispatchFlow: 'printer_screen', reviewReady: false,
+    printers: [printer({ activeRun: { id: 'last-plate', state: 'finished', recipe: recipe() } })] });
+  clearing.state.preview = handoffPreview({ target: null, recipes: [] }); await clearing.refresh();
+  let finish;
+  clearing.state.postHandler = (_call, response) => new Promise(resolve => { finish = () => resolve(response({ success: true,
+    run: null, command: null, printer: printer({ activeRun: null, cycleId: 'cleared-cycle' }) })); });
+  const pending = clearing.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
+  const html = clearing.run('fdmRenderSendNext(fdmPrinterUi.printers[0])');
+  assert.match(html, /fdm-send-progress__spinner/);
+  assert.match(html, /Recording.*plate|Saving.*plate/i);
+  assert.doesNotMatch(html, /Sending.*file|transferring/i);
+  finish(); await pending;
+});
