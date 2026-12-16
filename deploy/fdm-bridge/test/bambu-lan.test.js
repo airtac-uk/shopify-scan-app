@@ -6,7 +6,8 @@ const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { BambuLanPrinter, buildStartCommand, normalizeStatus, selectedTrays, isBlackPlaTray, colourHex, expectedColour, tlsOptions } = require('../bambuLan');
+const { BambuLanPrinter, buildStartCommand, normalizeStatus, selectedTrays, isBlackPlaTray, colourHex, expectedColour,
+  printerFileName, uploadedJobKey, tlsOptions } = require('../bambuLan');
 
 const rawCertificate = Buffer.from('public test certificate');
 const config = extra => ({ model: 'H2S', host: '192.168.1.2', serial: 'TESTSERIAL123', accessCode: 'test-code',
@@ -63,6 +64,55 @@ test('multiple declared filament IDs need full mappings or an explicit single-bl
   const ownFile = `ftp:///airtac-${runId}.gcode.3mf`;
   assert.equal(normalizeStatus(report({ subtask_name: ownFile }), new Date().toISOString(), config()).jobKey, runId);
   assert.equal(normalizeStatus(report({ subtask_name: 'ordinary-usb-print' }), new Date().toISOString(), config()).jobKey, 'ordinary-usb-print');
+});
+
+test('readable uploaded filenames retain a full unique run UUID and match any printer filename field', () => {
+  const runId = '11111111-1111-4111-8111-111111111111';
+  const fileName = printerFileName({ runId, recipe: { sku: 'SIDEWINDER-GLK / prototype' } });
+  assert.equal(fileName, `airtac-SIDEWINDER-GLK-prototype--${runId}.gcode.3mf`);
+  assert.equal(uploadedJobKey(`/sdcard/${fileName}`), runId);
+  assert.equal(uploadedJobKey(fileName.replace('.gcode.3mf', '')), runId);
+  for (const field of ['gcode_file', 'task_name', 'subtask_name']) {
+    const status = normalizeStatus(report({ subtask_name: 'Generic project title', task_name: 'Other title', [field]: fileName }), 'now', config());
+    assert.equal(status.jobKey, runId);
+  }
+  assert.equal(uploadedJobKey('Generic project title'), null);
+  assert.equal(uploadedJobKey(`other-${runId}.gcode.3mf`), null);
+  assert.throws(() => printerFileName({ runId: 'short-id', recipe: { sku: 'PART' } }), { code: 'FDM_SOURCE_CHANGED' });
+});
+
+test('fresh generic or conflicting job identifiers cannot reuse an older cached uploaded UUID', async t => {
+  let now = 100000; t.mock.method(Date, 'now', () => now);
+  const f = connection(); await f.driver.connect();
+  const runId = '11111111-1111-4111-8111-111111111111', fileName = `airtac-PART--${runId}.gcode.3mf`;
+  f.send(report({ gcode_file: fileName, subtask_name: 'Project title' }));
+  now++;
+  const foreign = f.driver.freshStatus(100);
+  f.send({ gcode_state: 'RUNNING', task_name: 'Unrelated USB file', subtask_name: 'Another project' });
+  assert.notEqual((await foreign).jobKey, runId, 'new generic identity cannot inherit an older known filename');
+  const matching = f.driver.freshStatus(100);
+  f.send({ gcode_state: 'RUNNING', gcode_file: `/sdcard/${fileName}`, subtask_name: 'Generic title' });
+  assert.equal((await matching).jobKey, runId);
+  const conflicting = f.driver.freshStatus(100);
+  f.send({ gcode_state: 'RUNNING', gcode_file: fileName,
+    task_name: 'airtac-OTHER--22222222-2222-4222-8222-222222222222.gcode.3mf' });
+  assert.equal((await conflicting).jobKey, null, 'two current run identities require operator checking');
+  now += 30001;
+  const stale = f.driver.freshStatus(100); f.send({ gcode_state: 'RUNNING' });
+  assert.equal((await stale).jobKey, null);
+});
+
+test('touchscreen file handoff checks model, nozzle, source and bed while leaving filament choice to the operator', () => {
+  const f = connection(), command = { clearanceJobKey: 'prior-job', printer: { model: 'H2S' },
+    recipe: { dispatchMode: 'printer_screen', nozzleMm: .4, sourceSha256: 'a'.repeat(64),
+      filamentDefinitions: [{ filamentIndex: 1, material: 'PLA', colourHex: '#FF0000', used: true }],
+      filamentSlots: [{ amsId: 0, slotId: 3 }] } };
+  const status = { state: 'idle', jobKey: 'prior-job', observedAt: new Date().toISOString(), nozzleMm: .4, material: 'PETG' };
+  assert.doesNotThrow(() => f.driver.assertUploadReady(status, command), 'no loaded feed colour or routing is required for file-only handoff');
+  for (const changed of [{ state: 'printing' }, { jobKey: 'another-job' }, { nozzleMm: .6 }, { observedAt: 'invalid' }]) {
+    assert.throws(() => f.driver.assertUploadReady({ ...status, ...changed }, command), { code: 'FDM_UPLOAD_BLOCKED' });
+  }
+  assert.throws(() => f.driver.assertUploadReady(status, { ...command, recipe: { ...command.recipe, sourceSha256: null } }), { code: 'FDM_SOURCE_CHANGED' });
 });
 
 test('only explicitly selected AMS or external spool slots establish known black PLA', () => {

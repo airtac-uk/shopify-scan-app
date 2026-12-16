@@ -1,15 +1,16 @@
 # Local FDM printing bridge
 
-The iPad uses the production app's **FDM printers** page. This Mac maintains an outbound HTTPS connection to the app and a local MQTT/FTPS connection to each Bambu printer. The printers need no public ports and their LAN access codes stay on the Mac.
+The iPad uses the app's **FDM printers** page. This Mac maintains an outbound HTTPS connection to the app and a local MQTT/FTPS connection to each Bambu printer. The printers need no public ports and their LAN access codes stay on the Mac.
 
 ```mermaid
 flowchart LR
-  iPad["iPad · CLEAR & NEXT"] --> App["Render · durable FDM queue"]
+  iPad["iPad · SEND NEXT TO PRINTER"] --> App["Render · durable FDM queue"]
   App --- DB[("SQLite · quantities, bed cycles, commands")]
   Drive["Google Drive · prepared 3MF / sliced plates"] --> App
   Mac["Workshop Mac · local bridge + offline slicer"] -->|"HTTPS · scoped bridge token"| App
-  Mac -->|"MQTT TLS · status / explicit start"| Printers["H2S · H2D · X1C"]
+  Mac -->|"MQTT TLS · status"| Printers["H2S · H2D · X1C"]
   Mac -->|"FTPS · prepared plate"| Printers
+  Operator["Operator · filament mapping + Print"] --> Printers
 ```
 
 ## Setup
@@ -18,20 +19,19 @@ flowchart LR
 2. On one **idle** printer, enable **LAN Only → Developer Mode** on its touchscreen. USB printing remains available. LAN-only mode disables Bambu Handy/cloud access. Do not change mode during a print.
 3. Install Node 20.18 or later and Python 3 on the Mac. Run `npm ci --ignore-scripts` in this directory.
 4. Run `node setup.js --config /absolute/private/path/config.json`. The wizard checks the app bridge, discovers or accepts a printer address, verifies its certificate identity, and asks you to trust its fingerprint. It can use Bambu Studio's saved access code for that exact serial. Credentials are never printed or uploaded.
-5. Choose the actual filament feed and confirm its loaded material/colour. H2D requires explicit physical extruder and filament mappings for every used file filament. No left/right or AMS mapping is guessed.
-6. Start with `node bridge.js /absolute/private/path/config.json`. Setup defaults to status-only operation (`printingEnabled: false`). Confirm live statuses in the app before enabling printing in the local configuration and restarting the bridge.
+5. Configure the fitted nozzle and saved printer profiles. Filament selection and final print confirmation happen on the printer touchscreen. H2D recipes retain the file's explicit physical extruder assignments.
+6. Start with `node bridge.js /absolute/private/path/config.json`. Setup defaults to status-only operation (`printingEnabled: false`, `uploadEnabled: false`). Confirm live statuses, then enable `uploadEnabled` and restart the bridge. Keep `printingEnabled: false` for touchscreen-start operation.
 7. Save a recipe for each catalogue SKU or uploaded prototype job. Select the Drive file, prepared plate, compatible models and **finished units per plate**. Assemblies may have several mesh objects per finished unit; this count is deliberate operator configuration. A file containing several different SKUs needs separate reviewed recipes/plates.
-8. If a tracked plate has finished or failed, clear its bed and use **Clear finished plate** to record its output. A failed print requires the exact recovered-good quantity, including zero. This action never starts another print and also works when the queue is empty.
-9. Open **Review next job** to see the next queued request, its order and variant details. Choose the ordered variant when present and a compatible recipe. Use **Read file filaments** once for each recipe revision; this downloads and inspects the selected Drive file without contacting a printer or running a slicer. The app server needs Python 3 for the bounded archive inspection.
-10. Choose **Entire plate in one colour** or **Preserve the file’s multiple colours**. The first option requires an explicit whole-plate confirmation and one verified physical AMS slot. The second requires a slot for every declared file filament and preserves the model’s separate filament assignments. H2D uses complete per-filament routing with the recipe’s explicit physical extruder mapping.
-11. The iPad suggests slots from the reported material and colour, but leaves every choice unselected. Check the actual spool and slot, then confirm the mapping. Printer touchscreen filament settings remain the source of the reported spool information. Physical AMS/slot display numbers start at 1; protocol IDs stored in recipes start at 0.
-12. Confirm the material and colour, check the physical bed is clear, and tap **CLEAR & NEXT**. The saved review binds the selected request, recipe revision, file digest, variant, filament mappings and quantity to this printer cycle. If these change, review the job again. At most one reviewed plate is started. Finished cards use the existing Complete / Put Away flow.
+8. The dashboard shows the next request and selects its only compatible recipe automatically. If several recipes or variants remain possible, choose the one to send. There is no per-print mode, AMS or confirmation checklist on the iPad.
+9. Press **Send next to printer**. A completed plate can be cleared and its successor sent in one action; a failed plate still requires its recovered-good quantity, including zero. The request reserves the queued units and uploads one prepared file without starting it.
+10. When the dashboard says **Ready on printer**, open the displayed `airtac-SKU--UUID.gcode.3mf` file on the printer touchscreen. Choose its filament mappings, check the bed, and press **Print** there. The transfer does not send a remote start command.
+11. The app waits for telemetry identifying that exact generated filename before recording printing or completion. Uploading alone never counts printed parts. Finished cards use the existing Complete / Put Away flow.
 
-Keep the Mac awake and the bridge running while the queue is used. A disconnected bridge cannot start a printer. A cloud or Mac restart never sends an old command again.
+Keep the Mac awake and the bridge running while the queue is used. A disconnected bridge cannot send a file. A cloud or Mac restart never repeats a transfer or starts an uploaded file.
 
 ## Production and local testing on the same printers
 
-Use one Mac controller for both apps. Production and development keep separate print queues, bridge tokens and command journals; the controller shares one local connection to each physical printer and prevents either app from starting it while the other owns its bed. Use the same public printer ID and model in both apps. Keep LAN credentials, filament routing and the physical `printers` list in the one private Mac configuration.
+Use one Mac controller for both apps. Production and development keep separate print queues, bridge tokens and command journals; the controller shares one local connection to each physical printer and reserves it while either app has a pending file or active print. Use the same public printer ID and model in both apps. Keep LAN credentials, filament routing and the physical `printers` list in the one private Mac configuration.
 
 The existing top-level `appUrl`, `token`, `bridgeId` and `stateDir` remain the **Production** connection. Its journal stays at the current location. To connect a separately running local development app, create a bridge token in that app, register the same printers there, then add this optional `connections` array to the private configuration:
 
@@ -49,11 +49,11 @@ The existing top-level `appUrl`, `token`, `bridgeId` and `stateDir` remain the *
 
 The controller can use the stable loopback URL while a browser or Shopify reaches the local app through ngrok. Each connection requires its own token; never copy the production token into development. HTTPS is required for other hosts. Connection IDs, app origins and journal directories must be distinct. Per-app printer, state-path and printing-setting overrides are rejected.
 
-The development journal is stored under `<stateDir>/apps/development`; production retains `<stateDir>/journal.json`. Keep these files when either app is temporarily unavailable. One unavailable endpoint does not stop the other connection. Run only this shared controller, with its existing process lock, rather than a second bridge process for development. Start with the global `printingEnabled: false` and verify both apps' status displays before any operator-confirmed print test.
+The development journal is stored under `<stateDir>/apps/development`; production retains `<stateDir>/journal.json`. Keep these files when either app is temporarily unavailable. One unavailable endpoint does not stop the other connection. Run only this shared controller, with its existing process lock, rather than a second bridge process for development. Start with global `printingEnabled: false` and `uploadEnabled: false`, then verify both apps' status displays before enabling transfers.
 
 ## Start automatically on this Mac
 
-With the private configuration set to `printingEnabled: false`, preview the per-user LaunchAgent without changing anything:
+With the private configuration set to `printingEnabled: false` and `uploadEnabled: false`, preview the per-user LaunchAgent without changing anything:
 
 ```sh
 node install-service.js --config /absolute/private/path/config.json --printplist
@@ -61,17 +61,16 @@ node install-service.js --config /absolute/private/path/config.json --printplist
 
 When ready, install and start status checks with the explicit `--install` option instead of `--printplist`. The helper writes `~/Library/LaunchAgents/me.airtac.fdm-bridge.plist` using this checkout and Node executable. The configuration must be mode 0600 in a mode 0700 directory; `stateDir` must be inside that directory. Private logs go in its `logs` subdirectory. Stop any manually running bridge first; the helper never removes its journal or lock.
 
-The agent restarts the bridge after login or process exit. Installation refuses enabled printing, so first confirm status-only telemetry in the app. It does not keep the Mac awake; sleep or logout interrupts queue connectivity.
+The agent restarts the bridge after login or process exit. Installation refuses enabled printing or transfers, so first confirm status-only telemetry in the app. Enable transfers afterwards and restart the existing service. It does not keep the Mac awake; sleep or logout interrupts queue connectivity.
 
 ## File preparation and workshop defaults
 
 - Prepared oriented `.3mf` files use trusted local Bambu machine, process and filament profiles. `@workshop-default` resolves to the printer's 0.4 mm machine profile, 0.20 mm Standard process and Bambu PLA Basic filament profile.
-- Overrides apply 0.2 mm layers, four walls, build-plate-only supports and the colour selected for each file filament in the job review. Legacy jobs default to black. H2S uses strong part/overhang cooling while retaining the profile's first-layer fan policy.
+- Overrides apply 0.2 mm layers, four walls and build-plate-only supports. Touchscreen-start preparation preserves the file's individual filament colours and assignments. H2S uses strong part/overhang cooling while retaining the profile's first-layer fan policy.
 - The Mac's normal arrangement distance was 1 mm. The default minimum is therefore **1.25 mm**, configurable as `normalPartSpacingMm * partSpacingMultiplier`. The current CLI has no supported configurable arrangement-gap argument. The adapter checks the prepared layout conservatively using XY bounding boxes; it does not claim to rearrange it. Tight layouts must be adjusted in Bambu Studio. Saved orientations, positions and counts are checked after slicing.
 - Already sliced `.gcode.3mf` files are validated against printer/model/nozzle/material/plate metadata and copied without running a slicer. Their existing process settings remain those saved by the operator; the adapter does not silently reslice them.
-- Job colour is checked against fresh telemetry for every explicitly mapped physical feed before upload and again before starting. Unknown or mismatched colours block dispatch. A sliced file's saved display colour does not override the reviewed physical colour; its G-code stays unchanged.
-- Newly reviewed files are bound to their inspected SHA-256 digest and filament definitions. Changing the file in Drive requires another inspection and review. Multicolour slicing also checks that the saved model and painted filament assignments remain intact.
-- On a single-nozzle H2S/X1C, the setup policy maps declared PLA filament IDs to the one selected, verified black PLA feed. This is recorded locally as `singleBlackFeedForAllFilaments`; disable it to require a complete explicit mapping. H2D always requires complete explicit routing.
+- Filament setup is handled on the printer. Sending a file does not require selecting or confirming loaded AMS slots in the app, and it does not rewrite an already sliced file's colours or G-code.
+- Prepared files are bound to an inspected SHA-256 digest and filament definitions. Changing the file in Drive invalidates its previous inspection. Native slicing also checks that saved positions, orientations and painted filament assignments remain intact. The app server needs Python 3 for bounded archive inspection.
 - Raw STL recipes must first be saved as a reviewed oriented 3MF. STEP/STP files remain manual-preparation downloads.
 
 **Setup leaves native slicing disabled by default** (`slicer.nativeSlicingEnabled: false`). The installed Bambu Studio 02.04.00.70 has the upstream command-line null-plater crash fixed by [#9941](https://github.com/bambulab/BambuStudio/pull/9941). A separate official, checksum/signature-verified **02.09.02.65** copy successfully sliced/exported a real three-part X1C project with the workshop process defaults and preserved geometry. All three models' trusted profiles resolve, but physical printing and H2D routing still need device-specific verification. This Mac's desktop app was not replaced.
@@ -96,9 +95,9 @@ Prototype uploads take priority, then requests already awaited by their orders, 
 
 Queue quantities are reserved across printers. Root parts and sub-SKUs have separate required/printed/reserved counts. A card becomes complete only once every required component is credited. Current sheet `REWORK` flags exclude parts from automatic dispatch, including a final check immediately before starting. Manually managed, unallocated FDM cards retain normal drag controls.
 
-Each operator clearance has a durable cycle and idempotency key. Commands are claimed once by a stable journaled worker identity. The bridge checks fresh local state, nozzle and the reviewed PLA colour before upload and before starting, then validates that the cloud command remains active. It fsyncs a local start intention **before** publishing one non-retained MQTT QoS-0 message with offline queuing disabled. MQTT acknowledgement does not count as proof of printing. Matching job telemetry establishes the run; uncertain acceptance stops further dispatch for that printer until explicitly reconciled.
+Each send has a durable printer cycle and idempotency key. Commands are claimed once by a stable journaled worker identity. The bridge checks fresh idle state, the configured nozzle and file compatibility, then validates that the queued request remains active. It durably records upload intent before transferring the file. The uploaded file holds that printer's shared ownership while waiting for a touchscreen start; restarting the bridge does not release it or resend it. Matching job telemetry establishes printing. An interrupted transfer or unrelated job requires reconciliation rather than an automatic retry.
 
-The bridge stores a private journal and lock under `stateDir`. Never delete the journal to fix a connection problem. A stale lock may be removed only after verifying that its recorded process has stopped. A command in the journal is never resent. Missing/changed certificates, stale status, wrong filament, an external USB print or changed nozzle prevent dispatch. Manual/USB prints are observed but never credited to a queued run merely because the printer finishes.
+The bridge stores a private journal and lock under `stateDir`. Never delete the journal to fix a connection problem. A stale lock may be removed only after verifying that its recorded process has stopped. A command in the journal is never resent. Missing/changed certificates, stale status, an unrelated print or changed nozzle prevent transfers. Manual/USB prints are observed but never credited to a queued run merely because the printer finishes.
 
 ## Example private configuration
 
@@ -111,6 +110,7 @@ Use the wizard to populate actual credentials, identity and routing. Store the f
   "token": "ONE_TIME_SCOPED_TOKEN_FROM_THE_APP",
   "stateDir": "/absolute/private/path/state",
   "printingEnabled": false,
+  "uploadEnabled": false,
   "slicer": {
     "nativeSlicingEnabled": false,
     "executable": "/path/to/verified/offline/BambuStudio",

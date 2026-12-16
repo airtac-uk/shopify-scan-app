@@ -3,6 +3,33 @@ const crypto = require('node:crypto');
 const { EventEmitter } = require('node:events');
 
 const idleStates = new Set(['idle', 'finished', 'failed']);
+const runUuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function uploadedJobKey(value) {
+  const basename = String(value || '').split(/[\\/]/).at(-1);
+  const match = /^airtac-(?:[A-Za-z0-9._-]{1,60}--)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\.gcode\.3mf)?$/i.exec(basename);
+  return match ? match[1].toLowerCase() : null;
+}
+function printerFileName(command) {
+  if (!runUuidPattern.test(command.runId || '')) throw Object.assign(new Error('A full unique run identity is required before sending this file.'), { code: 'FDM_SOURCE_CHANGED' });
+  const recipe = command.recipe || {};
+  const raw = recipe.sku || recipe.title || recipe.sourceFileName?.replace(/(?:\.gcode)?\.3mf$/i, '') || 'PRINT';
+  const slug = String(raw).normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/^[._-]+|[._-]+$/g, '').slice(0, 60) || 'PRINT';
+  return `airtac-${slug}--${command.runId.toLowerCase()}.gcode.3mf`;
+}
+function printerJobKey(report, evidence, now) {
+  const fields = ['gcode_file', 'task_name', 'subtask_name'];
+  if (!evidence) return fields.map(field => uploadedJobKey(report[field])).find(Boolean)
+    || report.subtask_name || report.task_name || report.gcode_file || null;
+  const recent = fields.map(field => ({ value: report[field], proof: evidence.get(field) }))
+    .filter(entry => freshEvidenceAt(entry.proof?.at, now));
+  const newest = Math.max(0, ...recent.map(entry => entry.proof.frame));
+  const current = recent.filter(entry => entry.proof.frame === newest);
+  const own = [...new Set(current.map(entry => uploadedJobKey(entry.value)).filter(Boolean))];
+  if (own.length > 1) return null;
+  if (own.length === 1) return own[0];
+  return current.map(entry => entry.value).find(Boolean) || null;
+}
 function merge(previous, value) {
   const result = { ...previous };
   for (const [key, item] of Object.entries(value || {})) {
@@ -126,12 +153,10 @@ function freshEvidenceAt(timestamp, now) {
 function freshFeedEvidence(evidence, now) {
   return ['materialAt', 'colourAt'].every(field => freshEvidenceAt(evidence?.[field], now));
 }
-function normalizeStatus(report, observedAt, config, evidenceAt, now = Date.now()) {
+function normalizeStatus(report, observedAt, config, evidenceAt, now = Date.now(), jobEvidenceAt) {
   const state = { IDLE: 'idle', FINISH: 'finished', FAILED: 'failed', RUNNING: 'printing', PREPARE: 'printing',
     PAUSE: 'paused', SLICING: 'printing' }[report.gcode_state] || 'offline';
-  const rawJobKey = report.subtask_name || report.task_name || report.gcode_file || null;
-  const ownFilename = /^(?:ftp:\/\/\/)?airtac-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.gcode\.3mf$/i.exec(rawJobKey || '');
-  const jobKey = ownFilename ? ownFilename[1] : rawJobKey;
+  const jobKey = printerJobKey(report, jobEvidenceAt, now);
   const status = { state, jobKey, observedAt, progress: Number(report.mc_percent) || 0,
     remainingSeconds: Math.max(0, Number(report.mc_remaining_time) || 0) * 60 };
   const observedNozzles = report.device?.nozzle?.info || [];
@@ -192,7 +217,8 @@ function buildStartCommand({ printer, recipe, runId, platePath, remoteName, fila
 class BambuLanPrinter extends EventEmitter {
   constructor(config, { mqtt, ftp } = {}) {
     super(); this.config = config; this.mqtt = mqtt; this.ftp = ftp; this.report = {}; this.lastStateAt = 0;
-    this.nozzleAt = 0; this.filamentAt = 0; this.feedEvidenceAt = new Map(); this.stateSequence = 0;
+    this.nozzleAt = 0; this.filamentAt = 0; this.feedEvidenceAt = new Map(); this.jobEvidenceAt = new Map();
+    this.stateSequence = 0; this.reportSequence = 0;
   }
   async connect() {
     const mqtt = this.mqtt || require('mqtt');
@@ -202,8 +228,8 @@ class BambuLanPrinter extends EventEmitter {
       ...tlsOptions(config), username: 'bblp', password: config.accessCode,
       reconnectPeriod: 5000, connectTimeout: 10000, clean: true, queueQoSZero: false });
     this.client.on('error', () => this.emit('offline'));
-    this.client.on('close', () => { this.lastStateAt = 0; this.nozzleAt = 0; this.filamentAt = 0; this.feedEvidenceAt.clear(); this.report = {}; this.emit('offline'); });
-    this.client.on('connect', () => { this.report = {}; this.lastStateAt = 0; this.nozzleAt = 0; this.filamentAt = 0; this.feedEvidenceAt.clear(); this.client.subscribe(`device/${config.serial}/report`, { qos: 0 }, error => {
+    this.client.on('close', () => { this.lastStateAt = 0; this.nozzleAt = 0; this.filamentAt = 0; this.feedEvidenceAt.clear(); this.jobEvidenceAt.clear(); this.report = {}; this.emit('offline'); });
+    this.client.on('connect', () => { this.report = {}; this.lastStateAt = 0; this.nozzleAt = 0; this.filamentAt = 0; this.feedEvidenceAt.clear(); this.jobEvidenceAt.clear(); this.client.subscribe(`device/${config.serial}/report`, { qos: 0 }, error => {
       if (!error) this.requestStatus();
     }); });
     this.client.on('message', (topic, bytes) => {
@@ -212,6 +238,10 @@ class BambuLanPrinter extends EventEmitter {
       let message;
       try { message = JSON.parse(bytes); } catch (_) { return; }
       if (!message.print) return;
+      const frame = ++this.reportSequence;
+      for (const field of ['gcode_file', 'task_name', 'subtask_name']) if (Object.hasOwn(message.print, field)) {
+        this.jobEvidenceAt.set(field, { frame, at: Date.now() });
+      }
       this.report = merge(this.report, message.print);
       if (Object.hasOwn(message.print, 'gcode_state')) { this.lastStateAt = Date.now(); this.stateSequence++; }
       if (Object.hasOwn(message.print, 'nozzle_diameter') || message.print.device?.nozzle?.info) this.nozzleAt = Date.now();
@@ -231,7 +261,7 @@ class BambuLanPrinter extends EventEmitter {
       const done = () => {
         if (this.stateSequence <= since) return;
         clearTimeout(timer); this.off('report', done);
-        const status = normalizeStatus(this.report, new Date(this.lastStateAt).toISOString(), this.config, this.feedEvidenceAt);
+        const status = normalizeStatus(this.report, new Date(this.lastStateAt).toISOString(), this.config, this.feedEvidenceAt, Date.now(), this.jobEvidenceAt);
         if (Date.now() - this.nozzleAt > 30000) delete status.nozzleMm;
         resolve(status);
       };
@@ -282,6 +312,30 @@ class BambuLanPrinter extends EventEmitter {
       }
     }
   }
+  assertUploadReady(status, command) {
+    const age = Date.now() - Date.parse(status.observedAt);
+    if (!idleStates.has(status.state) || !Number.isFinite(age) || age < 0 || age > 10000) {
+      throw Object.assign(new Error('Check the printer is freshly idle before sending the next file.'), { code: 'FDM_UPLOAD_BLOCKED' });
+    }
+    if ((status.jobKey || null) !== (command.clearanceJobKey || null)) {
+      throw Object.assign(new Error('Another print has used this printer since bed clearance.'), { code: 'FDM_UPLOAD_BLOCKED' });
+    }
+    const recipe = command.recipe || {}, models = recipe.compatibleModels || [recipe.model || command.printer?.model];
+    if (!models.includes(this.config.model) || status.nozzleMm !== Number(recipe.nozzleMm)) {
+      throw Object.assign(new Error('Verify this file matches the printer model and fitted nozzle.'), { code: 'FDM_UPLOAD_BLOCKED' });
+    }
+    if (!/^[a-f0-9]{64}$/i.test(recipe.sourceSha256 || '') || !Array.isArray(recipe.filamentDefinitions) || !recipe.filamentDefinitions.length) {
+      throw Object.assign(new Error('Read this source file before sending it to the printer.'), { code: 'FDM_SOURCE_CHANGED' });
+    }
+    if (this.config.model === 'H2D') {
+      const mapping = recipe.extruderMapping || recipe.filamentDefinitions.map(entry => entry.extruder);
+      const nozzles = this.report.device?.nozzle?.info || [];
+      if (mapping.length !== recipe.filamentDefinitions.length || mapping.some(id => ![0, 1].includes(id)
+        || Number(nozzles.find(nozzle => Number(nozzle.id) === id)?.diameter) !== Number(recipe.nozzleMm))) {
+        throw Object.assign(new Error('Verify the file’s saved H2D extruders and their fitted nozzles before sending it.'), { code: 'FDM_UPLOAD_BLOCKED' });
+      }
+    }
+  }
   async start(payload) {
     if (this.config.developerModeConfirmed !== true || !this.client?.connected) throw new Error('Confirm Developer Mode locally before printing.');
     // QoS zero, no offline queue and no retries: an uncertain send is reconciled.
@@ -290,4 +344,5 @@ class BambuLanPrinter extends EventEmitter {
   }
   close() { this.client?.end(true); }
 }
-module.exports = { BambuLanPrinter, buildStartCommand, normalizeStatus, selectedTrays, isBlackPlaTray, colourHex, expectedColour, tlsOptions, merge };
+module.exports = { BambuLanPrinter, buildStartCommand, normalizeStatus, selectedTrays, isBlackPlaTray, colourHex, expectedColour,
+  printerFileName, uploadedJobKey, tlsOptions, merge };

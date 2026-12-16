@@ -26,7 +26,7 @@ const preview = (overrides = {}) => ({ printerId: 'test-h2s', cycleId: 'test-cyc
   target: { queueItemId: 17, componentKey: 'root', sku: 'TEST-PART', title: 'Test part', remaining: 10, requestSources: [] },
   recipes: [reviewRecipe()], filamentFeeds: [feed()], colours: [{ name: 'Black', hex: '#000000' }], printerBlockReason: null, canClearOnly: false, ...overrides });
 
-function fixture({ mode = 'dashboard', storage = new Map(), printers = [printer()], reviewReady = true } = {}) {
+function fixture({ mode = 'dashboard', storage = new Map(), printers = [printer()], reviewReady = true, dispatchFlow = '' } = {}) {
   const elements = new Map(), documentEvents = new Map(), timers = [], calls = [];
   const models = ['H2S', 'H2D', 'X1C'].map(value => ({ value, checked: false }));
   const state = { data: { success: true, printers: clone(printers), recipes: [], runs: [], unconfiguredItems: [] },
@@ -42,7 +42,7 @@ function fixture({ mode = 'dashboard', storage = new Map(), printers = [printer(
   const response = (body, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => clone(body) });
   class FakeDate extends Date { constructor(value) { super(value === undefined ? timestamp : value); } static now() { return Date.parse(timestamp); } }
   const context = vm.createContext({ console, Date: FakeDate, URL, Map, Set,
-    document: { body: { dataset: { fdmPrintersMode: mode } }, hidden: false, getElementById: element,
+    document: { body: { dataset: { fdmPrintersMode: mode, fdmDispatchFlow: dispatchFlow } }, hidden: false, getElementById: element,
       querySelector: () => null, querySelectorAll: selector => selector === '[name="fdmRecipeModel"]' ? models : [],
       addEventListener: (name, callback) => documentEvents.set(name, callback) },
     window: { confirm: text => { state.prompts.push(text); return state.confirmed; },
@@ -404,7 +404,7 @@ test('not-started reconciliation records zero explicitly and requires current id
   assert.equal(f.calls.filter(call => call.method === 'POST').length, 1);
 });
 
-test('the next request and its full order variants are reviewable before printer setup, without starting or selecting defaults', async () => {
+test('the next request and its full order variants are reviewable before printer setup with the sole recipe defaulted but no print confirmation', async () => {
   const f = fixture({ reviewReady: false, printers: [printer({ enabled: false })] });
   f.state.preview = preview({ printerBlockReason: 'Enable this printer after setup.', target: {
     queueItemId: 17, componentKey: 'root', sku: 'COLOURED-PART', title: 'Coloured part', remaining: 7,
@@ -421,7 +421,7 @@ test('the next request and its full order variants are reviewable before printer
   assert.doesNotMatch(html, /Default Title/);
   assert.match(html, /Red: 2 printed · 0 reserved/); assert.match(html, /Order variants show the full order/);
   assert.match(html, /Choose a recipe…/); assert.match(html, /Choose how to print this file…/);
-  assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").recipeId'), '');
+  assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").recipeId'), 'recipe-1');
   assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").colour'), '');
   assert.ok(f.calls.every(call => call.method === 'GET'));
 });
@@ -654,7 +654,7 @@ test('reading prepared file filaments is explicit, coalesces taps and reloads th
   const first = f.run('fdmInspectReviewRecipe("test-h2s")'); await f.run('fdmInspectReviewRecipe("test-h2s")');
   assert.deepEqual(f.calls.filter(call => call.method === 'POST').map(call => call.url), ['/api/fdm/recipes/recipe-1/inspect']);
   complete(); await first;
-  assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").recipeId'), '');
+  assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").recipeId'), 'recipe-1');
   assert.match(f.element('fdmPrintersStatus').textContent, /File filaments read.*No print was started/);
   assert.doesNotMatch(f.calls.map(call => call.url).join(' '), /clear-next/);
 });
@@ -710,4 +710,130 @@ test('H2D recipe setup can save physical extruders without duplicating current A
   assert.deepEqual(payload.extruderMapping, [1]); assert.equal(payload.filamentSlots, undefined);
   f.run('fdmPrinterUi.routingRows = [{extruder:"1",ams:"0",tray:""}]');
   assert.throws(() => f.run('fdmRecipePayload()'), /Complete every previous AMS and tray default/);
+});
+
+test('sole compatible fitting recipes and sole unfinished variants are chosen automatically, without any print request', async () => {
+  const f = fixture({ reviewReady: false, printers: [printer({ model: 'X1C' })] });
+  const chosen = reviewRecipe({ id: 'x1c-single', compatibleModels: ['X1C'], quantityPerPlate: 1 });
+  f.state.preview = preview({ recipes: [chosen, reviewRecipe({ id: 'h2s-only' })], target: { ...preview().target, remaining: 2,
+    variantChoices: [{ key: 'black', variantTitle: 'Black', required: 2, good: 0, reserved: 0, remaining: 2 }] } });
+  await f.refresh(); await f.run('fdmLoadNextReview("test-h2s")');
+  assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").variantKey'), 'black');
+  assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").recipeId'), 'x1c-single');
+  await f.run('fdmLoadNextReview("test-h2s")');
+  assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").recipeId'), 'x1c-single');
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+});
+
+function handoffPreview(overrides = {}) {
+  const base = preview(overrides);
+  return { ...base, sendNext: { canSend: true, blockReason: null, fingerprint: 'send-fingerprint',
+    recipes: base.recipes, variantChoices: base.target?.variantChoices || [], ...overrides.sendNext } };
+}
+
+test('the compact handoff flow defaults its sole recipe and sends one file request without recipe, colour or bed checkboxes', async () => {
+  const f = fixture({ dispatchFlow: 'printer_screen', reviewReady: false, printers: [printer({ enabled: false })] });
+  f.state.preview = handoffPreview(); await f.refresh();
+  const html = f.element('fdmPrinterCards').innerHTML;
+  assert.match(html, /SEND NEXT TO PRINTER/); assert.match(html, /TEST-PART/); assert.match(html, /Test prepared part/);
+  assert.doesNotMatch(html, /data-fdm-review-field="(?:mode|filamentSlotKey|materialConfirmed|bedClear)"|Confirm recipe and colour/);
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+  let finish;
+  f.state.postHandler = (_call, response) => new Promise(resolve => { finish = () => resolve(response({ success: true,
+    requestId: 'send-1', dispatchMode: 'printer_screen', message: 'File queued. Start it on the printer touchscreen.' })); });
+  const first = f.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
+  await f.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
+  assert.deepEqual(f.calls.filter(call => call.method === 'POST'), [{ url: '/api/fdm/printers/test-h2s/send-next', method: 'POST',
+    body: { expectedCycle: 'test-cycle-1', idempotencyKey: '00000000-0000-4000-8000-000000000001', expectedFingerprint: 'send-fingerprint', recipeId: 'recipe-1' } }]);
+  finish(); await first;
+  assert.match(f.element('fdmPrintersStatus').textContent, /Start it on the printer touchscreen/);
+  assert.doesNotMatch(f.calls.map(call => call.url).join(' '), /clear-next|\/next-review.*POST/);
+});
+
+test('ambiguous handoffs require the relevant variant or recipe selection while sole fitting choices need no extra question', async () => {
+  const f = fixture({ dispatchFlow: 'printer_screen', reviewReady: false });
+  f.state.preview = handoffPreview({ target: { ...preview().target, variantChoices: [
+    { key: 'purple', variantTitle: 'Purple', required: 5, good: 0, reserved: 0, remaining: 5 },
+    { key: 'green', variantTitle: 'Green', required: 5, good: 0, reserved: 0, remaining: 5 },
+  ] } });
+  await f.refresh(); await f.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+  assert.match(f.element('fdmPrinterCards').innerHTML, /Choose a variant…/);
+  f.run('fdmChangeReview("test-h2s","variantKey","purple")');
+  assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").recipeId'), 'recipe-1');
+  await f.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
+  assert.equal(f.calls.find(call => call.method === 'POST').body.variantKey, 'purple');
+  const other = fixture({ dispatchFlow: 'printer_screen', reviewReady: false });
+  other.state.preview = handoffPreview({ recipes: [reviewRecipe(), reviewRecipe({ id: 'recipe-2', quantityPerPlate: 2 })] });
+  await other.refresh(); await other.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
+  assert.ok(other.calls.every(call => call.method === 'GET'));
+  other.run('fdmChangeReview("test-h2s","recipeId","recipe-2")');
+  await other.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
+  assert.equal(other.calls.find(call => call.method === 'POST').body.recipeId, 'recipe-2');
+});
+
+test('an uploaded awaiting-start file is shown as ready for the touchscreen rather than printing', async () => {
+  const f = fixture({ dispatchFlow: 'printer_screen', reviewReady: false, printers: [printer({ status: { state: 'idle', observedAt: timestamp },
+    activeRun: { id: 'uploaded', state: 'awaiting_start', uploadedFileName: 'AT123_TEST-PART_x1.3mf', recipe: recipe() } })] });
+  f.state.preview = handoffPreview({ sendNext: { canSend: false, blockReason: 'The uploaded file is waiting on the printer.' } });
+  await f.refresh();
+  const html = f.element('fdmPrinterCards').innerHTML;
+  assert.match(html, /Ready on printer/); assert.match(html, /Choose filament and press Print on the printer touchscreen/);
+  assert.match(html, /AT123_TEST-PART_x1.3mf/); assert.doesNotMatch(html, /print progress|Printing started/);
+  await f.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")'); assert.ok(f.calls.every(call => call.method === 'GET'));
+});
+
+test('file-send timeouts retain the exact request through reload while definite rejected sends can be reloaded safely', async () => {
+  const first = fixture({ dispatchFlow: 'printer_screen', reviewReady: false }); first.state.preview = handoffPreview(); await first.refresh();
+  first.state.postHandler = () => { throw new Error('Connection lost'); };
+  await first.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
+  const original = first.calls.find(call => call.method === 'POST').body;
+  const retry = fixture({ dispatchFlow: 'printer_screen', reviewReady: false, storage: first.storage }); retry.state.preview = handoffPreview();
+  retry.run('fdmReadReceipts()'); await retry.refresh(); assert.ok(retry.calls.every(call => call.method === 'GET'));
+  await retry.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
+  assert.deepEqual(retry.calls.find(call => call.method === 'POST').body, original);
+  const rejected = fixture({ dispatchFlow: 'printer_screen', reviewReady: false }); rejected.state.preview = handoffPreview(); await rejected.refresh();
+  rejected.state.postHandler = (_call, response) => response({ success: false, code: 'FDM_SEND_RECIPE', error: 'The recipe changed.' }, 409);
+  await rejected.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
+  assert.equal(rejected.run('fdmPrinterUi.receipts.size'), 0);
+  rejected.state.postHandler = null; await rejected.run('fdmLoadNextReview("test-h2s")');
+  await rejected.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
+  const requests = rejected.calls.filter(call => call.method === 'POST');
+  assert.notEqual(requests[0].body.idempotencyKey, requests[1].body.idempotencyKey);
+});
+
+test('failed finished files need an explicit recovered quantity but never a filament or bed checkbox in handoff mode', async () => {
+  const f = fixture({ dispatchFlow: 'printer_screen', reviewReady: false, printers: [printer({ status: { state: 'failed', observedAt: timestamp },
+    activeRun: { id: 'failed', state: 'failed', quantity: 5, recipe: recipe() } })] });
+  f.state.preview = handoffPreview(); await f.refresh();
+  assert.match(f.element('fdmPrinterCards').innerHTML, /CLEAR & SEND NEXT/);
+  await f.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")'); assert.ok(f.calls.every(call => call.method === 'GET'));
+  f.run('fdmPrinterUi.goodQuantities.set(fdmCycleKey(fdmPrinterUi.printers[0]),"0")');
+  await f.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
+  assert.equal(f.calls.find(call => call.method === 'POST').body.goodQuantity, 0);
+  assert.equal(f.calls.find(call => call.method === 'POST').body.bedClear, undefined);
+});
+
+test('the final finished or failed plate clears through send-next with no next target or recipe', async () => {
+  for (const state of ['finished', 'failed']) {
+    const f = fixture({ dispatchFlow: 'printer_screen', reviewReady: false, printers: [printer({ status: { state, observedAt: timestamp },
+      activeRun: { id: 'last-plate', state, quantity: 5, recipe: recipe() } })] });
+    f.state.preview = handoffPreview({ target: null, recipes: [] });
+    await f.refresh();
+    const html = f.element('fdmPrinterCards').innerHTML;
+    assert.match(html, /CLEAR FINISHED PLATE/);
+    assert.doesNotMatch(html, /data-fdm-review-field="(?:bedClear|materialConfirmed|filamentSlotKey)"|data-fdm-clear-finished/);
+    if (state === 'failed') f.run('fdmPrinterUi.goodQuantities.set(fdmCycleKey(fdmPrinterUi.printers[0]),"0")');
+    f.state.postHandler = (_call, response) => response({ success: true, run: null, command: null, dispatchMode: 'printer_screen',
+      message: 'Previous plate cleared. No next prepared file is waiting.', printer: printer({ activeRun: null, cycleId: 'cleared-cycle' }) });
+    await f.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
+    const post = f.calls.find(call => call.method === 'POST');
+    assert.equal(post.url, '/api/fdm/printers/test-h2s/send-next');
+    assert.equal(post.body.expectedCycle, 'test-cycle-1'); assert.equal(post.body.expectedFingerprint, 'send-fingerprint');
+    assert.equal(post.body.recipeId, undefined); assert.equal(post.body.variantKey, undefined); assert.equal(post.body.bedClear, undefined);
+    assert.equal(post.body.goodQuantity, state === 'failed' ? 0 : undefined);
+    assert.equal(f.calls.filter(call => call.method === 'POST').length, 1);
+    assert.match(f.element('fdmPrintersStatus').textContent, /Previous plate cleared. No next prepared file/);
+    assert.equal(f.run('fdmPrinterUi.printers[0].activeRun'), null);
+  }
 });

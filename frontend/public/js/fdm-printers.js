@@ -11,6 +11,7 @@ const fdmModels = new Set(['H2S', 'H2D', 'X1C']);
 const fdmElement = id => document.getElementById(id);
 const fdmEscape = value => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
 const fdmMode = () => document.body?.dataset.fdmPrintersMode || document.querySelector('[data-fdm-printers-mode]')?.dataset.fdmPrintersMode || 'summary';
+const fdmUploadOnly = () => document.body?.dataset.fdmDispatchFlow === 'printer_screen';
 const fdmCycleKey = printer => JSON.stringify([String(printer.id), String(printer.cycleId || '')]);
 
 function fdmSetMessage(id, message, type = 'info') {
@@ -216,6 +217,111 @@ function fdmSelectedReviewVariant(review) {
   return fdmReviewVariants(review).find(variant => variant.key === review.variantKey);
 }
 
+function fdmApplySoleReviewChoices(review, { variant = true } = {}) {
+  if (!review?.data?.target || review.data.target.variantBlockReason) return;
+  const variants = fdmReviewVariants(review).filter(entry => Number(entry.remaining) > 0);
+  if (variant && variants.length === 1) review.variantKey = variants[0].key;
+  const selected = fdmSelectedReviewVariant(review);
+  if (fdmReviewVariants(review).length && !selected) return;
+  const printer = fdmPrinterUi.printers.find(entry => String(entry.id) === String(review.data.printerId));
+  if (!printer) return;
+  const material = value => String(value || '').trim().toUpperCase().replace(/[ _-]+BASIC$/, '');
+  const capacity = Math.min(Number(review.data.target.remaining), selected ? Number(selected.remaining) : Infinity);
+  const offered = review.data.sendNext?.recipes || review.data.recipes;
+  const recipes = (Array.isArray(offered) ? offered : []).filter(recipe => recipe.enabled !== false
+    && Array.isArray(recipe.compatibleModels) && recipe.compatibleModels.includes(printer.model)
+    && Math.abs(Number(recipe.nozzleMm) - Number(printer.nozzleMm)) < 1e-6 && material(recipe.material) === material(printer.material)
+    && Number.isSafeInteger(Number(recipe.quantityPerPlate)) && Number(recipe.quantityPerPlate) > 0 && Number(recipe.quantityPerPlate) <= capacity);
+  if (recipes.length === 1) review.recipeId = String(recipes[0].id);
+}
+
+function fdmSendControl(printer) {
+  const review = fdmPrinterUi.reviews.get(String(printer.id)), receipt = fdmPrinterUi.receipts.get(fdmCycleKey(printer));
+  const label = ['finished', 'failed'].includes(printer.activeRun?.state) ? 'CLEAR & SEND NEXT' : 'SEND NEXT TO PRINTER';
+  if (fdmPrinterUi.busyPrinters.has(String(printer.id)) || receipt?.phase === 'pending') return { enabled: false, label: receipt?.clearOnly ? 'RECORDING FINISHED PLATE…' : 'SENDING FILE…', reason: 'Sending this request once.' };
+  if (receipt?.phase === 'accepted') return { enabled: false, label: receipt.clearOnly ? 'PLATE RECORDED' : 'FILE REQUEST ACCEPTED', reason: receipt.message || 'Waiting for the workshop controller.' };
+  if (fdmPrinterUi.error || review?.error) return { enabled: false, label, reason: review?.error || 'Refresh the printer connection before sending.' };
+  if (!review?.data) return { enabled: false, label: 'LOADING NEXT REQUEST…', reason: 'Reading this queue’s next request.' };
+  if (review.stale) return { enabled: false, label, reason: 'The next request changed. Reload it before sending.' };
+  if (!review.data.sendNext?.canSend) return { enabled: false, label, reason: review.data.sendNext?.blockReason || 'No eligible file is ready to send.' };
+  if (!review.data.target && ['finished', 'failed'].includes(printer.activeRun?.state)) {
+    return { enabled: !receipt || receipt.sendOnly === true, label: receipt ? 'RETRY PLATE CLEARANCE' : 'CLEAR FINISHED PLATE',
+      reason: 'Record the finished plate only. There is no next queued file to send.' };
+  }
+  const variants = fdmReviewVariants(review);
+  if (variants.length && !fdmSelectedReviewVariant(review)) return { enabled: false, label, reason: 'Choose which ordered variant to send.' };
+  if (!fdmSelectedReviewRecipe(review)) return { enabled: false, label, reason: 'Choose a compatible recipe for this request.' };
+  if (receipt && !receipt.sendOnly) return { enabled: false, label, reason: 'Check the earlier printer request before sending another file.' };
+  return { enabled: true, label: receipt ? 'RETRY FILE SEND' : label,
+    reason: 'The file will be sent only. Choose the filament and press Print on the printer touchscreen.' };
+}
+
+function fdmRenderSendNext(printer, partial = '') {
+  const id = String(printer.id), review = fdmPrinterUi.reviews.get(id), control = fdmSendControl(printer);
+  const data = review?.data, target = data?.target, recipe = fdmSelectedReviewRecipe(review), variant = fdmSelectedReviewVariant(review);
+  const recipes = Array.isArray(data?.sendNext?.recipes) ? data.sendNext.recipes : data?.recipes || [], variants = fdmReviewVariants(review);
+  const run = printer.activeRun, waiting = run?.state === 'awaiting_start';
+  const fileName = run?.uploadedFileName || run?.remoteFileName || run?.fileName || run?.sourceFileName || run?.recipe?.sourceFileName;
+  const sources = Array.isArray(target?.requestSources) ? target.requestSources : [];
+  return `<section class="fdm-send-next" aria-label="Next file request">
+    ${waiting ? `<div class="fdm-send-next__ready"><strong>Ready on printer</strong><p>Choose filament and press Print on the printer touchscreen.</p>${fileName ? `<p class="fdm-send-next__filename">${fdmEscape(fileName)}</p>` : ''}</div>`
+      : ['queued', 'claimed', 'preparing', 'sent'].includes(run?.state) ? '<p class="fdm-next-review__suggestion">Preparing and sending the file. The printer will wait for you to start it.</p>' : ''}
+    ${target ? `<h3>${fdmEscape(target.sku || target.title || 'Uploaded part')}${variant ? ` · ${fdmEscape(variant.variantTitle || variant.sourceSku || 'Selected variant')}` : ''}</h3><p>${fdmEscape(target.remaining)} still needed${recipe ? ` · ${fdmEscape(recipe.quantityPerPlate)} in this file` : ''}</p>${sources.length ? `<p class="fdm-send-next__source">${sources.map(source => `${fdmEscape(source.orderNumber || source.orderId || 'Order')} · ${source.type === 'awaiting' ? 'Awaiting parts' : 'Unpicked order'}`).join(' · ')}</p>` : ''}` : data ? `<p>No next queued request is available.${['finished', 'failed'].includes(run?.state) ? ' Record the finished plate below.' : ''}</p>` : '<p>Loading the next queue request…</p>'}
+    ${variants.filter(entry => Number(entry.remaining) > 0).length > 1 ? `<label>Ordered variant<select data-fdm-review-field="variantKey" data-fdm-review-printer="${fdmEscape(id)}"><option value="">Choose a variant…</option>${variants.map(entry => `<option value="${fdmEscape(entry.key)}" ${entry.key === review.variantKey ? 'selected' : ''} ${Number(entry.remaining) < 1 ? 'disabled' : ''}>${fdmEscape(entry.variantTitle || entry.sourceSku || 'Variant')} · ${fdmEscape(entry.remaining)} remaining</option>`).join('')}</select></label>` : ''}
+    ${recipes.length > 1 ? `<label>Recipe<select data-fdm-review-field="recipeId" data-fdm-review-printer="${fdmEscape(id)}"><option value="">Choose a recipe…</option>${recipes.map(entry => `<option value="${fdmEscape(entry.id)}" ${String(entry.id) === String(review.recipeId) ? 'selected' : ''}>${fdmEscape(entry.title || entry.sku)} · ${fdmEscape(entry.quantityPerPlate)} per file</option>`).join('')}</select></label>` : recipe ? `<p class="fdm-send-next__recipe">${fdmEscape(recipe.title || recipe.sku)} · ${fdmEscape(recipe.sourceFileName || 'Prepared file')} · ${fdmEscape(recipe.quantityPerPlate)} per file</p>` : ''}
+    ${target ? `<button type="button" class="fdm-send-next__setup" data-fdm-review-recipe="${fdmEscape(id)}">${recipe ? 'Change recipe setup' : 'Set up recipe'}</button>` : ''}
+    ${partial}<button type="button" class="fdm-send-next__primary" data-fdm-send-next="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}" ${control.enabled ? '' : 'disabled'}>${control.label}</button><p class="fdm-printer-block">${fdmEscape(control.reason)}</p>
+    <button type="button" class="fdm-send-next__reload" data-fdm-review-open="${fdmEscape(id)}" ${fdmPrinterUi.reviewLoads.has(id) ? 'disabled' : ''}>Reload next request</button>
+  </section>`;
+}
+
+async function fdmSendNextToPrinter(printerId, expectedCycle) {
+  const id = String(printerId), printer = fdmPrinterUi.printers.find(entry => String(entry.id) === id);
+  if (!fdmUploadOnly() || fdmMode() !== 'dashboard' || !printer || String(printer.cycleId) !== String(expectedCycle) || !fdmSendControl(printer).enabled) return;
+  const key = fdmCycleKey(printer), review = fdmPrinterUi.reviews.get(id);
+  let receipt = fdmPrinterUi.receipts.get(key);
+  if (!receipt) {
+    let goodQuantity;
+    if (printer.activeRun?.state === 'failed') {
+      const raw = String(fdmGoodQuantityValue(printer)).trim(); goodQuantity = Number(raw);
+      const planned = Number(printer.activeRun?.quantity ?? printer.activeRun?.recipe?.quantityPerPlate);
+      if (!/^\d+$/.test(raw) || !Number.isSafeInteger(goodQuantity) || goodQuantity < 0 || goodQuantity > planned) {
+        fdmSetMessage('fdmPrintersStatus', 'Enter the good parts recovered from the failed file, including zero.', 'error'); return;
+      }
+    }
+    if (typeof window.crypto?.randomUUID !== 'function') return;
+    receipt = { printerId: id, cycleId: String(printer.cycleId), idempotencyKey: window.crypto.randomUUID(), phase: 'pending', sendOnly: true,
+      clearOnly: !review.data.target,
+      expectedFingerprint: review.data.sendNext?.fingerprint || review.data.fingerprint,
+      ...(fdmSelectedReviewRecipe(review)?.id ? { recipeId: String(fdmSelectedReviewRecipe(review).id) } : {}), ...(review.variantKey ? { variantKey: review.variantKey } : {}),
+      ...(goodQuantity != null ? { goodQuantity } : {}) };
+    fdmPrinterUi.receipts.set(key, receipt);
+  }
+  receipt.phase = 'pending';
+  if (!fdmSaveReceipts()) { receipt.phase = 'retry'; fdmSetMessage('fdmPrintersStatus', 'The request receipt could not be saved. No file was sent.', 'error'); return; }
+  fdmPrinterUi.busyPrinters.add(id); fdmRenderPrinters();
+  try {
+    const result = await fdmReadResponse(await fetch(`/api/fdm/printers/${encodeURIComponent(id)}/send-next`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ expectedCycle: receipt.cycleId, idempotencyKey: receipt.idempotencyKey,
+        expectedFingerprint: receipt.expectedFingerprint, recipeId: receipt.recipeId,
+        ...(receipt.variantKey ? { variantKey: receipt.variantKey } : {}), ...(receipt.goodQuantity != null ? { goodQuantity: receipt.goodQuantity } : {}) }),
+    }));
+    receipt.phase = 'accepted'; receipt.requestId = result.requestId || null;
+    receipt.message = result.message || 'File queued for sending. Choose filament and start it on the printer touchscreen.';
+    if (result.printer) fdmPrinterUi.printers = fdmPrinterUi.printers.map(entry => String(entry.id) === id ? result.printer : entry);
+    fdmSetMessage('fdmPrintersStatus', receipt.message, 'success');
+  } catch (error) {
+    if (Number(error.status) >= 400 && Number(error.status) < 500 && !error.data?.requestId && !error.data?.command) {
+      fdmPrinterUi.receipts.delete(key); review.stale = true; review.error = `${error.message} Reload the next request.`;
+    } else {
+      receipt.phase = error.data?.requestId || error.data?.command ? 'accepted' : Number(error.status) >= 400 && Number(error.status) < 500 ? 'retry' : 'uncertain';
+      receipt.message = `File send was not confirmed: ${error.message} An explicit retry keeps the same request.`;
+    }
+    fdmSetMessage('fdmPrintersStatus', error.message, 'error');
+  } finally { fdmSaveReceipts(); fdmPrinterUi.busyPrinters.delete(id); fdmRenderPrinters(); }
+}
+
 function fdmReviewCanSave(review) {
   const recipe = fdmSelectedReviewRecipe(review), target = review?.data?.target;
   const variant = fdmSelectedReviewVariant(review);
@@ -280,21 +386,34 @@ function fdmRenderNextReview(printer) {
     ${review.error ? `<p class="fdm-printers-status" data-type="error" role="status">${fdmEscape(review.error)}</p>` : ''}</section>`;
 }
 
-async function fdmLoadNextReview(printerId) {
+async function fdmLoadNextReview(printerId, { preserve = false, background = false } = {}) {
   const id = String(printerId);
   if (fdmMode() !== 'dashboard' || fdmPrinterUi.reviewLoads.has(id) || fdmPrinterUi.reviewSaves.has(id)) return;
-  fdmPrinterUi.reviewLoads.add(id); fdmRenderPrinters();
+  fdmPrinterUi.reviewLoads.add(id); fdmRenderPrinters({ background });
   try {
     const result = await fdmReadResponse(await fetch(`/api/fdm/printers/${encodeURIComponent(id)}/next-review`, {
       headers: { Accept: 'application/json' }, cache: 'no-store',
     }));
     if (!result.review || String(result.review.printerId) !== id) throw new Error('The next request review was incomplete.');
-    fdmPrinterUi.reviews.set(id, { data: result.review, variantKey: '', recipeId: '', mode: '', filamentRouting: {}, filamentSlotKey: '', colour: '', colourHex: '',
+    const previous = fdmPrinterUi.reviews.get(id);
+    const oldFingerprint = previous?.data?.sendNext?.fingerprint || previous?.data?.fingerprint;
+    const newFingerprint = result.review.sendNext?.fingerprint || result.review.fingerprint;
+    if (preserve && previous?.data && oldFingerprint === newFingerprint) {
+      previous.data = result.review; previous.error = '';
+      return;
+    }
+    const editing = document.activeElement;
+    if (preserve && previous?.data && (previous.stale || editing?.dataset?.fdmReviewField && String(editing.dataset.fdmReviewPrinter) === id)) {
+      previous.stale = true; previous.error = 'The next request changed. Reload it before sending.'; return;
+    }
+    const review = { data: result.review, variantKey: '', recipeId: '', mode: '', filamentRouting: {}, filamentSlotKey: '', colour: '', colourHex: '',
       filamentSlotVerified: false, singleColourPlateConfirmed: false, materialConfirmed: false,
-      bedClear: false, reviewId: null, stale: false, error: '' });
+      bedClear: false, reviewId: null, stale: false, error: '' };
+    fdmApplySoleReviewChoices(review);
+    fdmPrinterUi.reviews.set(id, review);
   } catch (error) {
     fdmPrinterUi.reviews.set(id, { error: error.message, bedClear: false });
-  } finally { fdmPrinterUi.reviewLoads.delete(id); fdmRenderPrinters(); }
+  } finally { fdmPrinterUi.reviewLoads.delete(id); fdmRenderPrinters({ background }); }
 }
 
 function fdmChangeReview(printerId, field, value) {
@@ -319,6 +438,7 @@ function fdmChangeReview(printerId, field, value) {
     if (routeIndex || ['variantKey', 'recipeId', 'mode', 'filamentSlotKey'].includes(field)) {
       review.materialConfirmed = false; review.filamentSlotVerified = false; review.singleColourPlateConfirmed = false;
     }
+    if (field === 'variantKey') fdmApplySoleReviewChoices(review, { variant: false });
     review.bedClear = false; review.error = '';
   }
   fdmPrinterUi.reviews.set(id, review); fdmRenderPrinters();
@@ -412,9 +532,9 @@ function fdmRenderPrinters({ background = false } = {}) {
       <div class="fdm-printer-card__head"><h2>${fdmEscape(printer.name || printer.model || 'Printer')}</h2><span class="fdm-printer-state" data-state="${state}">${fdmEscape(state)}</span></div>
       <p class="fdm-printer-model">${fdmEscape(printer.model || 'Model not configured')} · ${Number(printer.nozzleMm) > 0 ? `${fdmEscape(printer.nozzleMm)} mm` : 'Nozzle not set'} · ${fdmEscape(printer.material || 'Material not set')}</p>${dashboard ? `<div><button type="button" class="fdm-printer-settings" data-fdm-printer-settings="${fdmEscape(id)}">Printer settings</button></div>` : ''}
       ${controllerLabel ? `<p class="fdm-printer-model" data-fdm-controller-status>${fdmEscape(controllerLabel)}</p>` : ''}
-      <dl><dt>Current job</dt><dd>${fdmEscape(run ? fdmRunTitle(run) : printer.status?.jobKey || 'No active job')}</dd>${dashboard ? `<dt>Next job</dt><dd>${fdmEscape(next ? fdmRunTitle(next) : 'Next eligible job is selected when you press Clear & Next.')}</dd>` : ''}</dl>
+      <dl><dt>Current job</dt><dd>${fdmEscape(run ? fdmRunTitle(run) : printer.status?.jobKey || 'No active job')}</dd>${dashboard && !fdmUploadOnly() ? `<dt>Next job</dt><dd>${fdmEscape(next ? fdmRunTitle(next) : 'Next eligible job is selected when you press Clear & Next.')}</dd>` : ''}</dl>
       ${state === 'printing' || state === 'paused' ? `<progress class="fdm-printer-progress" max="100" ${hasProgress ? `value="${progress}"` : ''} aria-label="${fdmEscape(printer.name || printer.model)} print progress"></progress><p class="fdm-printer-progress-text">${fdmEscape(progressLabel)}</p>` : ''}
-      ${dashboard ? `${fdmRenderNextReview(printer)}<div class="fdm-printer-action">${partial}${canClearOnly ? `<label class="fdm-next-review__check"><input type="checkbox" data-fdm-review-field="bedClear" data-fdm-review-printer="${fdmEscape(id)}" ${review?.bedClear ? 'checked' : ''} /> I removed the finished parts and checked the bed is clear.</label><button type="button" data-fdm-clear-finished="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}" ${control.enabled && review?.bedClear && (!receipt || receipt.clearOnly) ? '' : 'disabled'}>${receipt?.clearOnly ? 'RETRY CLEAR FINISHED PLATE' : 'Clear finished plate'}</button><p class="fdm-printer-block">Records the parts from this plate. No next print starts.</p>` : ''}<button type="button" data-fdm-clear-next="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}" ${control.enabled && reviewReady ? '' : 'disabled'}>${control.label}</button><p class="fdm-printer-block">${fdmEscape(dispatchReason)}</p><p class="fdm-printer-request" data-type="${receipt?.phase === 'uncertain' || receipt?.phase === 'retry' ? 'error' : 'info'}" role="status">${fdmEscape(receipt?.phase === 'uncertain' || receipt?.phase === 'retry' ? receipt.message || '' : '')}</p></div>${reconcile}` : ''}
+      ${dashboard ? fdmUploadOnly() ? `${fdmRenderSendNext(printer, partial)}${reconcile}` : `${fdmRenderNextReview(printer)}<div class="fdm-printer-action">${partial}${canClearOnly ? `<label class="fdm-next-review__check"><input type="checkbox" data-fdm-review-field="bedClear" data-fdm-review-printer="${fdmEscape(id)}" ${review?.bedClear ? 'checked' : ''} /> I removed the finished parts and checked the bed is clear.</label><button type="button" data-fdm-clear-finished="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}" ${control.enabled && review?.bedClear && (!receipt || receipt.clearOnly) ? '' : 'disabled'}>${receipt?.clearOnly ? 'RETRY CLEAR FINISHED PLATE' : 'Clear finished plate'}</button><p class="fdm-printer-block">Records the parts from this plate. No next print starts.</p>` : ''}<button type="button" data-fdm-clear-next="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}" ${control.enabled && reviewReady ? '' : 'disabled'}>${control.label}</button><p class="fdm-printer-block">${fdmEscape(dispatchReason)}</p><p class="fdm-printer-request" data-type="${receipt?.phase === 'uncertain' || receipt?.phase === 'retry' ? 'error' : 'info'}" role="status">${fdmEscape(receipt?.phase === 'uncertain' || receipt?.phase === 'retry' ? receipt.message || '' : '')}</p></div>${reconcile}` : ''}
     </article>`;
   }).join('');
 }
@@ -474,10 +594,13 @@ async function fdmRefreshPrinters() {
       .map(bridge => `<option value="${fdmEscape(bridge.id)}">${fdmEscape(bridge.name || bridge.id)}</option>`).join('');
     fdmPrinterUi.error = '';
     fdmSetMessage('fdmPrintersUpdated', `Last checked ${new Date().toLocaleTimeString('en-GB')}`);
-    fdmSetMessage('fdmPrintersStatus', fdmMode() === 'dashboard'
+    fdmSetMessage('fdmPrintersStatus', fdmMode() === 'dashboard' && fdmUploadOnly()
+      ? 'Send a prepared file to the printer. Choose its filament and press Print on the printer touchscreen.' : fdmMode() === 'dashboard'
       ? 'Review the next request and choose its recipe and colour. Only the final Clear & Next requests a print.'
       : 'Open the printer dashboard to clear a finished plate and request the next job.');
     fdmRenderRecipes();
+    if (fdmMode() === 'dashboard' && fdmUploadOnly()) await Promise.all(fdmPrinterUi.printers.map(printer =>
+      fdmLoadNextReview(String(printer.id), { preserve: true, background: true })));
   } catch (error) {
     fdmPrinterUi.error = error.message;
     fdmSetMessage('fdmPrintersStatus', `Could not refresh printer status: ${error.message}`, 'error');
@@ -853,6 +976,8 @@ function fdmInitializePrinters() {
   fdmReadReceipts();
   fdmElement('fdmPrintersRefresh')?.addEventListener('click', () => fdmRefreshPrinters());
   fdmElement('fdmPrinterCards').addEventListener('click', event => {
+    const sendNext = event.target.closest('[data-fdm-send-next]');
+    if (sendNext && !sendNext.disabled) { fdmSendNextToPrinter(sendNext.dataset.fdmSendNext, sendNext.dataset.fdmCycle); return; }
     const inspect = event.target.closest('[data-fdm-review-inspect]');
     if (inspect && !inspect.disabled) { fdmInspectReviewRecipe(inspect.dataset.fdmReviewInspect); return; }
     const clearFinished = event.target.closest('[data-fdm-clear-finished]');

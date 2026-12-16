@@ -83,6 +83,14 @@ test('configuration, parent and state privacy failures are rejected without laun
   assert.equal(f.calls.length, 0);
 });
 
+test('status-only installation never enables file transfers', t => {
+  const f = fixture(t, { uploadEnabled: true });
+  assert.throws(() => installService(f.options), /uploadEnabled to false/);
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(fs.readdirSync(f.root), ['config.json']);
+  assert.deepEqual(fs.readdirSync(f.homeDir), []);
+});
+
 test('configuration symlinks and state paths escaping the private root are rejected', t => {
   const f = fixture(t);
   const actual = path.join(f.root, 'actual.json');

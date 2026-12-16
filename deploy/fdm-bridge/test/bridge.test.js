@@ -5,9 +5,9 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { Journal, FdmBridge, cloudClient, privateJson, acquireBridgeLock, createSharedRuntime } = require('../bridge');
+const { Journal, FdmBridge, cloudClient, privateJson, acquireBridgeLock, createSharedRuntime, restoreControllerOwnership } = require('../bridge');
 const { createPrinterController } = require('../controller');
-const { BambuLanPrinter } = require('../bambuLan');
+const { BambuLanPrinter, printerFileName } = require('../bambuLan');
 
 function fixture(t, options = {}) {
   const stateDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fdm-bridge-')));
@@ -32,7 +32,8 @@ function fixture(t, options = {}) {
     },
     async upload(file, name) {
       events.push('upload'); assert.equal(fs.readFileSync(file, 'utf8'), 'verified archive');
-      assert.equal(name, 'airtac-run-one.gcode.3mf'); await options.onUpload?.({ config, driver });
+      assert.equal(name, command.recipe.dispatchMode === 'printer_screen' ? printerFileName(command) : `airtac-${command.runId}.gcode.3mf`);
+      await options.onUpload?.({ config, driver });
     },
     async start(payload) {
       events.push('start'); starts++;
@@ -270,6 +271,92 @@ function useRealColourValidation(f, hex = 'FF0000FF') {
   const existing = f.driver.assertReady.bind(f.driver);
   f.driver.assertReady = (status, command) => { existing(status, command); BambuLanPrinter.prototype.assertReady.call(f.driver, status, command); };
 }
+
+function usePrinterScreenHandoff(f) {
+  f.config.printingEnabled = false; f.config.uploadEnabled = true;
+  f.command.runId = '11111111-1111-4111-8111-111111111111';
+  Object.assign(f.command.recipe, { dispatchMode: 'printer_screen', sku: 'SIDEWINDER-GLK', sourceSha256: 'c'.repeat(64),
+    filamentDefinitions: [{ filamentIndex: 1, material: 'PLA', colourHex: '#FF0000', used: true }] });
+  f.command.run = { id: f.command.runId, state: 'claimed' };
+  f.driver.config.serial = 'SCREEN-PRINTER'; f.driver.config.developerModeConfirmed = false;
+  f.driver.status.material = 'PETG'; delete f.driver.status.colourHex;
+  f.driver.assertReady = () => { throw new Error('File-only handoff must not validate loaded filament routing'); };
+  f.driver.assertUploadReady = (status, command) => {
+    f.events.push('assertUploadReady'); BambuLanPrinter.prototype.assertUploadReady.call(f.driver, status, command);
+  };
+  f.bridge.controller = createPrinterController({ directory: path.join(f.stateDir, 'controller') });
+  const prepare = f.bridge.prepare;
+  f.bridge.prepare = async args => ({ ...await prepare(args), sourceSha256: f.command.recipe.sourceSha256,
+    filamentCount: 1, filamentDefinitions: f.command.recipe.filamentDefinitions });
+  const request = f.cloud.request.bind(f.cloud);
+  f.cloud.request = async (endpoint, body) => {
+    const response = await request(endpoint, body);
+    if (endpoint.endsWith('/result') && body.status === 'uploaded') {
+      f.command.run.state = 'awaiting_start'; f.command.status = 'uploaded'; f.command.fileName = body.fileName;
+    }
+    return response;
+  };
+}
+
+test('printer-screen handoff prepares and uploads once without any automatic print start or loaded-feed check', async t => {
+  const f = fixture(t); usePrinterScreenHandoff(f);
+  const upload = f.driver.upload.bind(f.driver);
+  f.driver.upload = async (...args) => {
+    const saved = JSON.parse(fs.readFileSync(f.journal.file));
+    assert.equal(saved.commands[f.command.id].phase, 'upload_intent');
+    assert.equal(f.bridge.controller.getOwnership({ printerId: f.driver.config.serial }).phase, 'upload_intent');
+    return upload(...args);
+  };
+  await f.bridge.execute(f.command);
+  assert.equal(f.starts, 0); assert.equal(f.prepares, 1);
+  assert.equal(f.journal.value.commands[f.command.id].phase, 'uploaded');
+  assert.equal(f.bridge.controller.getOwnership({ printerId: f.driver.config.serial }).phase, 'uploaded');
+  assert.equal(f.results.at(-1).status, 'uploaded');
+  assert.equal(f.results.at(-1).fileName, `airtac-SIDEWINDER-GLK--${f.command.runId}.gcode.3mf`);
+  const telemetry = f.requests.filter(entry => entry.endpoint.includes('/printers/')).at(-1).body.status;
+  assert.equal(telemetry.uploadEnabled, true); assert.equal(telemetry.dispatchEnabled, false);
+  await f.bridge.execute(f.command);
+  assert.equal(f.events.filter(event => event === 'upload').length, 1); assert.equal(f.starts, 0);
+});
+
+test('uploaded files survive bridge and controller restart without retransferring, starting or releasing ownership', async t => {
+  const commands = [], f = fixture(t, { recoverCommands: commands }); usePrinterScreenHandoff(f);
+  await f.bridge.execute(f.command); commands.push(f.command);
+  const controller = createPrinterController({ directory: path.join(f.stateDir, 'controller') });
+  const restarted = new FdmBridge({ config: f.config, journal: new Journal(f.stateDir), cloud: f.cloud,
+    drivers: f.bridge.drivers, prepare: f.bridge.prepare, inspect: f.bridge.inspect, controller });
+  await restarted.recover(); await restarted.report(f.command.printerId, f.driver);
+  assert.equal(f.starts, 0); assert.equal(f.events.filter(event => event === 'upload').length, 1);
+  assert.equal(controller.getOwnership({ printerId: f.driver.config.serial }).phase, 'uploaded');
+  assert.equal(restarted.journal.value.commands[f.command.id].phase, 'uploaded');
+  assert.ok(f.results.every(result => result.status === 'uploaded'));
+  f.command.run = { id: f.command.runId, state: 'cleared', clearedAt: new Date().toISOString() };
+  await restarted.report(f.command.printerId, f.driver);
+  assert.equal(controller.getOwnership({ printerId: f.driver.config.serial }), null);
+});
+
+test('an uncertain file transfer stays reserved and is never retried after restart', async t => {
+  const commands = [], f = fixture(t, { recoverCommands: commands, onUpload: () => { throw new Error('Transfer acknowledgement lost'); } });
+  usePrinterScreenHandoff(f); await f.bridge.execute(f.command); commands.push(f.command);
+  assert.equal(f.results.at(-1).status, 'unknown'); assert.equal(f.starts, 0);
+  assert.equal(f.bridge.controller.getOwnership({ printerId: f.driver.config.serial }).phase, 'upload_intent');
+  const restarted = new FdmBridge({ config: f.config, journal: new Journal(f.stateDir), cloud: f.cloud,
+    drivers: f.bridge.drivers, controller: f.bridge.controller, log() {} });
+  await restarted.recover();
+  assert.equal(f.events.filter(event => event === 'upload').length, 1); assert.equal(f.starts, 0);
+  assert.equal(f.bridge.controller.getOwnership({ printerId: f.driver.config.serial }).phase, 'upload_intent');
+  assert.equal(f.results.at(-1).status, 'unknown');
+});
+
+test('durable uploaded journals restore shared ownership before an offline app can lose its printer reservation', t => {
+  const f = fixture(t); usePrinterScreenHandoff(f);
+  f.journal.record(f.command, 'uploaded', { fileName: printerFileName(f.command) });
+  restoreControllerOwnership([{ connection: { id: 'production', name: 'Production' }, bridge: f.bridge }],
+    f.bridge.drivers, f.bridge.controller);
+  assert.equal(f.bridge.controller.getOwnership({ printerId: f.driver.config.serial }).phase, 'uploaded');
+  assert.equal(f.bridge.controller.get({ printerId: f.driver.config.serial, appId: 'development' }).controllerAvailable, false);
+  assert.equal(f.starts, 0);
+});
 
 test('a wrong selected feed colour fails before downloading, preparing or uploading a job', async t => {
   const f = fixture(t); useRealColourValidation(f, '000000FF');

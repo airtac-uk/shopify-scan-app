@@ -67,8 +67,10 @@ function createPrinterController({ directory, now = () => new Date(), maxStatusA
       const value = identity(record, true);
       return record?.version === 1 && value.printerId === printerId && record.printerId === printerId
         && safeText(record.label, 'controller label') === record.label
-        && ['preparing', 'start_intent'].includes(record.phase) && validTime(record.acquiredAt) && validTime(record.updatedAt)
-        && (record.phase === 'start_intent' ? validTime(record.startIntentAt) : record.startIntentAt === null);
+        && ['preparing', 'upload_intent', 'uploaded', 'start_intent'].includes(record.phase) && validTime(record.acquiredAt) && validTime(record.updatedAt)
+        && (record.phase === 'start_intent' ? validTime(record.startIntentAt) : record.startIntentAt === null)
+        && (!['upload_intent', 'uploaded'].includes(record.phase) || validTime(record.uploadIntentAt))
+        && (record.phase !== 'uploaded' || validTime(record.uploadedAt));
     } catch (_) { return false; }
   }
   function read(target) {
@@ -143,7 +145,7 @@ function createPrinterController({ directory, now = () => new Date(), maxStatusA
           if (record.appId !== expected.appId || record.commandId !== expected.commandId || record.runId !== expected.runId) {
             throw fail(`This printer is controlled by ${record.label}. Clear its existing run before starting another.`, 'FDM_CONTROLLER_OWNED');
           }
-          if (record.phase !== 'preparing') throw fail('A print start is already recorded for this request. It will not be sent again.', 'FDM_CONTROLLER_START_RECORDED');
+          if (record.phase !== 'preparing') throw fail('This file or print was already handed to the printer. It will not be sent again.', 'FDM_CONTROLLER_START_RECORDED');
           return { ...record, acquired: true, replayed: true, ...status(record, expected.appId) };
         }
         const at = time().toISOString();
@@ -162,6 +164,27 @@ function createPrinterController({ directory, now = () => new Date(), maxStatusA
         const ownership = { ...record, phase: 'start_intent', startIntentAt: at, updatedAt: at };
         write(target, ownership);
         return { ...ownership, ...status(ownership, expected.appId) };
+      });
+    },
+    markUploadIntent(input) {
+      const expected = identity(input, true);
+      return locked(expected.printerId, target => {
+        const record = read(target); requireOwner(record, expected);
+        if (record.phase !== 'preparing') throw fail('This file or print was already handed to the printer. It will not be sent again.', 'FDM_CONTROLLER_START_RECORDED');
+        const at = time().toISOString();
+        const ownership = { ...record, phase: 'upload_intent', uploadIntentAt: at, updatedAt: at };
+        write(target, ownership); return { ...ownership, ...status(ownership, expected.appId) };
+      });
+    },
+    markUploaded(input) {
+      const expected = identity(input, true);
+      return locked(expected.printerId, target => {
+        const record = read(target); requireOwner(record, expected);
+        if (record.phase === 'uploaded') return { ...record, ...status(record, expected.appId) };
+        if (record.phase !== 'upload_intent') throw fail('Record file-transfer intent before handing the file to the printer.', 'FDM_CONTROLLER_INVALID');
+        const at = time().toISOString();
+        const ownership = { ...record, phase: 'uploaded', uploadedAt: at, updatedAt: at };
+        write(target, ownership); return { ...ownership, ...status(ownership, expected.appId) };
       });
     },
     releaseBeforeStart(input) {

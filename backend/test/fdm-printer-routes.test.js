@@ -94,6 +94,117 @@ function fixture(t, { lookahead = null, refreshQueue, inspectRecipe } = {}) {
 const inspectedFile = () => ({ sourceSha256: 'a'.repeat(64), filamentCount: 1,
   filamentDefinitions: [{ filamentIndex: 1, material: 'PLA', colourHex: '#161616', used: true }] });
 
+function failedPreparedPlate(f) {
+  const connection = f.bridge(); f.printer(); const id = f.card(2);
+  const prepared = f.store.saveFdmRecipe({ shop, ...recipe() });
+  f.store.saveFdmRecipeInspection({ shop, recipeId: prepared.id, recipeRevision: prepared.revision,
+    sourceFileUrl: prepared.sourceFileUrl, plateIndex: prepared.plateIndex, ...inspectedFile() });
+  f.report('printer-a', 'idle', { uploadEnabled: true, dispatchEnabled: false });
+  const preview = f.store.getFdmNextJobReview({ shop, printerId: 'printer-a' });
+  f.store.requestFdmSendNext({ shop, printerId: 'printer-a', expectedCycle: preview.cycleId, idempotencyKey: 'first-upload' });
+  const command = f.store.claimFdmCommand({ shop, bridgeId: connection.bridge.id, workerId: 'upload-worker' });
+  f.store.markFdmCommand({ shop, id: command.id, workerId: 'upload-worker', status: 'uploaded', jobKey: command.runId,
+    fileName: `airtac-TEST-A--${command.runId}.gcode.3mf` });
+  f.report('printer-a', 'failed', { uploadEnabled: true, dispatchEnabled: false, jobKey: command.runId });
+  f.store.saveFdmRecipe({ shop, ...recipe({ title: 'Revised prepared plate' }) });
+  return { id, command, preview: f.store.getFdmNextJobReview({ shop, printerId: 'printer-a' }) };
+}
+
+test('Send Next inspects an exact shop-scoped recipe revealed only after clearing a failed plate and retries once', async t => {
+  const reads = []; let f, failed;
+  f = fixture(t, { inspectRecipe: async input => {
+    reads.push(input);
+    assert.equal(f.store.getFdmDashboard({ shop }).printers[0].activeRun.state, 'failed', 'clearance rolls back before the asynchronous inspection');
+    assert.equal(f.store.getFdmProgress({ shop, id: failed.id }).reserved, 2);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM fdm_clearance_requests').get().n, 1);
+    return inspectedFile();
+  } });
+  failed = failedPreparedPlate(f);
+  f.store.saveFdmRecipe({ shop: otherShop, ...recipe({ sourceFileUrl: 'https://drive.google.com/file/d/foreign-prepared-file/view' }) });
+  assert.equal(failed.preview.target, null); assert.equal(failed.preview.sendNext.canSend, true);
+  const body = { expectedCycle: failed.preview.cycleId, expectedFingerprint: failed.preview.sendNext.fingerprint,
+    idempotencyKey: 'retry-failed-upload', goodQuantity: 0 };
+  const params = { id: 'printer-a' }, route = '/api/fdm/printers/:id/send-next';
+  const result = await f.call('POST', route, { params, body });
+  assert.equal(result.status, 200); assert.equal(reads.length, 1);
+  assert.equal(reads[0].recipe.id, 'recipe-a'); assert.equal(reads[0].recipe.revision, 2); assert.equal(reads[0].fileId, fileId);
+  assert.equal(result.data.run.recipe.revision, 2); assert.equal(result.data.run.dispatchMode, 'printer_screen');
+  assert.notEqual(result.data.run.id, failed.command.runId);
+  assert.equal(f.store.getFdmProgress({ shop, id: failed.id }).good, 0);
+  assert.equal(f.store.getFdmProgress({ shop, id: failed.id }).reserved, 2);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM fdm_runs').get().n, 2);
+  const replay = await f.call('POST', route, { params, body });
+  assert.equal(replay.data.replayed, true); assert.equal(replay.data.run.id, result.data.run.id); assert.equal(reads.length, 1);
+});
+
+test('a hidden post-failure request changing during inspection rejects the retry and preserves the failed reservation', async t => {
+  let f, failed;
+  f = fixture(t, { inspectRecipe: async () => {
+    f.db.prepare('UPDATE print_queue_items SET title=? WHERE id=?').run('Changed request context', failed.id);
+    const unchangedPreClear = f.store.getFdmNextJobReview({ shop, printerId: 'printer-a' });
+    assert.equal(unchangedPreClear.target, null);
+    assert.equal(unchangedPreClear.sendNext.fingerprint, failed.preview.sendNext.fingerprint);
+    return inspectedFile();
+  } });
+  failed = failedPreparedPlate(f);
+  const result = await f.call('POST', '/api/fdm/printers/:id/send-next', { params: { id: 'printer-a' }, body: {
+    expectedCycle: failed.preview.cycleId, expectedFingerprint: failed.preview.sendNext.fingerprint,
+    idempotencyKey: 'stale-hidden-request', goodQuantity: 0 } });
+  assert.equal(result.status, 409); assert.equal(result.data.code, 'FDM_SEND_STALE');
+  assert.equal(f.store.getFdmDashboard({ shop }).printers[0].activeRun.state, 'failed');
+  assert.equal(f.store.getFdmProgress({ shop, id: failed.id }).good, 0);
+  assert.equal(f.store.getFdmProgress({ shop, id: failed.id }).reserved, 2);
+  for (const table of ['fdm_runs', 'fdm_commands', 'fdm_clearance_requests']) {
+    assert.equal(f.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n, 1);
+  }
+});
+
+test('Send Next auto-inspects its sole prepared file, queues upload only and replays before blocked-printer preflight', async t => {
+  let reads = 0;
+  const f = fixture(t, { inspectRecipe: async () => { reads++; return inspectedFile(); } });
+  const bridge = f.bridge(); f.printer(); const id = f.card(); f.store.saveFdmRecipe({ shop, ...recipe() });
+  f.report('printer-a', 'idle', { uploadEnabled: true, dispatchEnabled: false, material: undefined, nozzleMm: undefined });
+  const preview = f.store.getFdmNextJobReview({ shop, printerId: 'printer-a' });
+  assert.equal(preview.sendNext.canSend, true);
+  const body = { expectedCycle: preview.cycleId, expectedFingerprint: preview.sendNext.fingerprint, idempotencyKey: 'send-file-only',
+    shop: otherShop, userId: 'Forged' };
+  const route = '/api/fdm/printers/:id/send-next', params = { id: 'printer-a' };
+  assert.equal((await f.call('POST', route, { params, auth: { shop }, body })).status, 401);
+  assert.equal((await f.call('POST', route, { params, headers: { origin: 'https://other.fixture' }, body })).status, 403);
+  const result = await f.call('POST', route, { params, body });
+  assert.equal(result.status, 200); assert.equal(reads, 1); assert.equal(result.data.dispatchMode, 'printer_screen');
+  assert.equal(result.data.run.createdBy, 'Operator A'); assert.equal(result.data.run.recipe.sourceSha256, 'a'.repeat(64));
+  assert.deepEqual(result.data.run.allocations.map(entry => [entry.queueItemId, entry.quantity]), [[id, 2]]);
+  assert.equal(result.data.run.recipe.colourHex, undefined);
+  const replay = await f.call('POST', route, { params, body });
+  assert.equal(replay.status, 200); assert.equal(replay.data.replayed, true); assert.equal(replay.data.run.id, result.data.run.id);
+  assert.equal(reads, 1); assert.equal(f.store.getFdmDashboard({ shop }).runs.length, 1);
+  const command = f.store.claimFdmCommand({ shop, bridgeId: bridge.bridge.id, workerId: 'upload-worker' });
+  const fileName = `airtac-TEST-A--${command.runId}.gcode.3mf`;
+  const ack = await f.call('POST', '/api/fdm/bridge/commands/:id/result', { params: { id: command.id },
+    headers: { authorization: `Bearer ${bridge.token}` }, body: { workerId: 'upload-worker', status: 'uploaded', jobKey: command.runId, fileName } });
+  assert.equal(ack.status, 200); assert.equal(ack.data.command.status, 'uploaded'); assert.equal(ack.data.command.fileName, fileName);
+  assert.equal(f.store.getFdmDashboard({ shop }).printers[0].activeRun.state, 'awaiting_start');
+  assert.equal(f.store.getFdmProgress({ shop, id }).good, 0);
+});
+
+test('changed queue snapshots during automatic file inspection reject sending without creating a command or crediting output', async t => {
+  let f;
+  f = fixture(t, { inspectRecipe: async () => {
+    f.db.prepare('UPDATE print_queue_items SET quantity=quantity+1 WHERE shop=?').run(shop);
+    return inspectedFile();
+  } });
+  f.bridge(); f.printer(); f.card(); f.store.saveFdmRecipe({ shop, ...recipe() });
+  f.report('printer-a', 'idle', { uploadEnabled: true, dispatchEnabled: false });
+  const preview = f.store.getFdmNextJobReview({ shop, printerId: 'printer-a' });
+  const result = await f.call('POST', '/api/fdm/printers/:id/send-next', { params: { id: 'printer-a' }, body: {
+    expectedCycle: preview.cycleId, expectedFingerprint: preview.sendNext.fingerprint, idempotencyKey: 'changed-during-inspection' } });
+  assert.equal(result.status, 409); assert.equal(result.data.code, 'FDM_SEND_STALE');
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM fdm_runs').get().n, 0);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM fdm_commands').get().n, 0);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM fdm_clearance_requests').get().n, 0);
+});
+
 test('recipe inspection requires a same-origin employee and binds trusted recipe/file metadata to the authenticated shop', async t => {
   const calls = [], f = fixture(t, { inspectRecipe: async input => { calls.push(input); return inspectedFile(); } });
   f.store.saveFdmRecipe({ shop, ...recipe() }); f.store.saveFdmRecipe({ shop: otherShop, ...recipe({ id: 'foreign' }) });

@@ -4,7 +4,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { pipeline } = require('node:stream/promises');
 const { Readable, Transform } = require('node:stream');
-const { BambuLanPrinter, buildStartCommand } = require('./bambuLan');
+const { BambuLanPrinter, buildStartCommand, printerFileName } = require('./bambuLan');
 const { prepareFdmFile, inspectFdmArchive } = require('../../backend/fdmSlicer');
 const { resolveConnections } = require('./connections');
 const { createPrinterController } = require('./controller');
@@ -34,7 +34,8 @@ class Journal {
   }
   record(command, phase, extra = {}) {
     this.value.commands[command.id] = { ...this.value.commands[command.id], commandId: command.id,
-      runId: command.runId, printerId: command.printerId, phase, ...extra, updatedAt: new Date().toISOString() };
+      runId: command.runId, printerId: command.printerId, dispatchMode: command.recipe?.dispatchMode || command.dispatchMode || null,
+      phase, ...extra, updatedAt: new Date().toISOString() };
     atomicJson(this.file, this.value);
   }
 }
@@ -101,19 +102,38 @@ class FdmBridge {
     this.preparation = preparation || { tail: Promise.resolve() };
   }
   endpoint(command, suffix = '') { return `/api/fdm/bridge/commands/${encodeURIComponent(command.id)}${suffix}`; }
-  async result(command, status, error) {
+  async result(command, status, error, extra = {}) {
     return this.cloud.request(this.endpoint(command, '/result'), { workerId: this.workerId, status,
-      jobKey: command.runId, error });
+      jobKey: command.runId, error, ...extra });
   }
   async recover() {
     await this.cloud.request('/api/fdm/bridge/restart', { workerId: this.workerId });
     const result = await this.cloud.request(`/api/fdm/bridge/commands?workerId=${encodeURIComponent(this.workerId)}`);
     for (const command of result.commands) {
       if (['running', 'paused'].includes(command.run?.state)) continue;
-      const phase = this.journal.value.commands[command.id]?.phase;
+      const saved = this.journal.value.commands[command.id], phase = saved?.phase;
+      const driver = this.drivers.get(command.printerId);
+      const owner = this.controller && driver ? this.controller.getOwnership({ printerId: driver.config.serial }) : null;
+      const ownUpload = owner?.appId === this.appId && owner.commandId === command.id && owner.runId === command.runId;
+      if (command.recipe?.dispatchMode === 'printer_screen' && (phase === 'uploaded' || command.run?.state === 'awaiting_start'
+        || ownUpload && owner.phase === 'uploaded')) {
+        const fileName = saved?.fileName || command.fileName || command.run?.uploadedFileName || printerFileName(command);
+        if (this.controller && driver && !owner) {
+          const lease = this.controller.acquire({ printerId: driver.config.serial, appId: this.appId, label: this.appName,
+            commandId: command.id, runId: command.runId });
+          this.controller.markUploadIntent(lease); this.controller.markUploaded(lease);
+        }
+        this.journal.record(command, 'uploaded', { fileName });
+        await this.result(command, 'uploaded', undefined, { fileName });
+        continue;
+      }
+      if (command.recipe?.dispatchMode === 'printer_screen' && (phase === 'upload_intent' || ownUpload && owner.phase === 'upload_intent')) {
+        this.journal.record(command, 'unknown');
+        await this.result(command, 'unknown', 'File transfer was interrupted. Check the reserved file on the printer; it will not be sent again.');
+        continue;
+      }
       const state = phase === 'preparing' ? 'failed' : 'unknown';
       this.journal.record(command, state);
-      const driver = this.drivers.get(command.printerId);
       if (state === 'failed' && this.controller && driver) {
         const lease = this.controller.getOwnership({ printerId: driver.config.serial });
         if (lease?.appId === this.appId && lease.commandId === command.id && lease.runId === command.runId && lease.phase === 'preparing') {
@@ -127,6 +147,17 @@ class FdmBridge {
   }
   async report(printerId, driver) {
     const status = await driver.freshStatus();
+    const uploaded = Object.values(this.journal.value.commands).filter(entry => entry.printerId === printerId
+      && entry.dispatchMode === 'printer_screen' && entry.phase === 'uploaded').sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))[0];
+    if (uploaded) {
+      try {
+        const { command } = await this.cloud.request(`/api/fdm/bridge/commands/${encodeURIComponent(uploaded.commandId)}?workerId=${encodeURIComponent(this.workerId)}`);
+        if (command?.id === uploaded.commandId && command.printerId === printerId && command.run?.id === uploaded.runId
+          && ['claimed', 'unknown'].includes(command.run.state)) {
+          await this.result(command, 'uploaded', undefined, { fileName: uploaded.fileName });
+        }
+      } catch (_) { /* A verified local receipt is retried without transferring or starting the file again. */ }
+    }
     if (this.controller) {
       const owner = this.controller.getOwnership({ printerId: driver.config.serial });
       if (owner?.appId === this.appId) {
@@ -141,7 +172,8 @@ class FdmBridge {
     }
     const control = this.controller?.get({ printerId: driver.config.serial, appId: this.appId }) || {};
     await this.cloud.request(`/api/fdm/bridge/printers/${encodeURIComponent(printerId)}/status`, {
-      status: { ...status, ...control, dispatchEnabled: this.config.printingEnabled === true
+      status: { ...status, ...control, uploadEnabled: this.config.uploadEnabled === true && control.controllerAvailable !== false,
+        dispatchEnabled: this.config.printingEnabled === true
         && driver.config.developerModeConfirmed === true && control.controllerAvailable !== false },
     });
     return status;
@@ -170,13 +202,19 @@ class FdmBridge {
   }
   async execute(command) {
     if (this.journal.value.commands[command.id]) {
+      const saved = this.journal.value.commands[command.id];
+      if (command.recipe?.dispatchMode === 'printer_screen' && saved.phase === 'uploaded') {
+        await this.result(command, 'uploaded', undefined, { fileName: saved.fileName }); return;
+      }
       await this.result(command, 'unknown', 'This command already exists in the local journal. It will not be sent again.'); return;
     }
+    const printerScreen = command.recipe?.dispatchMode === 'printer_screen';
     const driver = this.drivers.get(command.printerId);
     this.journal.record(command, 'preparing');
-    let issued = false, lease = null;
+    let issued = false, lease = null, uploadIntent = false, uploaded = false, remoteName = null;
     try {
-      if (!driver || this.config.printingEnabled !== true || driver.config.developerModeConfirmed !== true) throw new Error('Enable and pair this local printer before starting work.');
+      if (!driver || (printerScreen ? this.config.uploadEnabled !== true
+        : this.config.printingEnabled !== true || driver.config.developerModeConfirmed !== true)) throw new Error('Enable and pair this local printer before starting work.');
       if (this.controller) {
         lease = this.controller.acquire({ printerId: driver.config.serial, appId: this.appId, label: this.appName,
           commandId: command.id, runId: command.runId });
@@ -184,8 +222,9 @@ class FdmBridge {
       }
       const owned = (await this.cloud.request(`${this.endpoint(command)}?workerId=${encodeURIComponent(this.workerId)}`)).command;
       if (owned.canStart === false) throw Object.assign(new Error(owned.blockReason || 'The queued print is no longer eligible.'), { code: 'FDM_START_BLOCKED' });
+      if ((owned.recipe?.dispatchMode === 'printer_screen') !== printerScreen) throw Object.assign(new Error('The reviewed file dispatch mode changed.'), { code: 'FDM_START_BLOCKED' });
       const initial = await this.report(command.printerId, driver);
-      driver.assertReady(initial, owned);
+      if (printerScreen) driver.assertUploadReady(initial, owned); else driver.assertReady(initial, owned);
       if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(command.runId)) throw new Error('Invalid print run identity.');
       const directory = path.join(this.config.stateDir, command.runId);
       fs.mkdirSync(directory, { mode: 0o700 });
@@ -200,7 +239,27 @@ class FdmBridge {
       const prepared = await this.preparePlate({ inputPath, directory,
         recipe: command.recipe, printer: { ...owned.printer, ...driver.config, ...initial },
         slicerConfig: { ...this.config.slicer, ...driver.config.slicer } });
-      const remoteName = `airtac-${command.runId}.gcode.3mf`;
+      remoteName = printerScreen ? printerFileName(command) : `airtac-${command.runId}.gcode.3mf`;
+      if (printerScreen) {
+        if (prepared.sourceSha256 !== command.recipe.sourceSha256?.toLowerCase()
+          || prepared.filamentCount !== command.recipe.filamentDefinitions?.length) {
+          throw Object.assign(new Error('The prepared file does not match the inspected source and filament count.'), { code: 'FDM_SOURCE_CHANGED' });
+        }
+        const latest = await this.report(command.printerId, driver);
+        const validation = await this.cloud.request(this.endpoint(command, '/validate'), { workerId: this.workerId });
+        driver.assertUploadReady(latest, validation.command);
+        if (this.config.uploadEnabled !== true) throw Object.assign(new Error('File uploads were disabled during preparation.'), { code: 'FDM_UPLOAD_BLOCKED' });
+        if (lease) this.controller.markUploadIntent(lease);
+        this.journal.record(command, 'upload_intent', { fileName: remoteName, sha256: prepared.sha256, profileFingerprint: prepared.profileFingerprint });
+        uploadIntent = true;
+        await driver.upload(prepared.filePath, remoteName);
+        uploaded = true;
+        if (lease) this.controller.markUploaded(lease);
+        this.journal.record(command, 'uploaded', { fileName: remoteName });
+        await this.result(command, 'uploaded', undefined, { fileName: remoteName });
+        await this.report(command.printerId, driver);
+        return;
+      }
       const payload = buildStartCommand({ printer: driver.config, recipe: command.recipe, runId: command.runId,
         platePath: prepared.platePath, remoteName, filamentCount: prepared.filamentCount,
         allFilamentsBlackPla: prepared.allFilamentsBlackPla,
@@ -227,6 +286,15 @@ class FdmBridge {
         await this.result(command, 'unknown', 'The printer has not confirmed the requested job. Check it before continuing.');
       }
     } catch (error) {
+      if (printerScreen && uploadIntent) {
+        const phase = uploaded ? 'uploaded' : 'unknown';
+        const message = uploaded ? 'File uploaded. Choose its filaments and press Start on the printer touchscreen. The app acknowledgement is pending.'
+          : 'File transfer could not be confirmed. Check the reserved file on the printer; it will not be sent again.';
+        this.journal.record(command, phase, { fileName: remoteName, error: message });
+        try { await this.result(command, phase, message, uploaded ? { fileName: remoteName } : {}); } catch (_) { /* Durable handoff retains ownership and is reconciled later. */ }
+        this.log(`${command.printerId}: ${message}`); this.lastError = { printerId: command.printerId, message: error.message };
+        return;
+      }
       if (!issued && lease?.acquired) {
         try { this.controller.releaseBeforeStart(lease); } catch (_) { /* A recorded start keeps its ownership until reconciled. */ }
       }
@@ -246,7 +314,7 @@ class FdmBridge {
     this.busy = true;
     try {
       await Promise.allSettled([...this.drivers].map(([id, driver]) => this.report(id, driver)));
-      if (this.config.printingEnabled !== true) return;
+      if (this.config.printingEnabled !== true && this.config.uploadEnabled !== true) return;
       if (this.inFlight.size >= this.drivers.size) return;
       const { command } = await this.cloud.request('/api/fdm/bridge/commands/claim', { workerId: this.workerId });
       if (command) {
@@ -266,7 +334,7 @@ function restoreControllerOwnership(contexts, drivers, controller) {
   const latest = new Map();
   for (const context of contexts) {
     for (const command of Object.values(context.bridge.journal.value.commands)) {
-      if (!['start_intent', 'sent', 'observed', 'unknown', 'cleared'].includes(command.phase)) continue;
+      if (!['upload_intent', 'uploaded', 'start_intent', 'sent', 'observed', 'unknown', 'cleared'].includes(command.phase)) continue;
       const driver = drivers.get(command.printerId);
       if (!driver) throw new Error('An unresolved printer journal refers to an unpaired printer. Check its state before changing pairing.');
       const current = latest.get(driver.config.serial);
@@ -280,7 +348,10 @@ function restoreControllerOwnership(contexts, drivers, controller) {
     if (command.phase === 'cleared') continue;
     const lease = controller.acquire({ printerId: serial, appId: context.connection.id, label: context.connection.name,
       commandId: command.commandId, runId: command.runId });
-    controller.markStartIntent(lease);
+    if (command.dispatchMode === 'printer_screen') {
+      controller.markUploadIntent(lease);
+      if (['uploaded', 'observed'].includes(command.phase)) controller.markUploaded(lease);
+    } else controller.markStartIntent(lease);
   }
 }
 async function createSharedRuntime({ config, createDriver = value => new BambuLanPrinter(value),
@@ -314,7 +385,7 @@ async function createSharedRuntime({ config, createDriver = value => new BambuLa
           context.bridge.drivers = new Map([...drivers].filter(([id, driver]) => remote.printers.some(printer => printer.id === id && printer.model === driver.config.model)));
           await context.bridge.recover();
           context.initialized = true;
-          log(`${context.connection.name}: FDM bridge connected. Printing ${config.printingEnabled === true ? 'enabled for explicit Clear & Next requests' : 'disabled; status checks only'}.`);
+          log(`${context.connection.name}: FDM bridge connected. Automatic starts ${config.printingEnabled === true ? 'enabled for explicit requests' : 'disabled'}; file uploads ${config.uploadEnabled === true ? 'enabled for operator requests' : 'disabled'}.`);
         }
         await context.bridge.tick();
       } catch (_) { log(`${context.connection.name}: FDM app connection unavailable; no new print was started.`); }

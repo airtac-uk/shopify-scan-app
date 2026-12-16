@@ -36,7 +36,7 @@ const PRINT_QUEUE_STAGE_CONFIGS = {
   ],
   fdm: [
     { key: 'needs_printed', label: 'Needs Printed' },
-    { key: 'in_build', label: 'Printing' },
+    { key: 'in_build', label: 'On printer' },
     { key: 'complete', label: 'Complete' },
   ],
 };
@@ -1330,7 +1330,7 @@ function blockPrinterManagedFdmAction(item) {
 
 function blockManagedFdmTargetAction(item) {
   if (isLookaheadManagedFdmTarget(item)) {
-    setStatus('Order lookahead manages this job’s required quantities. You can move unallocated work through Printing and Complete; quantity and deletion are managed by lookahead.', 'info');
+    setStatus('Order lookahead manages this job’s required quantities. You can move unallocated work through On printer and Complete; quantity and deletion are managed by lookahead.', 'info');
     return true;
   }
   return blockPrinterManagedFdmAction(item);
@@ -1643,6 +1643,7 @@ async function fetchPrintQueue({ silent = false, includeCatalog = false } = {}) 
     printQueueStages = Array.isArray(queueData.stages) && queueData.stages.length
       ? queueData.stages
       : printQueueStages;
+    if (PRINT_QUEUE_KEY === 'fdm') printQueueStages = printQueueStages.map(stage => stage.key === 'in_build' ? { ...stage, label: 'On printer' } : stage);
     printQueueItems = Array.isArray(queueData.items) ? queueData.items : [];
     const queueItemIdSet = new Set(printQueueItems.map((item) => String(item.id)));
     expandedPrintChildItemIds = new Set(

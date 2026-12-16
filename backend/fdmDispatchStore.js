@@ -128,7 +128,7 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
     db.exec('ALTER TABLE fdm_runs ADD COLUMN clearanceJobKey TEXT');
   }
   for (const [name, type] of Object.entries({ reconciledAt: 'TEXT', reconciledBy: 'TEXT',
-    reconciliationResolution: 'TEXT', reconciledGoodQuantity: 'INTEGER' })) {
+    reconciliationResolution: 'TEXT', reconciledGoodQuantity: 'INTEGER', uploadedFileName: 'TEXT', uploadedAt: 'TEXT' })) {
     if (!db.prepare('PRAGMA table_info(fdm_runs)').all().some(column => column.name === name)) {
       db.exec(`ALTER TABLE fdm_runs ADD COLUMN ${name} ${type}`);
     }
@@ -145,6 +145,8 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
   const allocations = (shop, runId) => db.prepare('SELECT queueItemId,componentKey,sku,quantity,goodQuantity FROM fdm_run_allocations WHERE shop = ? AND runId = ? ORDER BY rowid').all(shop, runId);
   const readRun = row => row ? { id: row.id, printerId: row.printerId, recipeId: row.recipeId,
     recipe: decode(row.recipeJson), state: row.state, jobKey: row.jobKey, createdBy: row.createdBy,
+    dispatchMode: decode(row.recipeJson)?.dispatchMode || 'lan_start', uploadedFileName: row.uploadedFileName || null, fileName: row.uploadedFileName || null,
+    uploadedAt: row.uploadedAt || null,
     createdAt: row.createdAt, startedAt: row.startedAt, finishedAt: row.finishedAt, clearedAt: row.clearedAt,
     goodQuantity: row.goodQuantity, surplusQuantity: row.surplusQuantity,
     surplusQueueItemId: row.surplusQueueItemId, error: row.error,
@@ -155,7 +157,9 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
     bridgeId: row.bridgeId, status: row.status, workerId: row.workerId,
     createdAt: row.createdAt, claimedAt: row.claimedAt, updatedAt: row.updatedAt, error: row.error,
     jobKey: runRow(row.shop, row.runId)?.jobKey, clearanceJobKey: runRow(row.shop, row.runId)?.clearanceJobKey,
-    recipe: decode(runRow(row.shop, row.runId)?.recipeJson) } : null;
+    recipe: decode(runRow(row.shop, row.runId)?.recipeJson),
+    dispatchMode: decode(runRow(row.shop, row.runId)?.recipeJson)?.dispatchMode || 'lan_start',
+    fileName: runRow(row.shop, row.runId)?.uploadedFileName || null } : null;
   function fresh(status) {
     const age = clock() - Date.parse(status?.observedAt);
     return Number.isFinite(age) && age >= -5000 && age <= telemetryMaxAgeMs && status.state !== 'offline';
@@ -180,6 +184,19 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
       ? 'The previous start is uncertain. Reconcile it before starting another print.' : 'A print request is already active.';
     return null;
   }
+  function uploadBlock(row) {
+    const status = decode(row.statusJson), run = activeRun(row.shop, row.id);
+    if (!row.enabled) return 'Printer is disabled.';
+    if (bridgeRow(row.shop, row.bridgeId)?.revokedAt) return 'The local bridge connection was revoked.';
+    if (!fresh(status)) return 'Waiting for fresh printer status.';
+    const controllerError = controllerBlock(status); if (controllerError) return controllerError;
+    if (status.uploadEnabled !== true) return 'File transfer is disabled on the workshop bridge.';
+    if (!['idle', 'finished', 'failed'].includes(status.state)) return 'Printer is busy.';
+    if (run && !['finished', 'failed'].includes(run.state)) return run.state === 'awaiting_start'
+      ? 'The file is on this printer. Choose the filament and start it on the printer screen.'
+      : run.state === 'unknown' ? 'The previous file handoff is uncertain. Check the printer before continuing.' : 'A file handoff is already active.';
+    return null;
+  }
   function readPrinter(row) {
     if (!row) return null;
     const blockReason = printerBlock(row);
@@ -187,6 +204,7 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
       material: row.material, bridgeId: row.bridgeId, enabled: Boolean(row.enabled),
       status: decode(row.statusJson), cycleId: row.cycleId, expectedCycle: row.cycleId,
       activeRun: readRun(activeRun(row.shop, row.id)), canClearAndNext: !blockReason,
+      canSendNext: !uploadBlock(row), sendBlockReason: uploadBlock(row),
       blockReason, createdAt: row.createdAt, updatedAt: row.updatedAt };
   }
   function cardTargets(row) {
@@ -251,6 +269,10 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
       && positive(observed.nozzleMm) && Math.abs(recipe.nozzleMm - observed.nozzleMm) < 1e-6
       && Boolean(observed.material) && recipe.material === observed.material
       && Boolean(recipe.processProfile && recipe.filamentProfile) && loadedColourMatches(recipe, observed);
+  }
+  function uploadCompatible(recipe, printer) {
+    return recipe.compatibleModels.includes(printer.model) && recipe.nozzleMm === printer.nozzleMm
+      && recipe.material === printer.material && Boolean(recipe.enabled && recipe.processProfile && recipe.filamentProfile);
   }
   function loadedColourMatches(recipe, status) {
     if (recipe.mode === 'single_colour' || recipe.mode === 'multi_colour') {
@@ -458,9 +480,46 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
       target: targetInfo && { ...targetInfo, colourProgress: undefined, variantChoices: undefined, variantBlockReason: undefined },
       recipes: recipes.map(recipe => [recipe.id, recipe.revision, recipe.inspection?.id || null]) })).digest('hex');
     const currentRun = activeRun(shop, printer.id);
+    const sendRecipes = recipes.filter(recipe => /\.3mf$/i.test(recipe.sourceFileName) && recipe.quantityPerPlate <= targetInfo.remaining
+      && (!targetInfo.variantChoices.length || targetInfo.variantChoices.some(variant => variant.remaining >= recipe.quantityPerPlate)));
+    const sendFingerprint = crypto.createHash('sha256').update(encode({ printerId: printer.id, cycleId: printer.cycleId,
+      target: targetInfo && { ...targetInfo, colourProgress: undefined, variantChoices: undefined, variantBlockReason: undefined },
+      recipes: sendRecipes.map(recipe => [recipe.id, recipe.revision]) })).digest('hex');
+    const clearable = currentRun && ['finished', 'failed'].includes(currentRun.state);
+    const sendReason = uploadBlock(printer) || (!targetInfo && !clearable ? 'No FDM request is waiting.' : targetInfo?.variantBlockReason)
+      || (targetInfo && !sendRecipes.length ? 'Set up a prepared 3MF recipe with a plate quantity that fits this request.' : null);
+    const sendVariants = targetInfo?.variantChoices.filter(variant => variant.remaining > 0) || [];
     return { printerId: printer.id, cycleId: printer.cycleId, fingerprint, target: targetInfo, recipes,
       activeRun: readRun(currentRun), canClearOnly: Boolean(currentRun && ['finished', 'failed'].includes(currentRun.state)),
+      sendNext: { canSend: !sendReason, blockReason: sendReason, fingerprint: sendFingerprint, recipes: sendRecipes, variantChoices: sendVariants,
+        requiresRecipeChoice: sendRecipes.length > 1, requiresVariantChoice: sendVariants.length > 1 },
       colours: [...colours.values()], filamentFeeds, colourMatch, printerBlockReason: printerBlock(printer) };
+  }
+  function uploadCandidate(shop, printer, selection = {}) {
+    const preview = nextReview(shop, printer), target = preview.target, options = preview.sendNext;
+    if (!target) return null;
+    if (target.variantBlockReason) throw error(target.variantBlockReason, 'FDM_SEND_VARIANT');
+    if (selection.expectedFingerprint && options.fingerprint !== selection.expectedFingerprint) {
+      throw error('The next request changed. Refresh before sending its file.', 'FDM_SEND_STALE');
+    }
+    const recipe = selection.recipeId ? options.recipes.find(entry => entry.id === selection.recipeId)
+      : options.recipes.length === 1 ? options.recipes[0] : null;
+    if (!recipe) throw error(options.recipes.length ? 'Choose the prepared recipe to send.'
+      : 'Set up a fitting prepared 3MF recipe for this request.', 'FDM_SEND_RECIPE');
+    const variants = options.variantChoices.filter(variant => variant.remaining >= recipe.quantityPerPlate);
+    const variant = selection.variantKey ? variants.find(entry => entry.key === selection.variantKey) : variants.length === 1 ? variants[0] : null;
+    if (target.variantChoices.length && !variant) throw error('Choose the ordered variant whose file should be sent.', 'FDM_SEND_VARIANT');
+    if (!recipe.inspection?.sourceSha256) throw Object.assign(error('Read this recipe’s source file before sending it.', 'FDM_INSPECTION_REQUIRED'), {
+      recipeId: recipe.id, recipeRevision: recipe.revision, uploadFingerprint: options.fingerprint,
+    });
+    const selected = { ...recipe, dispatchMode: 'printer_screen', sourceSha256: recipe.inspection.sourceSha256,
+      filamentDefinitions: recipe.inspection.filamentDefinitions,
+      reviewedRequest: { queueItemId: target.queueItemId, componentKey: target.componentKey, sku: target.sku,
+        sourcesSignature: sourceSignature(target.requestSources) }, ...(variant ? { selectedVariant: { ...variant, sku: target.sku } } : {}) };
+    for (const field of ['colour', 'colourHex', 'mode', 'filamentSlots', 'filamentRouting', 'extruderMapping',
+      'filamentSlotVerified', 'singleColourPlateConfirmed', 'inspection', 'reviewId']) delete selected[field];
+    return { recipe: selected, allocations: [{ queueItemId: target.queueItemId, componentKey: target.componentKey,
+      sku: target.sku, quantity: recipe.quantityPerPlate }] };
   }
   function reviewedCandidate(shop, printer, reviewId, cycle) {
     const row = db.prepare('SELECT * FROM fdm_next_job_reviews WHERE shop=? AND id=? AND printerId=? AND cycleId=?')
@@ -514,8 +573,9 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
   }
   function allocationBlock(run) {
     const recipe = decode(run.recipeJson), reviewed = recipe?.reviewedRequest;
-    const sources = recipe?.reviewId ? getPrintRequestSources?.({ shop: run.shop }) || {} : null;
-    if (recipe?.reviewId && !reviewed) return 'This print has no valid reviewed request snapshot. Review its recipe and colour again.';
+    const snapshotRequired = recipe?.reviewId || recipe?.dispatchMode === 'printer_screen';
+    const sources = snapshotRequired ? getPrintRequestSources?.({ shop: run.shop }) || {} : null;
+    if (snapshotRequired && !reviewed) return 'This request has no valid source snapshot. Refresh the next job before sending it.';
     for (const allocation of allocations(run.shop, run.id)) {
       const card = db.prepare("SELECT * FROM print_queue_items WHERE shop=? AND id=? AND queueKey='fdm' AND removedAt IS NULL AND putAwayAt IS NULL")
         .get(run.shop, allocation.queueItemId);
@@ -541,6 +601,7 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
   }
   function startBlock(command) {
     const run = runRow(command.shop, command.runId), printer = printerRow(command.shop, command.printerId);
+    const recipe = decode(run.recipeJson), uploadOnly = recipe.dispatchMode === 'printer_screen';
     const connection = bridgeRow(command.shop, command.bridgeId), status = decode(printer.statusJson);
     if (!connection || connection.revokedAt) return 'The bridge connection is not authorized.';
     if (command.status !== 'claimed' || run.state !== 'claimed') return 'This command is no longer an unissued, claimed print request.';
@@ -552,7 +613,9 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
     if (controllerError) return controllerError;
     if (!['idle', 'finished', 'failed'].includes(status.state)) return 'The printer must report a fresh idle or stopped state before starting.';
     if ((status.jobKey || null) !== run.clearanceJobKey) return 'Printer bed activity changed after the operator confirmed clearance.';
-    if (!compatible(decode(run.recipeJson), printer)) return 'The current material or nozzle no longer matches this recipe.';
+    if (uploadOnly && status.uploadEnabled !== true) return 'File transfer is disabled on the workshop bridge.';
+    if (!(uploadOnly ? uploadCompatible(recipe, printer) : compatible(recipe, printer))) return uploadOnly
+      ? 'The printer configuration no longer matches this recipe.' : 'The current material or nozzle no longer matches this recipe.';
     for (const allocation of allocations(command.shop, command.runId)) {
       const allowance = getLookaheadQueueAllowance?.({ shop: command.shop, id: allocation.queueItemId });
       if (allowance) {
@@ -572,7 +635,7 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
       printer: readPrinter(printerRow(command.shop, command.printerId)), canStart: !blockReason, blockReason };
   }
 
-  return {
+  const api = {
     syncFdmReworkFlags({ shop, skuMap }) {
       const tenant = normalizeShop(shop);
       if (!(skuMap instanceof Map)) throw error('Current pick-list flags are required before automatic FDM printing.', 'FDM_SHEET_UNAVAILABLE');
@@ -853,6 +916,7 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
       if (typeof status.controllerAvailable === 'boolean') normalized.controllerAvailable = status.controllerAvailable;
       if (Object.hasOwn(status, 'controllerOwner')) normalized.controllerOwner = safeErrorText(status.controllerOwner).slice(0, 80) || null;
       if (typeof status.dispatchEnabled === 'boolean') normalized.dispatchEnabled = status.dispatchEnabled;
+      if (typeof status.uploadEnabled === 'boolean') normalized.uploadEnabled = status.uploadEnabled;
       if (status.progress != null && Number.isFinite(Number(status.progress))) normalized.progress = Math.max(0, Math.min(100, Number(status.progress)));
       if (status.remainingSeconds != null && Number.isFinite(Number(status.remainingSeconds))) normalized.remainingSeconds = Math.max(0, Math.min(2678400, Number(status.remainingSeconds)));
       if (status.material != null) normalized.material = material(status.material);
@@ -909,9 +973,22 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
         return { accepted: true, printer: readPrinter(printerRow(tenant, id)) };
       }).immediate();
     },
-    requestFdmClearAndNext({ shop, printerId, expectedCycle, idempotencyKey, userId, goodQuantity, reviewId, bedClear, clearOnly = false }) {
+    requestFdmSendNext(args) {
+      return api.requestFdmClearAndNext({ ...args, dispatchMode: 'printer_screen', reviewId: null, clearOnly: false });
+    },
+    getFdmClearanceReceipt({ shop, printerId, expectedCycle, idempotencyKey }) {
+      const tenant = normalizeShop(shop), id = required(printerId, 'printer ID'), cycle = required(expectedCycle, 'bed-clearance cycle');
+      const key = required(idempotencyKey, 'request ID');
+      const previous = db.prepare('SELECT * FROM fdm_clearance_requests WHERE shop=? AND idempotencyKey=?').get(tenant, key);
+      if (previous && (previous.printerId !== id || previous.cycleId !== cycle)) throw error('This request ID belongs to another printer cycle.');
+      const record = previous || db.prepare('SELECT * FROM fdm_clearance_requests WHERE shop=? AND printerId=? AND cycleId=?').get(tenant, id, cycle);
+      return record ? { ...decode(record.resultJson), replayed: true } : null;
+    },
+    requestFdmClearAndNext({ shop, printerId, expectedCycle, idempotencyKey, userId, goodQuantity, reviewId, bedClear, clearOnly = false,
+      dispatchMode, recipeId, variantKey, expectedFingerprint, expectedUploadFingerprint }) {
       const tenant = normalizeShop(shop), id = required(printerId, 'printer ID'), requestKey = required(idempotencyKey, 'request ID');
       const cycle = required(expectedCycle, 'bed-clearance cycle');
+      const uploadOnly = dispatchMode === 'printer_screen';
       return db.transaction(() => {
         const previous = db.prepare('SELECT * FROM fdm_clearance_requests WHERE shop = ? AND idempotencyKey = ?').get(tenant, requestKey);
         if (previous) {
@@ -923,11 +1000,16 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
         const printer = printerRow(tenant, id);
         if (!printer) throw error('Printer not found.', 'FDM_NOT_FOUND', 404);
         if (printer.cycleId !== cycle) throw error('The printer bed cycle changed. Refresh before confirming it is clear.', 'FDM_STALE_CYCLE');
-        const blockReason = printerBlock(printer);
+        const blockReason = uploadOnly ? uploadBlock(printer) : printerBlock(printer);
         if (blockReason) throw error(blockReason, 'FDM_PRINTER_UNAVAILABLE');
         const timestamp = time(), current = activeRun(tenant, id);
         let reviewed = null;
-        if (clearOnly === true) {
+        if (uploadOnly) {
+          const snapshot = nextReview(tenant, printer);
+          if (expectedFingerprint && snapshot.sendNext.fingerprint !== expectedFingerprint) {
+            throw error('The next request changed. Refresh before sending its file.', 'FDM_SEND_STALE');
+          }
+        } else if (clearOnly === true) {
           if (bedClear !== true || !current || !['finished', 'failed'].includes(current.state)) {
             throw error('Confirm the bed is clear after a finished or failed run.', 'FDM_REVIEW_CONFIRMATION_REQUIRED', 400);
           }
@@ -954,7 +1036,9 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
             .run(timestamp, count, remaining, stockId, tenant, current.id);
           finishCardProgress(tenant, assigned.map(entry => entry.queueItemId), timestamp);
         }
-        const proposed = clearOnly === true ? null : reviewed || candidates(tenant, printer);
+        const proposed = uploadOnly ? uploadCandidate(tenant, printer, { recipeId, variantKey,
+          expectedFingerprint: expectedUploadFingerprint || (current?.state === 'failed' ? undefined : expectedFingerprint) })
+          : clearOnly === true ? null : reviewed || candidates(tenant, printer);
         let run = null, command = null;
         if (proposed) {
           const runId = createId(), commandId = createId();
@@ -976,9 +1060,12 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
         // another operator action, never an automatic start from an old click.
         if (!proposed) db.prepare('UPDATE fdm_printers SET cycleId = ?,updatedAt = ? WHERE shop = ? AND id = ?').run(createId(), timestamp, tenant, id);
         const result = { requestId: createId(), cycleId: cycle, run, command,
+          ...(uploadOnly ? { dispatchMode: 'printer_screen' } : {}),
           ...(clearOnly === true ? { clearedOnly: true } : {}),
           printer: readPrinter(printerRow(tenant, id)), replayed: false,
-          message: proposed ? 'Bed clearance confirmed. One compatible print has been queued.' : 'Bed clearance confirmed. No compatible full plate is waiting.' };
+          message: uploadOnly ? proposed ? 'File queued for sending. Choose the filament and start it on the printer screen.'
+            : 'Previous plate cleared. No next prepared file is waiting.'
+            : proposed ? 'Bed clearance confirmed. One compatible print has been queued.' : 'Bed clearance confirmed. No compatible full plate is waiting.' };
         db.prepare('INSERT INTO fdm_clearance_requests (shop,id,printerId,cycleId,idempotencyKey,resultJson,createdAt) VALUES (?,?,?,?,?,?,?)')
           .run(tenant, result.requestId, id, cycle, requestKey, encode(result), timestamp);
         return result;
@@ -1001,7 +1088,9 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
           if (!printer.enabled || !fresh(status) || controllerBlock(status) || !['idle', 'finished', 'failed'].includes(status.state)) continue;
           const run = runRow(tenant, command.runId);
           const allocationError = allocationBlock(run);
-          if (allocationError || !compatible(decode(run.recipeJson), printer) || (status.jobKey || null) !== run.clearanceJobKey) {
+          const recipe = decode(run.recipeJson), uploadOnly = recipe.dispatchMode === 'printer_screen';
+          if (allocationError || !(uploadOnly ? status.uploadEnabled === true && uploadCompatible(recipe, printer) : compatible(recipe, printer))
+            || (status.jobKey || null) !== run.clearanceJobKey) {
             const message = allocationError || 'The printer configuration or last job changed after bed clearance. Confirm its bed and settings again.';
             db.prepare("UPDATE fdm_commands SET status='failed',error=?,updatedAt=? WHERE shop=? AND id=?").run(message, timestamp, tenant, command.id);
             db.prepare("UPDATE fdm_runs SET state='failed',finishedAt=?,error=? WHERE shop=? AND id=?").run(timestamp, message, tenant, command.runId);
@@ -1051,7 +1140,7 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
       if (!connection || connection.revokedAt) throw error('The bridge connection is not authorized.', 'FDM_BRIDGE_UNAUTHORIZED', 401);
       return db.prepare(`SELECT c.* FROM fdm_commands c JOIN fdm_runs r ON r.shop=c.shop AND r.id=c.runId
         WHERE c.shop=? AND c.bridgeId=? AND c.workerId=? AND r.state != 'cleared'
-        AND c.status IN ('claimed','sent','unknown','running') ORDER BY c.createdAt,c.rowid`)
+        AND c.status IN ('claimed','sent','unknown','running','uploaded') ORDER BY c.createdAt,c.rowid`)
         .all(tenant, bridge, worker).map(commandDetails);
     },
     validateFdmCommandForStart(args) {
@@ -1059,14 +1148,34 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
       if (blockReason) throw error(blockReason, 'FDM_START_BLOCKED');
       return commandDetails(command);
     },
-    markFdmCommand({ shop, id, workerId, status, jobKey, error: message }) {
+    markFdmCommand({ shop, id, workerId, status, jobKey, fileName, error: message }) {
       const tenant = normalizeShop(shop), commandId = required(id, 'command ID'), worker = required(workerId, 'worker ID');
-      if (!['sent', 'running', 'failed', 'unknown'].includes(status)) throw error('Invalid command result.', 'FDM_INVALID', 400);
+      if (!['sent', 'running', 'failed', 'unknown', 'uploaded'].includes(status)) throw error('Invalid command result.', 'FDM_INVALID', 400);
       return db.transaction(() => {
         const command = db.prepare('SELECT * FROM fdm_commands WHERE shop=? AND id=?').get(tenant, commandId);
         if (!command) throw error('Print command not found.', 'FDM_NOT_FOUND', 404);
         if (command.workerId !== worker || command.status === 'pending') throw error('This worker does not own the print command.', 'FDM_COMMAND_OWNER');
         const run = runRow(tenant, command.runId);
+        const uploadOnly = decode(run.recipeJson)?.dispatchMode === 'printer_screen';
+        if (status === 'uploaded') {
+          const name = String(fileName || '');
+          const named = /^airtac-[A-Za-z0-9._-]{1,60}--/.test(name) && name.endsWith(`--${run.id}.gcode.3mf`);
+          if (!uploadOnly || !/^[A-Za-z0-9._-]{1,160}\.gcode\.3mf$/.test(name)
+            || !(name === `airtac-${run.id}.gcode.3mf` || named) || jobKey != null && jobKey !== run.id
+            || run.uploadedFileName && run.uploadedFileName !== name) {
+            throw error('The uploaded file does not match this printer-screen request.', 'FDM_UPLOAD_INVALID', 400);
+          }
+          const at = time();
+          db.prepare('UPDATE fdm_runs SET uploadedFileName=?,uploadedAt=COALESCE(uploadedAt,?) WHERE shop=? AND id=?').run(name, at, tenant, run.id);
+          if (['claimed', 'awaiting_start'].includes(run.state)) {
+            db.prepare("UPDATE fdm_runs SET state='awaiting_start' WHERE shop=? AND id=?").run(tenant, run.id);
+            db.prepare("UPDATE fdm_commands SET status='uploaded',updatedAt=? WHERE shop=? AND id=?").run(at, tenant, commandId);
+          }
+          return readCommand(db.prepare('SELECT * FROM fdm_commands WHERE shop=? AND id=?').get(tenant, commandId));
+        }
+        if (uploadOnly && ['sent', 'running'].includes(status)) {
+          throw error('Start this file on the printer screen. Matching printer telemetry confirms printing.', 'FDM_PRINTER_SCREEN_ONLY', 400);
+        }
         if (TERMINAL_RUNS.has(run.state)) return readCommand(command);
         if (status === 'sent' && ['running', 'paused', 'unknown'].includes(run.state)) {
           // A late send acknowledgement may identify the printer's filename,
@@ -1162,6 +1271,7 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
       if (exists || manual) throw error('This FDM card has allocated or completed print quantities. Reconcile its printer work before changing the card.', 'FDM_QUEUE_ALLOCATED');
     },
   };
+  return api;
 }
 
 module.exports = { createFdmDispatchStore };

@@ -35,7 +35,7 @@ function colourHex(value) {
   return colour === '#161616' ? '#000000' : colour;
 }
 function selectedColour(recipe) {
-  if (recipe.mode === 'multi_colour') return null;
+  if (recipe.mode === 'multi_colour' || recipe.dispatchMode === 'printer_screen') return null;
   if (recipe.colourHex == null && !recipe.colour) return null;
   if (recipe.colourHex == null && /^black$/i.test(String(recipe.colour).trim())) return '#000000';
   if (typeof recipe.colourHex !== 'string' || !/^#[0-9a-f]{6}$/i.test(recipe.colourHex)) {
@@ -455,7 +455,7 @@ function applyProfileOverrides(profiles, recipe) {
     if (overrides != null && (!overrides || typeof overrides !== 'object' || Array.isArray(overrides))) throw fail('Slicer overrides must be an object.', 'FDM_PROFILE_INVALID');
   }
   const requestedColour = selectedColour(recipe);
-  if (recipe.mode === 'multi_colour' && recipe.filamentOverrides?.filament_colour != null) {
+  if ((recipe.mode === 'multi_colour' || recipe.dispatchMode === 'printer_screen') && recipe.filamentOverrides?.filament_colour != null) {
     throw fail('Map each file filament colour separately for a multicolour job.', 'FDM_PROFILE_INVALID');
   }
   if (requestedColour && recipe.filamentOverrides?.filament_colour != null
@@ -480,7 +480,7 @@ function applyProfileOverrides(profiles, recipe) {
       return value.toUpperCase();
     } };
   for (const [overrides, rules, targets, array] of [[{ ...DEFAULT_FDM_POLICY.process, ...recipe.processOverrides }, processRules, [profiles.process], false],
-    [{ ...(recipe.mode === 'multi_colour' ? {} : DEFAULT_FDM_POLICY.filament), ...(modelName(profiles.machine.printer_model || profiles.machine.name) === 'H2S' ? DEFAULT_FDM_POLICY.h2sCooling : {}), ...recipe.filamentOverrides,
+    [{ ...(recipe.mode === 'multi_colour' || recipe.dispatchMode === 'printer_screen' ? {} : DEFAULT_FDM_POLICY.filament), ...(modelName(profiles.machine.printer_model || profiles.machine.name) === 'H2S' ? DEFAULT_FDM_POLICY.h2sCooling : {}), ...recipe.filamentOverrides,
       ...(requestedColour ? { filament_colour: requestedColour } : {}) }, filamentRules, profiles.filaments, true]]) {
     if (overrides == null) continue;
     if (!overrides || typeof overrides !== 'object' || Array.isArray(overrides)) throw fail('Slicer overrides must be an object.', 'FDM_PROFILE_INVALID');
@@ -490,12 +490,13 @@ function applyProfileOverrides(profiles, recipe) {
       for (const target of targets) target[key] = array ? [encoded] : encoded;
     }
   }
-  if (recipe.mode === 'multi_colour') {
-    if (profiles.filaments.length !== recipe.filamentRouting?.length) throw fail('Supply one trusted profile for every file filament.', 'FDM_MAPPING_REQUIRED');
+  if (recipe.mode === 'multi_colour' || recipe.dispatchMode === 'printer_screen') {
+    const definitions = recipe.dispatchMode === 'printer_screen' ? recipe.filamentDefinitions : recipe.filamentRouting;
+    if (profiles.filaments.length !== definitions?.length) throw fail('Supply one trusted profile for every file filament.', 'FDM_MAPPING_REQUIRED');
     for (let index = 0; index < profiles.filaments.length; index++) {
-      const route = recipe.filamentRouting.find(entry => entry.filamentIndex === index + 1);
-      if (!route || !colourHex(route.colourHex)) throw fail('Map every file filament colour explicitly.', 'FDM_MAPPING_REQUIRED');
-      profiles.filaments[index].filament_colour = [colourHex(route.colourHex)];
+      const route = definitions.find(entry => entry.filamentIndex === index + 1);
+      if (!route || recipe.dispatchMode !== 'printer_screen' && !colourHex(route.colourHex)) throw fail('Map every file filament colour explicitly.', 'FDM_MAPPING_REQUIRED');
+      if (colourHex(route.colourHex)) profiles.filaments[index].filament_colour = [colourHex(route.colourHex)];
     }
   }
   for (const filament of profiles.filaments) if (Number(filament.fan_min_speed?.[0]) > Number(filament.fan_max_speed?.[0])) throw fail('Minimum cooling cannot exceed maximum cooling.', 'FDM_PROFILE_INVALID');
@@ -521,7 +522,7 @@ function recipeMapping(recipe) {
   return { filamentMapping: recipe.filamentMapping || null, extruderMapping: recipe.extruderMapping || null,
     filamentSlots: recipe.filamentSlots || null, mode: recipe.mode || null, sourceSha256: recipe.sourceSha256 || null,
     filamentDefinitions: recipe.filamentDefinitions || null, filamentRouting: recipe.filamentRouting || null,
-    singleColourPlateConfirmed: recipe.singleColourPlateConfirmed === true };
+    singleColourPlateConfirmed: recipe.singleColourPlateConfirmed === true, dispatchMode: recipe.dispatchMode || null };
 }
 function expectedConfiguration(recipe, printer) {
   const target = modelName(printer.model || printer.printerModel);
@@ -537,7 +538,8 @@ function expectedConfiguration(recipe, printer) {
   }
   const materials = values(recipe.materials || recipe.material).map(materialName);
   const loaded = values(printer.materials || printer.material).map(materialName);
-  if (!materials.length || materials.some(value => !value) || !loaded.length || materials.some(value => !loaded.includes(value))) {
+  if (!materials.length || materials.some(value => !value) || (recipe.dispatchMode !== 'printer_screen'
+    && (!loaded.length || materials.some(value => !loaded.includes(value))))) {
     throw fail('The recipe material does not match the loaded printer material.', 'FDM_PROFILE_MISMATCH');
   }
   return { model, nozzle, materials, colourHex: selectedColour(recipe) };
@@ -592,8 +594,9 @@ function getFdmFilamentDefinitions(inspection) {
   });
 }
 function validateFileRouting(recipe, inspection, inputSha256) {
-  if (recipe.mode == null) return;
-  if (!['single_colour', 'multi_colour'].includes(recipe.mode)) throw fail('Choose single-colour or multicolour routing.', 'FDM_MAPPING_REQUIRED');
+  const printerScreen = recipe.dispatchMode === 'printer_screen';
+  if (recipe.mode == null && !printerScreen) return;
+  if (!printerScreen && !['single_colour', 'multi_colour'].includes(recipe.mode)) throw fail('Choose single-colour or multicolour routing.', 'FDM_MAPPING_REQUIRED');
   if (!/^[a-f0-9]{64}$/i.test(recipe.sourceSha256 || '') || recipe.sourceSha256.toLowerCase() !== inputSha256) {
     throw fail('The source file changed after filament inspection. Read its filaments and review the mapping again.', 'FDM_SOURCE_CHANGED');
   }
@@ -605,6 +608,7 @@ function validateFileRouting(recipe, inspection, inputSha256) {
       || (expected.extruder ?? null) !== (actual.extruder ?? null);
   })) throw fail('The inspected file filament definitions changed. Review every file filament again.', 'FDM_SOURCE_CHANGED');
   if (definitions.some(entry => entry.material !== 'PLA')) throw fail('Every declared file filament must be verified PLA for this workflow.', 'FDM_MAPPING_REQUIRED');
+  if (printerScreen) return;
   const slots = recipe.filamentSlots;
   const oneFeed = recipe.mode === 'single_colour' && slots?.length === 1;
   if (!Array.isArray(slots) || (!oneFeed && slots.length !== definitions.length) || slots.some(slot =>
@@ -628,18 +632,19 @@ function validateFileRouting(recipe, inspection, inputSha256) {
     })) throw fail('Map every declared file filament material, colour and feed explicitly.', 'FDM_MAPPING_REQUIRED');
 }
 function validatePreparedRouting(recipe, before, after) {
-  if (recipe.mode == null) return;
+  const printerScreen = recipe.dispatchMode === 'printer_screen';
+  if (recipe.mode == null && !printerScreen) return;
   const original = getFdmFilamentDefinitions(before), prepared = getFdmFilamentDefinitions(after);
   if (prepared.length !== original.length || prepared.some(entry => entry.material !== 'PLA')) {
     throw fail('The slicer changed the declared file filament IDs or materials. Review the prepared file.', 'FDM_MAPPING_CHANGED');
   }
-  const expected = recipe.mode === 'multi_colour'
+  const expected = printerScreen ? original.map(entry => entry.colourHex) : recipe.mode === 'multi_colour'
     ? prepared.map(entry => colourHex(recipe.filamentRouting.find(route => route.filamentIndex === entry.filamentIndex)?.colourHex))
     : prepared.map(() => selectedColour(recipe));
-  if (prepared.some((entry, index) => !entry.colourHex || entry.colourHex !== expected[index])) {
+  if (prepared.some((entry, index) => expected[index] && entry.colourHex !== expected[index])) {
     throw fail('The prepared file does not preserve the reviewed per-filament colours. Review it in Bambu Studio.', 'FDM_MAPPING_CHANGED');
   }
-  if (recipe.mode === 'multi_colour' && before.filamentAssignmentFingerprint
+  if ((recipe.mode === 'multi_colour' || printerScreen) && before.filamentAssignmentFingerprint
     && before.filamentAssignmentFingerprint !== after.filamentAssignmentFingerprint) {
     throw fail('The slicer changed the saved part or painted filament assignments. Review the prepared file in Bambu Studio.', 'FDM_MAPPING_CHANGED');
   }
@@ -650,6 +655,13 @@ function validateMapping(recipe, expected, filamentCount, inspection) {
   const checkFile = requested => {
     if (actual && (actual.length !== filamentCount || requested.some((extruder, index) => actual[index] !== extruder + 1))) throw fail('The prepared H2D file does not confirm the recipe extruder mapping. Save an explicitly mapped plate in Bambu Studio.', 'FDM_MAPPING_REQUIRED');
   };
+  if (recipe.dispatchMode === 'printer_screen') {
+    const requested = recipe.extruderMapping || recipe.filamentDefinitions?.map(entry => entry.extruder);
+    if (!Array.isArray(requested) || requested.length !== filamentCount || requested.some(extruder => ![0, 1].includes(extruder))) {
+      throw fail('Preserve an explicit saved H2D extruder mapping for every file filament.', 'FDM_MAPPING_REQUIRED');
+    }
+    checkFile(requested); return;
+  }
   if (Array.isArray(recipe.extruderMapping) && Array.isArray(recipe.filamentSlots)) {
     if (recipe.extruderMapping.length !== filamentCount || recipe.filamentSlots.length !== filamentCount
       || recipe.extruderMapping.some(extruder => ![0, 1].includes(extruder))
@@ -714,7 +726,7 @@ async function prepareFdmFile({ inputPath, outputPath, recipe = {}, printer = {}
   // each declared ID. Inspected PLA-only jobs can repeat one trusted profile;
   // their individual colours and physical/extruder mappings remain explicit.
   if (Array.isArray(filamentReferences) && filamentReferences.length === 1
-    && (filamentReferences[0] === '@workshop-default' || recipe.mode != null)) {
+    && (filamentReferences[0] === '@workshop-default' || recipe.mode != null || recipe.dispatchMode === 'printer_screen')) {
     filamentReferences = Array(filamentMetadata(before).filamentCount).fill(filamentReferences[0]);
   }
   const profiles = applyProfileOverrides(resolveSlicerProfiles({ profileRoot: slicerConfig.profileRoot,

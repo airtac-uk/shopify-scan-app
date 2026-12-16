@@ -5,11 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>FDM Printers</title>
   <link rel="stylesheet" href="/css/style.css?v=fdm-printers-20261215" />
-  <link rel="stylesheet" href="/css/fdm-printers.css?v=fdm-ams-review-20261216" />
+  <link rel="stylesheet" href="/css/fdm-printers.css?v=fdm-file-handoff-20261216" />
   <link rel="stylesheet" href="/css/fdm-lookahead.css?v=fdm-separated-variants-20261216" />
   <script src="/js/theme-secret.js" defer></script>
 </head>
-<body class="pick-list-page print-queue-page fdm-printers-page" data-fdm-printers-mode="dashboard">
+<body class="pick-list-page print-queue-page fdm-printers-page" data-fdm-printers-mode="dashboard" data-fdm-dispatch-flow="printer_screen">
   <main class="pick-list-layout fdm-printers-layout">
     <header class="pick-list-topbar">
       <nav class="pick-list-link-row" aria-label="FDM printer navigation">
@@ -18,7 +18,7 @@
         <a href="/putting_away.html" class="pick-list-link">Part Explorer</a>
       </nav>
       <h1>FDM printers</h1>
-      <p>Review the next request, choose its recipe and colour, then confirm the bed is clear before Clear &amp; Next.</p>
+      <p>Send the next prepared file. Choose filament and press Print on the printer touchscreen.</p>
     </header>
     <section id="fdmLookaheadPanel" class="fdm-lookahead" aria-labelledby="fdmLookaheadTitle">
       <div class="fdm-lookahead__content"><h2 id="fdmLookaheadTitle">Order lookahead</h2><p id="fdmLookaheadSummary" class="fdm-lookahead__summary">Checks unpicked orders for required FDM parts.</p><p id="fdmLookaheadUpdated" class="fdm-lookahead__updated">Waiting for the first completed scan.</p><p id="fdmLookaheadMessage" class="fdm-lookahead__message" role="status" aria-live="polite" hidden></p><p id="fdmLookaheadHistoryWarning" class="fdm-lookahead__warning" hidden></p><p class="fdm-lookahead__help">Print fresh for each order. Awaiting Parts reuses that order’s print request, so it is not queued twice.</p></div>
@@ -99,7 +99,7 @@
   </main>
   <script src="/js/auth-guard.js"></script>
   <script src="/js/employee-shell.js"></script>
-  <script src="/js/fdm-printers.js?v=fdm-ams-review-20261216"></script>
+  <script src="/js/fdm-printers.js?v=fdm-file-handoff-20261216"></script>
   <script src="/js/fdm-lookahead.js?v=fdm-lookahead-20261215"></script>
 </body>
 </html>

@@ -4,6 +4,147 @@ const Database = require('better-sqlite3');
 const { createFdmDispatchStore } = require('../fdmDispatchStore');
 
 const shop = 'fdm-shop';
+function inspectedForSend(f, id = 'recipe-a') {
+  const recipe = f.dashboard().recipes.find(entry => entry.id === id);
+  return f.store.saveFdmRecipeInspection({ shop, recipeId: id, recipeRevision: recipe.revision,
+    sourceFileUrl: recipe.sourceFileUrl, plateIndex: recipe.plateIndex, sourceSha256: 'a'.repeat(64),
+    filamentDefinitions: [{ filamentIndex: 1, material: 'PLA', colourHex: '#FF0000', used: true }] });
+}
+function sendNext(f, extra = {}, printerId = 'p1') {
+  return f.store.requestFdmSendNext({ shop, printerId, expectedCycle: f.getPrinter(printerId).cycleId,
+    idempotencyKey: `send-${f.options.createId()}`, userId: 'Operator', ...extra });
+}
+function uploaded(f, command, extra = {}) {
+  return f.store.markFdmCommand({ shop, id: command.id, workerId: command.workerId, status: 'uploaded', jobKey: command.runId,
+    fileName: `airtac-A--${command.runId}.gcode.3mf`, ...extra });
+}
+function uploadStatus(f, state = 'idle', extra = {}, printerId = 'p1') {
+  return f.report(state, { dispatchEnabled: false, uploadEnabled: true, material: undefined, nozzleMm: undefined,
+    colourHex: undefined, filamentFeeds: undefined, ...extra }, printerId);
+}
+
+test('Send Next freezes one inspected file request without requiring LAN-start, bed or filament verification flags', t => {
+  const f = fixture(t); f.bridge(); f.printer(); f.recipe(); const id = f.card('A', 2); f.setSources(id, [{}]);
+  inspectedForSend(f); uploadStatus(f);
+  const preview = f.store.getFdmNextJobReview({ shop, printerId: 'p1' });
+  assert.equal(preview.sendNext.canSend, true); assert.equal(f.getPrinter().canClearAndNext, false);
+  const sent = sendNext(f, { expectedFingerprint: preview.sendNext.fingerprint });
+  assert.equal(sent.dispatchMode, 'printer_screen'); assert.equal(sent.run.dispatchMode, 'printer_screen');
+  assert.equal(sent.command.recipe.dispatchMode, 'printer_screen'); assert.equal(sent.run.recipe.sourceSha256, 'a'.repeat(64));
+  assert.equal(sent.run.recipe.colourHex, undefined); assert.equal(sent.run.recipe.filamentSlots, undefined);
+  assert.equal(f.progress(id).good, 0); assert.equal(f.progress(id).reserved, 2);
+  assert.match(sent.message, /Choose the filament and start it on the printer screen/);
+  const command = f.claim(); assert.ok(command);
+  assert.equal(f.store.validateFdmCommandForStart({ shop, bridgeId: 'bridge-1', id: command.id, workerId: 'worker-1' }).canStart, true);
+});
+
+test('an uploaded file remains awaiting manual start for hours without credits, expiration or duplicate requests', t => {
+  const f = fixture(t); f.bridge(); f.printer(); f.recipe(); const id = f.card('A', 4); inspectedForSend(f); uploadStatus(f);
+  const sent = sendNext(f), command = f.claim();
+  const ack = uploaded(f, command); assert.equal(ack.status, 'uploaded');
+  const run = f.getPrinter().activeRun;
+  assert.equal(run.state, 'awaiting_start'); assert.equal(run.uploadedFileName, `airtac-A--${command.runId}.gcode.3mf`);
+  assert.equal(f.progress(id).good, 0); assert.equal(f.progress(id).reserved, 2);
+  f.advance(3 * 60 * 60 * 1000); uploadStatus(f);
+  assert.equal(uploaded(f, command).status, 'uploaded'); assert.equal(f.getPrinter().activeRun.uploadedAt, run.uploadedAt);
+  assert.equal(f.claim(), null);
+  assert.equal(f.store.listFdmBridgeCommands({ shop, bridgeId: 'bridge-1', workerId: 'worker-1' })[0].run.state, 'awaiting_start');
+  const repeat = f.store.requestFdmSendNext({ shop, printerId: 'p1', expectedCycle: sent.cycleId,
+    idempotencyKey: 'another-ipad-click', userId: 'Other operator' });
+  assert.equal(repeat.replayed, true); assert.equal(repeat.run.id, sent.run.id); assert.equal(f.dashboard().runs.length, 1);
+});
+
+test('only matching manual printer telemetry establishes a started run and late upload acknowledgements cannot regress it', t => {
+  const f = fixture(t); f.bridge(); f.printer(); f.recipe(); const id = f.card('A', 2); inspectedForSend(f); uploadStatus(f);
+  sendNext(f); const command = f.claim();
+  assert.throws(() => f.mark(command, 'sent'), { code: 'FDM_PRINTER_SCREEN_ONLY' });
+  assert.throws(() => f.mark(command, 'running'), { code: 'FDM_PRINTER_SCREEN_ONLY' });
+  uploadStatus(f, 'printing', { jobKey: command.runId });
+  assert.equal(f.getPrinter().activeRun.state, 'running');
+  uploaded(f, command); assert.equal(f.getPrinter().activeRun.state, 'running');
+  uploadStatus(f, 'finished', { jobKey: command.runId });
+  uploaded(f, command); assert.equal(f.getPrinter().activeRun.state, 'finished');
+  assert.equal(f.progress(id).good, 0); assert.equal(f.progress(id).reserved, 2);
+  assert.ok(f.getPrinter().activeRun.uploadedAt);
+});
+
+test('an unrelated manual print and uncertain transfer keep the handoff unknown despite a repeated upload acknowledgement', t => {
+  const f = fixture(t); f.bridge(); f.printer(); f.recipe(); f.card(); inspectedForSend(f); uploadStatus(f);
+  sendNext(f); const command = f.claim(); uploaded(f, command);
+  uploadStatus(f, 'printing', { jobKey: 'some-other-usb-job' });
+  assert.equal(f.getPrinter().activeRun.state, 'unknown');
+  assert.equal(uploaded(f, command).status, 'unknown'); assert.equal(f.getPrinter().activeRun.state, 'unknown');
+  assert.throws(() => uploaded(f, command, { fileName: '../unrelated.gcode.3mf' }), { code: 'FDM_UPLOAD_INVALID' });
+  assert.throws(() => uploaded(f, command, { fileName: 'airtac-A--another-run.gcode.3mf' }), { code: 'FDM_UPLOAD_INVALID' });
+  assert.throws(() => uploaded(f, command, { fileName: `airtac-B--${command.runId}.gcode.3mf` }), { code: 'FDM_UPLOAD_INVALID' });
+});
+
+test('sole recipe and variant choices are automatic, while ambiguous choices remain explicitly bound', t => {
+  const f = fixture(t); f.printer(); f.recipe(); const id = f.card('A', 4);
+  f.setSources(id, [{ variants: [{ variantTitle: 'Red', quantity: 2, context: 'part' }, { variantTitle: 'Green', quantity: 2, context: 'part' }] }]);
+  inspectedForSend(f); uploadStatus(f);
+  assert.throws(() => sendNext(f), { code: 'FDM_SEND_VARIANT' });
+  f.recipe('another'); inspectedForSend(f, 'another');
+  assert.throws(() => sendNext(f), { code: 'FDM_SEND_RECIPE' });
+  const preview = f.store.getFdmNextJobReview({ shop, printerId: 'p1' });
+  const selected = preview.target.variantChoices.find(variant => variant.variantTitle === 'Green');
+  const result = sendNext(f, { recipeId: 'another', variantKey: selected.key, expectedFingerprint: preview.sendNext.fingerprint });
+  assert.equal(result.run.recipe.id, 'another'); assert.equal(result.run.recipe.selectedVariant.variantTitle, 'Green');
+  assert.equal(result.run.allocations.length, 1); assert.equal(result.run.allocations[0].quantity, 2);
+});
+
+test('normal clear-and-send credits only the completed matching run and queues the next file once', t => {
+  const f = fixture(t); f.bridge(); f.printer(); f.recipe(); const id = f.card('A', 4); inspectedForSend(f); uploadStatus(f);
+  sendNext(f); const first = f.claim(); uploaded(f, first); uploadStatus(f, 'finished', { jobKey: first.runId });
+  const preview = f.store.getFdmNextJobReview({ shop, printerId: 'p1' });
+  const request = { expectedFingerprint: preview.sendNext.fingerprint, idempotencyKey: 'clear-and-send' };
+  const next = sendNext(f, request);
+  assert.equal(f.progress(id).good, 2); assert.equal(f.progress(id).reserved, 2);
+  assert.notEqual(next.run.id, first.runId); assert.equal(f.dashboard().runs.find(run => run.id === first.runId).state, 'cleared');
+  assert.equal(sendNext(f, { ...request, expectedCycle: next.cycleId }).replayed, true);
+  assert.equal(f.progress(id).good, 2); assert.equal(f.dashboard().runs.length, 2);
+});
+
+test('a failed handoff needs only the recovered-good count before atomically clearing and sending fresh remaining work', t => {
+  const f = fixture(t); f.bridge(); f.printer(); f.recipe(); const id = f.card('A', 4); inspectedForSend(f); uploadStatus(f);
+  sendNext(f); const command = f.claim(); uploaded(f, command); uploadStatus(f, 'failed', { jobKey: command.runId });
+  assert.throws(() => sendNext(f), { code: 'FDM_GOOD_QUANTITY_REQUIRED' });
+  const result = sendNext(f, { goodQuantity: 1 });
+  assert.ok(result.command); assert.equal(f.progress(id).good, 1); assert.equal(f.progress(id).reserved, 2);
+  assert.equal(f.progress(id).remaining, 1);
+});
+
+test('failed-plate inspection errors identify the exact revealed recipe and roll back its clearance', t => {
+  const f = fixture(t); f.bridge(); f.printer(); f.recipe(); const id = f.card('A', 2); inspectedForSend(f); uploadStatus(f);
+  sendNext(f); const command = f.claim(); uploaded(f, command); uploadStatus(f, 'failed', { jobKey: command.runId });
+  f.recipe('recipe-a', { title: 'Updated prepared plate' });
+  const preview = f.store.getFdmNextJobReview({ shop, printerId: 'p1' });
+  assert.equal(preview.target, null);
+  let missing;
+  assert.throws(() => sendNext(f, { goodQuantity: 0, expectedFingerprint: preview.sendNext.fingerprint }), error => {
+    missing = error;
+    return error.code === 'FDM_INSPECTION_REQUIRED' && error.recipeId === 'recipe-a' && error.recipeRevision === 2
+      && /^[a-f0-9]{64}$/.test(error.uploadFingerprint);
+  });
+  assert.equal(f.getPrinter().activeRun.state, 'failed'); assert.equal(f.progress(id).good, 0); assert.equal(f.progress(id).reserved, 2);
+  assert.equal(f.dashboard().runs.length, 1);
+  inspectedForSend(f);
+  const result = sendNext(f, { goodQuantity: 0, expectedFingerprint: preview.sendNext.fingerprint,
+    expectedUploadFingerprint: missing.uploadFingerprint });
+  assert.equal(result.run.recipe.revision, 2); assert.equal(f.dashboard().runs.length, 2); assert.equal(f.progress(id).good, 0);
+});
+
+test('upload-only permission, immutable source context and fresh shared idle ownership still gate file claims', t => {
+  for (const change of [
+    f => uploadStatus(f, 'idle', { uploadEnabled: false }),
+    f => uploadStatus(f, 'idle', { controllerAvailable: false, controllerOwner: 'Another app' }),
+    (f, id) => f.setSources(id, [{ variants: [{ variantTitle: 'Changed', quantity: 4, context: 'part' }] }]),
+  ]) {
+    const f = fixture(t); f.bridge(); f.printer(); f.recipe(); const id = f.card(); f.setSources(id, [{}]);
+    inspectedForSend(f); uploadStatus(f); sendNext(f); change(f, id);
+    assert.equal(f.claim(), null); assert.equal(f.progress(id).good, 0);
+  }
+});
 test('a status-only local bridge cannot consume bed clearance or start work', t => {
   const f = fixture(t); f.printer(); f.recipe(); f.card();
   f.report('idle', { dispatchEnabled: false });

@@ -61,6 +61,34 @@ test('start intent is durable across controller restarts and prohibits every rep
   assert.throws(() => restarted.acquire(development), { code: 'FDM_CONTROLLER_OWNED' });
 });
 
+test('file-transfer intent and uploaded handoff survive restart without allowing another upload, start or app takeover', t => {
+  const f = fixture(t), lease = f.controller.acquire(production);
+  const intent = f.controller.markUploadIntent(lease);
+  assert.equal(intent.phase, 'upload_intent'); assert.ok(intent.uploadIntentAt);
+  let restarted = createPrinterController(f.options);
+  assert.equal(restarted.getOwnership(production).phase, 'upload_intent');
+  assert.throws(() => restarted.releaseBeforeStart(lease), { code: 'FDM_CONTROLLER_START_RECORDED' });
+  assert.throws(() => restarted.markStartIntent(lease), { code: 'FDM_CONTROLLER_START_RECORDED' });
+  const uploaded = restarted.markUploaded(lease);
+  assert.equal(uploaded.phase, 'uploaded'); assert.ok(uploaded.uploadedAt);
+  restarted = createPrinterController(f.options);
+  assert.equal(restarted.getOwnership(production).phase, 'uploaded');
+  assert.equal(restarted.markUploaded(lease).uploadedAt, uploaded.uploadedAt);
+  assert.throws(() => restarted.acquire(production), { code: 'FDM_CONTROLLER_START_RECORDED' });
+  assert.throws(() => restarted.acquire(development), { code: 'FDM_CONTROLLER_OWNED' });
+});
+
+test('an uploaded file stays reserved until its own explicit cleared proof and fresh stopped printer state', async t => {
+  const f = fixture(t), lease = f.controller.acquire(production);
+  f.controller.markUploadIntent(lease); f.controller.markUploaded(lease);
+  for (const state of ['awaiting_start', 'running', 'paused', 'finished', 'failed', 'unknown']) {
+    assert.equal((await f.controller.reconcile({ ...lease, cloudRun: f.cleared({ state }), physicalStatus: f.physical() })).released, false);
+  }
+  assert.equal((await f.controller.reconcile({ ...lease, cloudRun: f.cleared(), physicalStatus: f.physical({ state: 'printing' }) })).released, false);
+  assert.equal((await f.controller.reconcile({ ...lease, cloudRun: f.cleared(), physicalStatus: f.physical() })).released, true);
+  assert.equal(f.controller.acquire(development).acquired, true);
+});
+
 test('a preparation failure can release only its exact lease and permits the other app to acquire afterwards', t => {
   const f = fixture(t), lease = f.controller.acquire(production);
   assert.throws(() => f.controller.releaseBeforeStart({ ...lease, appId: development.appId }), { code: 'FDM_CONTROLLER_NOT_OWNER' });

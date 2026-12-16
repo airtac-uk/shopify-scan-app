@@ -66,6 +66,9 @@ function createServicePlan({ configPath, homeDir = os.homedir(), uid = process.g
   if (requireStatusOnly && config.printingEnabled !== false) {
     throw new Error('Set printingEnabled to false before installing the service. Installation starts status checks only.');
   }
+  if (requireStatusOnly && config.uploadEnabled === true) {
+    throw new Error('Set uploadEnabled to false before installing the service. Installation starts status checks only.');
+  }
   const stateDir = absolutePath(config.stateDir, 'State directory');
   // Keep the service's mutable files in its private configuration root.
   if (!stateDir.startsWith(`${root}${path.sep}`)) throw new Error('The bridge state directory must be inside the private configuration directory.');
@@ -183,7 +186,7 @@ if (require.main === module) {
     if (mode === '--printplist') process.stdout.write(createServicePlan({ configPath }).plist);
     else {
       const result = installService({ configPath });
-      process.stdout.write(`Installed ${result.label} in status-only mode. Printing remains disabled. Logs: ${result.logDirectory}\n`);
+      process.stdout.write(`Installed ${result.label} in status-only mode. Printing and uploads remain disabled. Logs: ${result.logDirectory}\n`);
     }
   } catch (error) {
     // Only deliberate validation messages are emitted; never configuration contents or launchctl output.

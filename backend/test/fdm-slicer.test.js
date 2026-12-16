@@ -460,6 +460,40 @@ test('prepared multicolour files preserve bytes and every explicit route includi
   assert.deepEqual(result.filamentDefinitions.map(entry => entry.used), [true, false]);
 });
 
+test('touchscreen handoff preserves sliced file filaments without requiring loaded material or stored AMS routing', async t => {
+  const f = fixture(t), project = JSON.parse(projectSettings({ materials: ['PLA', 'PLA'] }));
+  project.filament_colour = ['#000000', '#FF0000'];
+  f.writeInput({ 'Metadata/project_settings.config': JSON.stringify(project) }, [
+    { name: 'Metadata/slice_info.config', text: sliceInfo() },
+    { name: 'Metadata/plate_1.gcode', text: '; printer_model = Bambu Lab H2S\n; nozzle_diameter = 0.4\n; filament_type = PLA;PLA\nG28\n' },
+  ]);
+  const inspected = await routedRecipe(f), recipe = { ...inspected, dispatchMode: 'printer_screen',
+    filamentSlots: [{ amsId: 0, slotId: 3 }] };
+  delete recipe.mode; delete recipe.filamentRouting;
+  const before = fs.readFileSync(f.inputPath);
+  const result = await f.prepare({ recipe, printer: { ...f.printer, material: 'PETG' }, slicerConfig: {},
+    run: () => assert.fail('Prepared file must not be resliced for touchscreen filament choice') });
+  assert.deepEqual(fs.readFileSync(result.filePath), before);
+  assert.deepEqual(result.filamentColours, ['#000000', '#FF0000']);
+  await assert.rejects(f.prepare({ recipe: { ...recipe, sourceSha256: 'a'.repeat(64) } }), error => error.code === 'FDM_SOURCE_CHANGED');
+});
+
+test('touchscreen H2D handoff preserves proven file extruders without requiring AMS slot mappings', async t => {
+  const f = fixture(t);
+  f.writeInput({ 'Metadata/project_settings.config': projectSettings({ modelName: 'Bambu Lab H2D', nozzles: ['0.4', '0.4'] }) }, [
+    { name: 'Metadata/plate_1.gcode', text: 'G28\nG1 X12 Y22 Z0.2\n' },
+    { name: 'Metadata/slice_info.config', text: sliceInfo({ modelName: 'H2D', nozzles: '0.4,0.4', extruders: [2] }) },
+  ]);
+  const inspection = await inspectFdmArchive(f.inputPath);
+  const recipe = { ...f.recipe, dispatchMode: 'printer_screen', model: 'H2D', nozzleDiameters: [.4, .4],
+    sourceSha256: crypto.createHash('sha256').update(fs.readFileSync(f.inputPath)).digest('hex'),
+    filamentDefinitions: getFdmFilamentDefinitions(inspection) };
+  const printer = { model: 'H2D', nozzleDiameters: [.4, .4] };
+  const result = await f.prepare({ recipe, printer, slicerConfig: {}, run: () => assert.fail('Do not reslice a prepared H2D plate') });
+  assert.equal(result.filamentDefinitions[0].extruder, 1);
+  await assert.rejects(f.prepare({ recipe: { ...recipe, extruderMapping: [0] }, printer }), error => error.code === 'FDM_MAPPING_REQUIRED');
+});
+
 test('native multicolour profiles preserve each reviewed filament and reject changed saved part assignments', async t => {
   const f = fixture(t), project = JSON.parse(projectSettings({ materials: ['PLA', 'PLA'] }));
   project.filament_colour = ['#000000', '#FF0000'];

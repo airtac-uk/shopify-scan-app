@@ -42,6 +42,13 @@ function createFdmPrinterRouter({ store, resolveAuth, openFile, refreshQueue = a
     } catch (error) { fail(res, error); }
   }
   const wrap = callback => async (req, res) => { try { await callback(req, res); } catch (error) { fail(res, error); } };
+  async function inspectSource(shop, recipe) {
+    const fileId = driveFileId(recipe.sourceFileUrl);
+    if (!fileId) throw invalid('Choose a Google Drive model file link.');
+    const inspection = await inspectRecipe({ recipe, fileId, openFile });
+    return store.saveFdmRecipeInspection({ shop, recipeId: recipe.id, recipeRevision: recipe.revision,
+      sourceFileUrl: recipe.sourceFileUrl, plateIndex: recipe.plateIndex, ...inspection });
+  }
   function lookaheadStatus(shop) {
     if (!lookahead) throw invalid('Order lookahead is unavailable.', 503);
     const { parts, orders, ...status } = lookahead.getStatus({ shop });
@@ -108,6 +115,37 @@ function createFdmPrinterRouter({ store, resolveAuth, openFile, refreshQueue = a
     const result = store.requestFdmClearAndNext({ shop: req.fdmAuth.shop, userId: req.fdmAuth.userId,
       printerId: req.params.id, expectedCycle: req.body?.expectedCycle, idempotencyKey: req.body?.idempotencyKey,
       goodQuantity: req.body?.goodQuantity, reviewId: req.body?.reviewId, bedClear: req.body?.bedClear });
+    res.json({ success: true, ...result });
+  }));
+  router.post('/api/fdm/printers/:id/send-next', employee, wrap(async (req, res) => {
+    const prior = store.getFdmClearanceReceipt({ shop: req.fdmAuth.shop, printerId: req.params.id,
+      expectedCycle: req.body?.expectedCycle, idempotencyKey: req.body?.idempotencyKey });
+    if (prior) return res.json({ success: true, ...prior });
+    await refreshQueue({ ...req.fdmAuth, force: true });
+    const preview = store.getFdmNextJobReview({ shop: req.fdmAuth.shop, printerId: req.params.id });
+    if (req.body?.expectedFingerprint && req.body.expectedFingerprint !== preview.sendNext.fingerprint) {
+      throw Object.assign(new Error('The next request changed. Refresh before sending its file.'), { status: 409, code: 'FDM_SEND_STALE' });
+    }
+    if (!preview.sendNext.canSend) throw Object.assign(new Error(preview.sendNext.blockReason), { status: 409, code: 'FDM_PRINTER_UNAVAILABLE' });
+    const choices = preview.sendNext.recipes;
+    const recipe = req.body?.recipeId ? choices.find(entry => entry.id === req.body.recipeId) : choices.length === 1 ? choices[0] : null;
+    if (recipe && !recipe.inspection) await inspectSource(req.fdmAuth.shop, recipe);
+    const request = { shop: req.fdmAuth.shop, userId: req.fdmAuth.userId, printerId: req.params.id,
+      expectedCycle: req.body?.expectedCycle, idempotencyKey: req.body?.idempotencyKey, goodQuantity: req.body?.goodQuantity,
+      recipeId: req.body?.recipeId, variantKey: req.body?.variantKey, expectedFingerprint: req.body?.expectedFingerprint };
+    let result;
+    try { result = store.requestFdmSendNext(request); } catch (error) {
+      if (error.code !== 'FDM_INSPECTION_REQUIRED' || !error.recipeId || !error.uploadFingerprint) throw error;
+      // Clearing a failed reservation can reveal a previously hidden request.
+      // The failed transaction has rolled back; inspect only its trusted recipe
+      // and bind the single retry to that exact post-clear request snapshot.
+      const revealed = store.getFdmDashboard(req.fdmAuth).recipes.find(entry => entry.id === error.recipeId);
+      if (!revealed || revealed.revision !== error.recipeRevision) {
+        throw Object.assign(new Error('The next request changed. Refresh before sending its file.'), { status: 409, code: 'FDM_SEND_STALE' });
+      }
+      if (!revealed.inspection) await inspectSource(req.fdmAuth.shop, revealed);
+      result = store.requestFdmSendNext({ ...request, expectedUploadFingerprint: error.uploadFingerprint });
+    }
     res.json({ success: true, ...result });
   }));
   router.post('/api/fdm/printers/:id/clear-finished', employee, wrap(async (req, res) => {
@@ -179,7 +217,7 @@ function createFdmPrinterRouter({ store, resolveAuth, openFile, refreshQueue = a
   router.post('/api/fdm/bridge/commands/:id/result', bridge, wrap(async (req, res) => {
     owned(req);
     const command = store.markFdmCommand({ shop: req.fdmAuth.shop, id: req.params.id,
-      workerId: req.body?.workerId, status: req.body?.status, jobKey: req.body?.jobKey, error: req.body?.error });
+      workerId: req.body?.workerId, status: req.body?.status, jobKey: req.body?.jobKey, fileName: req.body?.fileName, error: req.body?.error });
     res.json({ success: true, command });
   }));
   router.get('/api/fdm/bridge/commands/:id/file', bridge, wrap(async (req, res) => {
