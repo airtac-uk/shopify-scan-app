@@ -1355,7 +1355,6 @@ async function buildPreformScenePayload() {
 }
 
 async function preformRequest(pathname, body, method = 'POST') {
-  if (pathname.startsWith('/v1/scene/model/fill-build-chamber/')) reportPreformProgress({ stage: 'packing' });
   const baseUrl = getPreformServerBaseUrl();
   if (!baseUrl) {
     return null;
@@ -1740,9 +1739,9 @@ async function preserveFailedPreformLayout({ error, buildId, buildDir, sceneIds 
   }
 }
 
-async function packPreformJobs({ sceneId, jobs, packingConfig, buildDir, createdSceneIds }) {
+async function packPreformJobs({ sceneId, jobs, packingConfig, buildDir, createdSceneIds, allowFixedCages = false }) {
   const hasCages = jobs.some(job => job.requiresCage)
-    || (jobs.length && (await getPreformScene(sceneId)).groups?.some(group => group.type === 'CAGE'));
+    || (!allowFixedCages && jobs.length && (await getPreformScene(sceneId)).groups?.some(group => group.type === 'CAGE'));
   if (hasCages) return preformCaging.pack({ sceneId, jobs, packingConfig,
     refreshScene: id => refreshPreformPackingScene({ sceneId: id, buildDir, createdSceneIds }) });
   const imported = [];
@@ -1813,6 +1812,75 @@ async function exportPreformPreview(sceneId, buildId, buildDir, jobs) {
   return { previews, previewWarnings };
 }
 
+async function fillIsolatedPreformCopies({ sceneId, job, packingConfig, fillToHeightMm, progressStage = 'filling' }) {
+  const before = await getPreformScene(sceneId);
+  const template = before.models?.[0];
+  // Verified on 3.66.0.679: model_ids does not prevent this endpoint from
+  // duplicating other models, including fully locked ones. Never run it with
+  // queued work or cage members present, despite the documented selector.
+  if (before.models?.length !== 1 || template.id !== job.modelId || template.group_id
+    || before.groups?.length) {
+    throw projectError('Native fill needs an isolated overstock model. No changes were saved.', 502);
+  }
+  reportPreformProgress({ stage: progressStage });
+  const result = await preformRequest('/v1/scene/model/fill-build-chamber/?async=false', {
+    scene_id: sceneId, model_ids: [job.modelId], fill_to_height_mm: fillToHeightMm,
+    packing_options: {
+      model_spacing_mm: packingConfig.modelSpacingMm,
+      distance_from_wall_mm: packingConfig.wallSpacingMm,
+      seed: 42,
+    },
+  });
+  const ids = result?.new_model_ids;
+  if (!Array.isArray(ids) || new Set(ids).size !== ids.length
+    || ids.some(id => typeof id !== 'string' || !id || id === job.modelId)) {
+    throw projectError('PreForm did not account for the filled copies. No changes were saved.', 502);
+  }
+  const modelIds = [job.modelId, ...ids];
+  const expected = new Set(modelIds);
+  const filled = await getPreformScene(sceneId);
+  if (filled.models.length !== expected.size || new Set(filled.models.map(model => model.id)).size !== expected.size
+    || filled.groups?.length || filled.models.some(model => !expected.has(model.id) || !model.in_bounds || model.group_id
+      || ['raw_mesh_hash', 'original_file', 'scale', 'lock'].some(key => JSON.stringify(model[key]) !== JSON.stringify(template[key])))) {
+    throw projectError('PreForm did not return exactly the chosen overstock copies inside the chamber. No changes were saved.', 502);
+  }
+  return { modelIds, scene: filled };
+}
+
+async function estimatePreformCageFillCapacity({ scene, job, packingConfig }) {
+  reportPreformProgress({ stage: 'estimating_fill' });
+  const settings = scene.scene_settings;
+  const scratch = await createPreformScene({
+    machine_type: settings.machine_type, material_code: settings.material_code,
+    print_setting: settings.print_setting, layer_thickness_mm: Number(settings.layer_thickness_mm),
+  });
+  try {
+    // Ask native fill for capacity once, rather than guessing 128, 256, 512,
+    // 1,000 copies and rebuilding all saved cages at every step. These are
+    // loose measurement copies only; every accepted part is caged separately
+    // in the final mixed layout, with its saved orientation retained.
+    const seed = await importPreformModel(scratch.sceneId, cleanCageJob(job));
+    const cagePacking = job.requiresCage ? { ...packingConfig, modelSpacingMm: CAGE_POLICY.modelSpacingMm,
+      wallSpacingMm: packingConfig.wallSpacingMm + CAGE_POLICY.barThicknessMm + CAGE_POLICY.distanceToCageMm } : packingConfig;
+    const packed = partitionPreformPackResult(await autoPackPreformScene(scratch.sceneId, cagePacking, [seed.modelId]), [seed]);
+    if (!packed.buildJobs.length) return { count: 0, capped: false };
+    const filled = await fillIsolatedPreformCopies({ sceneId: scratch.sceneId, job: seed,
+      packingConfig: cagePacking, fillToHeightMm: scene.build_volume.dimensions_mm.z, progressStage: 'estimating_fill' });
+    const nativeCount = filled.modelIds.length;
+    const nativeVolume = getSceneMaterialVolumeMl(filled.scene);
+    const occupiedVolume = getSceneMaterialVolumeMl(scene);
+    // A capacity estimate, never a guarantee: account for already saved solid
+    // volume before offering the native packer another batch. Its exact result
+    // decides the accepted quantity; required saved jobs must all survive.
+    const available = nativeVolume > 0 && occupiedVolume > 0
+      ? Math.max(1, Math.ceil(nativeCount * Math.max(0, 1 - occupiedVolume / nativeVolume))) : nativeCount;
+    return { count: Math.min(1000, available), capped: available >= 1000 };
+  } finally {
+    try { await preformRequest('/v1/scene/delete/', { scene_id: scratch.sceneId }, 'DELETE'); }
+    catch (err) { console.warn('Could not clean up overstock capacity scene:', err.message); }
+  }
+}
+
 async function fillPreformRemainingSpace({ sceneId, job, packingConfig }) {
   const before = await getPreformScene(sceneId);
   const template = before.models.find((model) => model.id === job.modelId);
@@ -1824,33 +1892,13 @@ async function fillPreformRemainingSpace({ sceneId, job, packingConfig }) {
     print_setting: settings.print_setting, layer_thickness_mm: Number(settings.layer_thickness_mm),
   });
   try {
-    // Some PreFormServer versions duplicate every model despite model_ids.
     // Isolate the filler so queued parts can never become overstock copies.
     await preformRequest('/v1/scene/model/send-to-scene/', {
       scene_id: sceneId, target_scene_id: scratch.sceneId, model_ids: [job.modelId],
     });
-    const result = await preformRequest('/v1/scene/model/fill-build-chamber/?async=false', {
-      scene_id: scratch.sceneId, model_ids: [job.modelId],
-      fill_to_height_mm: before.build_volume.dimensions_mm.z,
-      packing_options: {
-        model_spacing_mm: packingConfig.modelSpacingMm,
-        distance_from_wall_mm: packingConfig.wallSpacingMm,
-        seed: 42,
-      },
-    });
-    const ids = result?.new_model_ids;
-    if (!Array.isArray(ids) || new Set(ids).size !== ids.length
-      || ids.some((id) => typeof id !== 'string' || !id || id === job.modelId || existing.has(id))) {
-      throw projectError('PreForm did not account for the filled copies. No changes were saved.', 502);
-    }
-    const modelIds = [job.modelId, ...ids];
-    const expected = new Set(modelIds);
-    const copies = await getPreformScene(scratch.sceneId);
-    if (copies.models.length !== expected.size || new Set(copies.models.map((model) => model.id)).size !== expected.size
-      || copies.models.some((model) => !expected.has(model.id) || !model.in_bounds
-        || ['raw_mesh_hash', 'original_file', 'scale'].some((key) => JSON.stringify(model[key]) !== JSON.stringify(template[key])))) {
-      throw projectError('PreForm did not return exactly the chosen overstock copies inside the chamber. No changes were saved.', 502);
-    }
+    const { modelIds } = await fillIsolatedPreformCopies({ sceneId: scratch.sceneId, job,
+      packingConfig, fillToHeightMm: before.build_volume.dimensions_mm.z });
+    if (modelIds.some(id => existing.has(id))) throw projectError('PreForm reused an existing model ID. No changes were saved.', 502);
     await preformRequest('/v1/scene/model/send-to-scene/', {
       scene_id: scratch.sceneId, target_scene_id: sceneId, model_ids: modelIds,
     });
@@ -2042,6 +2090,7 @@ async function createPreformBuildFromJobGroup({
   jobs,
   packingConfig,
   createdSceneIds,
+  capture = true,
 }) {
   const activeScene = await createPreformScene(scenePayload);
   createdSceneIds.add(activeScene.sceneId);
@@ -2063,6 +2112,10 @@ async function createPreformBuildFromJobGroup({
     error.code = 'PREFORM_UNPLACEABLE_MODELS';
     throw error;
   }
+  // Trial cage top-ups need only the exact fitted jobs and live scene. The
+  // winning layout is fully validated/captured once by its caller. Avoid STL
+  // previews, scene metrics and duplicate validation for discarded trials.
+  if (!capture) return { sceneId: activeScene.sceneId, jobs: buildJobs, overflowJobs };
   return capturePreformBuildScene({
     buildId, buildDir, sceneId: activeScene.sceneId, buildJobs, overflowJobs, packingConfig,
   });
@@ -2825,11 +2878,10 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
       }
       const acceptScene = id => { if (id) { targetId = id; sceneIds[targetIndex] = id; } };
       if (scene.groups?.some(group => group.type === 'CAGE')) preformCaging.describeCages(scene, originalJobs);
-      const hasCages = originalJobs.some(job => job.requiresCage || job.cageModelId)
-        || additions.some(job => job.requiresCage) || fillAddition?.requiresCage;
+      const requiresNewCages = additions.some(job => job.requiresCage) || fillAddition?.requiresCage;
       let partition;
       let unfilled = [];
-      if (hasCages) {
+      if (requiresNewCages) {
         // A cage is created in the unpacked scene that will be packed. Never
         // insert new cages into a saved, already packed layout. Rebuild the
         // complete target from authoritative source jobs, retaining every
@@ -2844,9 +2896,11 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
           }
         }
         const existingNames = new Set([...sources, ...additions].map(job => job.instanceName));
-        const fillJobs = fillAddition ? namePreformJobs(Array.from({ length: 1000 }, (_, index) => ({
+        const fillCapacity = fillAddition
+          ? await estimatePreformCageFillCapacity({ scene, job: fillAddition, packingConfig }) : { count: 0, capped: false };
+        const fillJobs = fillAddition ? namePreformJobs(Array.from({ length: fillCapacity.count }, (_, index) => ({
           ...cleanCageJob(fillAddition), instanceName: `${fillAddition.instanceName} fill ${index + 1}`,
-          instanceIndex: index + 1, instanceTotal: 1000, sourcePartQuantity: 1000,
+          instanceIndex: index + 1, instanceTotal: fillCapacity.count, sourcePartQuantity: fillCapacity.count,
         })), existingNames) : [];
         const rebuilt = await rebuildCagedTopUp({ originalJobs: sources, additions, fillJobs,
           createCandidate: jobs => createPreformBuildFromJobGroup({
@@ -2854,7 +2908,7 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
             scenePayload: manifest.preformSceneSettings || {
               machine_type: scene.scene_settings.machine_type, material_code: scene.scene_settings.material_code,
               print_setting: scene.scene_settings.print_setting, layer_thickness_mm: Number(scene.scene_settings.layer_thickness_mm),
-            }, jobs, packingConfig, createdSceneIds,
+            }, jobs, packingConfig, createdSceneIds, capture: false,
           }),
           discardCandidate: async candidate => {
             await deletePreformPackingScene(candidate.sceneId);
@@ -2869,17 +2923,17 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
         partition = { sceneId: targetId,
           buildJobs: remapPreformJobs(await getPreformScene(targetId), rebuilt.acceptedJobs),
           overflowJobs: rebuilt.overflowJobs };
-        cageFillLimitReached = rebuilt.fillLimitReached;
+        cageFillLimitReached = fillCapacity.capped && rebuilt.fillLimitReached;
         if (fillAddition && !rebuilt.fillCount) unfilled = [{ ...fillAddition, fillRemaining: true }];
         layoutRepacked = true;
       } else {
         partition = await packPreformJobs({
-          sceneId: targetId, jobs: additions, packingConfig, buildDir: directory, createdSceneIds,
+          sceneId: targetId, jobs: additions, packingConfig, buildDir: directory, createdSceneIds, allowFixedCages: true,
         });
         acceptScene(partition.sceneId);
         if (fillAddition) {
           const seed = await packPreformJobs({ sceneId: targetId, jobs: [fillAddition], packingConfig,
-            buildDir: directory, createdSceneIds });
+            buildDir: directory, createdSceneIds, allowFixedCages: true });
           acceptScene(seed.sceneId);
           if (seed.buildJobs.length) {
             partition.buildJobs.push(...await fillPreformRemainingSpace({ sceneId: targetId, job: seed.buildJobs[0], packingConfig }));

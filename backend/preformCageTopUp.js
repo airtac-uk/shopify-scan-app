@@ -29,18 +29,19 @@ async function rebuildCagedTopUp({ originalJobs, additions, fillJobs = [], creat
     count = Math.floor(count / 2);
   }
   const required = [...originalJobs, ...accepted];
-  let fillCount = Math.min(128, fillJobs.length);
+  // The caller obtains this capacity from native fill. Try that budget once
+  // instead of rebuilding progressively larger guesses (128, 256, 512, ...).
+  // A complete cage may still need more space than the native loose parts;
+  // reduce only when the trial cannot retain saved work and any filler.
+  let fillCount = fillJobs.length;
   let filled = [];
   while (fillCount > 0) {
     const result = await attempt(required, fillJobs.slice(0, fillCount));
-    if (!result?.added.length) {
-      if (fillCount <= filled.length + 1) break;
-      fillCount = filled.length + Math.floor((fillCount - filled.length) / 2);
-      continue;
+    if (result?.added.length) {
+      filled = result.added;
+      break;
     }
-    filled = result.added;
-    if (filled.length < fillCount || fillCount === fillJobs.length) break;
-    fillCount = Math.min(fillJobs.length, fillCount * 2);
+    fillCount = Math.floor(fillCount / 2);
   }
   const acceptedNames = names(accepted);
   const addedNames = names([...accepted, ...filled]);

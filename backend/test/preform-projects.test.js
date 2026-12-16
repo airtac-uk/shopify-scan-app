@@ -13,7 +13,7 @@ const dimensions = { x: 165, y: 165, z: 300 };
 const pose = { x: 0, y: 0, z: 0 };
 const card = (id, sku = 'A', quantity = 1) => ({ id, sku, quantity, sourceType: 'catalog', stageKey: 'needs_printed', childItems: [] });
 
-function fixture(t, { capacity = 3, builds = [['A']], queueItems = [card(1)], failPack = false, failFill = false, mutateFill = (result) => result, rejectExport = () => null, onSceneRead = () => {} } = {}) {
+function fixture(t, { capacity = 3, builds = [['A']], queueItems = [card(1)], failPack = false, failFill = false, mutateFill = (result) => result, rejectExport = () => null, onSceneRead = () => {}, capacityMode = false, materialVolumePerModel, interferences } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'saved-preform-test-'));
   const db = new Database(':memory:');
   t.after(() => { db.close(); fs.rmSync(dir, { recursive: true, force: true }); });
@@ -138,7 +138,7 @@ function fixture(t, { capacity = 3, builds = [['A']], queueItems = [card(1)], fa
             assert.equal(body.model_ids.length, 1);
             assert.equal(scene.models.length, 1, 'native fill must be isolated from the queued parts');
             assert.equal(body.fill_to_height_mm, dimensions.z);
-            assert.deepEqual(body.packing_options, { model_spacing_mm: 4, distance_from_wall_mm: 5, seed: 42 });
+            assert.deepEqual(body.packing_options, { model_spacing_mm: capacityMode ? 1.5 : 4, distance_from_wall_mm: capacityMode ? 8 : 5, seed: 42 });
             const template = scene.models.find((model) => model.id === body.model_ids[0]);
             const new_model_ids = [];
             const copies = Math.max(0, capacity - scene.models.length);
@@ -150,7 +150,7 @@ function fixture(t, { capacity = 3, builds = [['A']], queueItems = [card(1)], fa
           }
           case '/v1/scene/model/auto-pack/': {
             if (failPack) return response({ error: { code: 'OPERATION_FAILED', message: 'Synthetic packing failure' } }, 400);
-            assert.equal(body.model_spacing_mm, 4); assert.equal(body.distance_from_wall_mm, 5);
+            assert.equal(body.model_spacing_mm, capacityMode ? 1.5 : 4); assert.equal(body.distance_from_wall_mm, capacityMode ? 8 : 5);
             const selected = body.model_ids || scene.models.map((model) => model.id);
             const fixed = scene.models.filter((model) => !selected.includes(model.id)).length;
             const requested = scene.models.filter((model) => selected.includes(model.id));
@@ -162,13 +162,13 @@ function fixture(t, { capacity = 3, builds = [['A']], queueItems = [card(1)], fa
           }
           case '/v1/scene/get/': onSceneRead(scene); return response(clone({ ...scene, build_volume: { dimensions_mm: dimensions },
             scene_settings: { machine_type: 'FS30-1-0', material_code: 'FLP12G01', print_setting: 'DEFAULT', layer_thickness_mm: '0.11' },
-            material_usage: { total_sintered_powder_ml: scene.models.length ? 12 : 0,
+            material_usage: { total_sintered_powder_ml: materialVolumePerModel == null ? (scene.models.length ? 12 : 0) : scene.models.length * materialVolumePerModel,
               total_sintered_powder_kg: scene.models.length * .012,
               mass_packing_density: scene.models.length * .08, volume_packing_density: .4 } }));
           case '/v1/scene/model/validate/in-bounds/':
             return response({ all_in_bounds: true, per_model_results: Object.fromEntries(body.model_ids.map(id => [id, { in_bounds: true }])) });
           case '/v1/scene/model/validate/interferences/':
-            return response({ model_ids: body.collision_offset_mm === 0 && scene.groups?.length
+            return response({ model_ids: interferences ? interferences(body, scene) : body.collision_offset_mm === 0 && scene.groups?.length
               ? [[scene.groups[0].id, scene.models[0].id]] : [] });
           case '/v1/scene/model/delete/': scene.models = scene.models.filter((model) => !body.model_ids.includes(model.id)); return response({});
           case '/v1/scene/model/export/': {
@@ -194,7 +194,14 @@ function fixture(t, { capacity = 3, builds = [['A']], queueItems = [card(1)], fa
     project = store.savePreformProjectRecord({ shop: 'shop-a', id: project.id, expectedRevision: project.revision, manifest: result.manifest });
     return { ...result, project };
   };
-  return { db, dir, store, calls, scenes, settings, manifest, form, act, insertCard, service: context.module.exports, get project() { return project; } };
+  const estimateCapacity = (scene, job = {}) => vm.runInContext('estimatePreformCageFillCapacity', context)({
+    scene, job: { ...savedBuilds[0].jobs[0], purpose: 'overstock', requiresCage: true, ...job },
+    packingConfig: { modelSpacingMm: 4, wallSpacingMm: 5 },
+  });
+  const fillIsolated = (sceneId, modelId) => vm.runInContext('fillIsolatedPreformCopies', context)({
+    sceneId, job: { modelId }, packingConfig: { modelSpacingMm: 4, wallSpacingMm: 5 }, fillToHeightMm: dimensions.z,
+  });
+  return { db, dir, store, calls, scenes, settings, manifest, form, act, insertCard, estimateCapacity, fillIsolated, service: context.module.exports, get project() { return project; } };
 }
 
 test('release needs 90% height and 20% mass packing density; 30% is ideal rather than mandatory', () => {
@@ -354,6 +361,159 @@ test('fill mode still rejects missing files and missing saved STL orientations b
   await assert.rejects(f.act('overstock', { parts: [{ sku: 'MISSING', fillRemaining: true }] }), { code: 'PREFORM_FILES_CONFIRMATION_REQUIRED' });
   await assert.rejects(f.act('overstock', { parts: [{ sku: 'B', fillRemaining: true }], settings: { partOrientations: {} } }), { code: 'PRINT_ORIENTATION_REQUIRED' });
   assert.equal(f.calls.length, 0);
+});
+
+const capacityScene = (volume = 0) => ({
+  scene_settings: { machine_type: 'FS30-1-0', material_code: 'FLP12G01', print_setting: 'DEFAULT', layer_thickness_mm: '.11' },
+  build_volume: { dimensions_mm: dimensions }, material_usage: { total_sintered_powder_ml: volume },
+});
+
+test('cage fill measures one isolated native capacity and accounts for saved solid volume without exporting previews', async t => {
+  const f = fixture(t, { capacity: 10, capacityMode: true, materialVolumePerModel: 12 });
+  const before = fs.readFileSync(f.form);
+  const result = await f.estimateCapacity(capacityScene(36), { orientation: { x: 15, y: 25, z: 0 } });
+  assert.deepEqual(clone(result), { count: 7, capped: false });
+  assert.equal(f.calls.filter(call => call.path === '/v1/scene/model/import/').length, 1);
+  assert.equal(f.calls.filter(call => call.path === '/v1/scene/model/fill-build-chamber/').length, 1);
+  const packs = f.calls.filter(call => call.path === '/v1/scene/model/auto-pack/');
+  assert.equal(packs.length, 1, 'pack only the saved-pose seed; native fill determines capacity');
+  assert.equal(packs[0].body.model_ids.length, 1);
+  assert.equal(packs[0].body.model_spacing_mm, 1.5);
+  assert.equal(packs[0].body.distance_from_wall_mm, 8, 'reserve cage walls and inner clearance');
+  const orientation = f.calls.find(call => call.path === '/v1/scene/model/orient/');
+  assert(orientation?.body.orientation?.linear, 'capacity seed retains the saved tilted orientation');
+  assert.notDeepEqual(orientation.body.orientation.linear, [[1, 0, 0], [0, 1, 0], [0, 0, 1]]);
+  assert.equal(f.calls.some(call => ['/v1/scene/open/', '/v1/scene/save/', '/v1/scene/model/export/', '/v1/scene/model/cage/'].includes(call.path)), false);
+  assert.equal(f.scenes.size, 0, 'measurement copies never become saved build contents');
+  assert.equal(f.project.revision, 1);
+  assert.deepEqual(fs.readFileSync(f.form), before);
+});
+
+test('native cage capacity uses the actual count and caps large estimates at the operator limit', async t => {
+  for (const [capacity, expected] of [[1, { count: 1, capped: false }], [19, { count: 19, capped: false }], [1200, { count: 1000, capped: true }]]) {
+    const f = fixture(t, { capacity, capacityMode: true, materialVolumePerModel: 12 });
+    assert.deepEqual(clone(await f.estimateCapacity(capacityScene())), expected);
+    assert.equal(f.calls.filter(call => call.path === '/v1/scene/model/fill-build-chamber/').length, 1);
+    assert.equal(f.scenes.size, 0);
+  }
+});
+
+test('an unplaceable capacity seed never invokes fill or changes the saved project', async t => {
+  const f = fixture(t, { capacity: 0, capacityMode: true });
+  const before = fs.readFileSync(f.form);
+  assert.deepEqual(clone(await f.estimateCapacity(capacityScene())), { count: 0, capped: false });
+  assert.equal(f.calls.some(call => call.path === '/v1/scene/model/fill-build-chamber/'), false);
+  assert.equal(f.scenes.size, 0);
+  assert.equal(f.project.revision, 1);
+  assert.deepEqual(fs.readFileSync(f.form), before);
+});
+
+for (const [label, options] of [
+  ['native fill fails', { failFill: true }],
+  ['a new ID is not a string', { mutateFill: () => ({ new_model_ids: [42] }) }],
+  ['the seed ID is reported as a new copy', { mutateFill: (result, scene) => ({ new_model_ids: [scene.models[0].id] }) }],
+  ['a copy has different geometry', { mutateFill: (result, scene) => { scene.models[1].raw_mesh_hash = 'different'; return result; } }],
+  ['a copy loses its orientation lock', { mutateFill: (result, scene) => { scene.models[1].lock = 'FREE'; return result; } }],
+  ['a copy is unexpectedly grouped', { mutateFill: (result, scene) => { scene.models[1].group_id = 'unexpected-cage'; return result; } }],
+  ['a group is unexpectedly created', { mutateFill: (result, scene) => { scene.groups = [{ id: 'unexpected-cage', type: 'CAGE', model_ids: scene.models.map(model => model.id) }]; return result; } }],
+  ['a copy is not accounted for', { mutateFill: () => ({ new_model_ids: [] }) }],
+]) {
+  test(`cage capacity failure cleans temporary scenes and preserves the saved FORM when ${label}`, async t => {
+    const f = fixture(t, { capacity: 4, capacityMode: true, ...options });
+    const before = fs.readFileSync(f.form);
+    await assert.rejects(f.estimateCapacity(capacityScene()));
+    assert.equal(f.scenes.size, 0);
+    assert.equal(f.project.revision, 1);
+    assert.deepEqual(fs.readFileSync(f.form), before);
+    assert.equal(f.calls.some(call => ['/v1/scene/save/', '/v1/scene/model/export/'].includes(call.path)), false);
+  });
+}
+
+test('native fill refuses multiple models or cage contents before calling the duplicating endpoint', async t => {
+  const f = fixture(t);
+  for (const contents of [
+    { models: [{ id: 'seed' }, { id: 'queued' }] },
+    { models: [{ id: 'seed', group_id: 'cage' }] },
+    { models: [{ id: 'seed' }], groups: [{ id: 'cage', type: 'CAGE', model_ids: ['seed'] }] },
+  ]) {
+    f.scenes.set('isolated-test', contents);
+    await assert.rejects(f.fillIsolated('isolated-test', 'seed'), /isolated overstock model/);
+  }
+  assert.equal(f.calls.some(call => call.path === '/v1/scene/model/fill-build-chamber/'), false);
+  f.scenes.delete('isolated-test');
+});
+
+function withSavedCage(t, options = {}) {
+  const cageName = 'A x1';
+  const cageSettings = { holeSizeMm: 2, modelSpacingMm: 1.5, barThicknessMm: 1.5,
+    barWidthMm: 1.5, distanceToCageMm: 1.5, label: cageName, embossedLabel: true };
+  const f = fixture(t, { capacity: 8, interferences: () => [], ...options,
+    onSceneRead(scene) {
+      const member = scene.models.find(model => model.name === 'A 1');
+      if (member) {
+        member.group_id = 'saved-cage';
+        member.lock = 'LOCKED_XY_ROTATION_FREE_TRANSLATION';
+        scene.groups = [{ id: 'saved-cage', type: 'CAGE', name: cageName, model_ids: [member.id],
+          lock: 'LOCKED_XY_ROTATION_FREE_TRANSLATION' }];
+      }
+    },
+  });
+  Object.assign(f.project.manifest.preformBuilds[0].jobs[0], { requiresCage: true, cageName, cageSettings });
+  return { ...f, cageName, cageSettings };
+}
+
+test('ordinary native fill in a build with saved cages retains those cages without rebuilding their parts', async t => {
+  const f = withSavedCage(t);
+  const before = fs.readFileSync(f.form);
+  const result = await f.act('overstock', { parts: [{ sku: 'B', fillRemaining: true }] });
+  assert.equal(result.addedCount, 7);
+  assert.equal(result.layoutRepacked, false);
+  assert.equal(f.calls.filter(call => call.path === '/v1/scene/model/import/').length, 1, 'import only the new filler, never the saved cage contents');
+  assert.equal(f.calls.filter(call => call.path === '/v1/scene/model/fill-build-chamber/').length, 1);
+  assert.equal(f.calls.some(call => call.path === '/v1/scene/model/cage/'), false);
+  assert.equal(f.calls.filter(call => call.path === '/v1/scene/create/').length, 1, 'the only temporary scene isolates native fill');
+  assert.equal(f.calls.filter(call => call.path === '/v1/scene/open/').length, 1, 'open the saved project once, with no cage checkpoints or candidate rebuilds');
+  const build = result.manifest.preformBuilds[0];
+  const original = build.jobs.find(job => job.sku === 'A');
+  assert.equal(original.requiresCage, true);
+  assert.equal(original.cageName, f.cageName);
+  assert.deepEqual(clone(original.cageSettings), f.cageSettings);
+  assert.equal(build.cageCount, 1);
+  assert.equal(build.cages[0].quantity, 1);
+  assert.equal(build.packingValidation.valid, true);
+  assert.equal(build.packingValidation.version, 2);
+  assert.ok(build.packingValidation.checks.includes('cage-frame-clearance'));
+  const storedModels = JSON.parse(fs.readFileSync(result.manifest.preformFormFilePath, 'utf8'))[0];
+  assert.deepEqual(storedModels.find(model => model.name === 'A 1').position, { x: 5, y: 7, z: 5 });
+  assert.equal(storedModels.find(model => model.name === 'A 1').group_id, 'saved-cage');
+  assert.deepEqual(fs.readFileSync(f.form), before);
+  assert.equal(f.scenes.size, 0);
+});
+
+test('fixed ordinary overstock packs around saved cages without recreating the complete scene', async t => {
+  const f = withSavedCage(t);
+  const result = await f.act('overstock', { parts: [{ sku: 'B', quantity: 2 }] });
+  assert.equal(result.addedCount, 2);
+  assert.equal(result.layoutRepacked, false);
+  assert.equal(f.calls.filter(call => call.path === '/v1/scene/model/import/').length, 1);
+  assert.equal(f.calls.filter(call => call.path === '/v1/scene/model/duplicate/').length, 1);
+  assert.equal(f.calls.some(call => ['/v1/scene/create/', '/v1/scene/model/cage/'].includes(call.path)), false);
+  const packs = f.calls.filter(call => call.path === '/v1/scene/model/auto-pack/');
+  assert.equal(packs.length, 1);
+  assert.equal(packs[0].body.model_ids.length, 2, 'only incoming models are selected; the saved cage stays fixed');
+  assert.equal(result.manifest.preformBuilds[0].cageCount, 1);
+  assert.ok(result.manifest.preformBuilds[0].packingValidation.checks.includes('cage-frame-clearance'));
+  assert.equal(f.scenes.size, 0);
+});
+
+test('ordinary cage top-up still rejects native frame collisions and preserves its saved checkpoint', async t => {
+  const f = withSavedCage(t, { interferences: (body, scene) => body.collision_offset_mm === 0 && scene.groups?.length
+    ? [[scene.groups[0].id, scene.models.find(model => model.name !== 'A 1').id]] : [] });
+  const before = fs.readFileSync(f.form);
+  await assert.rejects(f.act('overstock', { parts: [{ sku: 'B', quantity: 1 }] }), { code: 'PREFORM_PACKING_INVALID' });
+  assert.equal(f.project.revision, 1);
+  assert.deepEqual(fs.readFileSync(f.form), before);
+  assert.equal(f.scenes.size, 0);
 });
 
 test('a CAD preview failure during overstock preserves all parts and permits native review and release', async (t) => {

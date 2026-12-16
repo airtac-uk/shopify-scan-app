@@ -8,6 +8,8 @@ const labels = {
   checking_files: 'Checking model files and orientations',
   downloading: 'Downloading model files',
   measuring: 'Measuring unique model files',
+  estimating_fill: 'Estimating overstock capacity with native fill',
+  filling: 'Filling the chamber with overstock copies',
   importing: 'Adding models to the build',
   caging: 'Creating small-part cages',
   packing: 'Packing parts into the build',
