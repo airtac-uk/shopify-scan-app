@@ -256,6 +256,34 @@ test('structured orientation errors persist while a subsequent queued job still 
   assert.equal(completed.status, 'succeeded');
 });
 
+test('missing-file decisions persist a bounded public preflight without starting a replacement job', async t => {
+  const normal = fakeService();
+  const missing = { key: 'queued:missing', sku: 'MISSING', title: `Missing part ${token}`, quantity: 2,
+    status: 'missing', reason: `Unavailable /private/worker/source.stl ${token}`,
+    localPath: '/private/worker/source.stl', rawBody: { token } };
+  const ready = { key: 'queued:ready', sku: 'READY', title: 'Ready part', quantity: 1, status: 'ready',
+    driveFile: { id: 'drive-ready', name: 'READY.form', modifiedTime: '', localPath: '/private/worker/ready.form' } };
+  let calls = 0;
+  const f = await fixture(t, { service: { ...normal, preparePreformBuildFromQueueItems: async () => {
+    calls++;
+    throw Object.assign(new Error('Decide whether to continue without missing files'), {
+      status: 409, code: 'PREFORM_FILES_CONFIRMATION_REQUIRED',
+      preflight: { fingerprint: 'f'.repeat(64), checkedCount: 2, readyCount: 1,
+        missingFiles: [missing], orientationRequired: [], entries: [ready, missing], localPath: '/private/worker' },
+    });
+  } } });
+  const submitted = await f.submit();
+  const failed = await f.finish(submitted.data.job.id);
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.error.code, 'PREFORM_FILES_CONFIRMATION_REQUIRED');
+  assert.equal(failed.error.preflight.fingerprint, 'f'.repeat(64));
+  assert.equal(failed.error.preflight.missingFiles[0].sku, 'MISSING');
+  assert.equal(calls, 1);
+  for (const preflight of [failed.error.preflight, f.storage.readJob(failed.id).error.preflight]) {
+    assert.doesNotMatch(JSON.stringify(preflight), /localPath|rawBody|\/private\/|fixture-worker-token/);
+  }
+});
+
 test('packing errors persist bounded collision diagnostics without raw scenes, paths or credentials', async t => {
   const normal = fakeService();
   const f = await fixture(t, { service: { ...normal, preparePreformBuildFromQueueItems: async () => {

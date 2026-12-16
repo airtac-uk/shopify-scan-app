@@ -72,6 +72,7 @@ function fixture(t, { capacity = 3, builds = [['A']], queueItems = [card(1)], fa
       if (name === './preformPartMetrics') return require('../preformPartMetrics');
       if (name === './preformModelImporter') return require('../preformModelImporter');
       if (name === './preformCandidatePlanner') return require('../preformCandidatePlanner');
+      if (name === './preformFilePreflight') return require('../preformFilePreflight');
       if (name === './pickListService') return { normalizeSku: (sku) => String(sku || '').toUpperCase() };
       if (name === './printQueueService') return require('../printQueueService');
       if (name === './preformProjects') return require('../preformProjects');
@@ -193,7 +194,7 @@ function fixture(t, { capacity = 3, builds = [['A']], queueItems = [card(1)], fa
     project = store.savePreformProjectRecord({ shop: 'shop-a', id: project.id, expectedRevision: project.revision, manifest: result.manifest });
     return { ...result, project };
   };
-  return { db, dir, store, calls, scenes, settings, manifest, form, act, insertCard, get project() { return project; } };
+  return { db, dir, store, calls, scenes, settings, manifest, form, act, insertCard, service: context.module.exports, get project() { return project; } };
 }
 
 test('release needs 90% height and 20% mass packing density; 30% is ideal rather than mandatory', () => {
@@ -350,7 +351,7 @@ for (const [label, options] of [
 
 test('fill mode still rejects missing files and missing saved STL orientations before opening a project', async (t) => {
   const f = fixture(t);
-  await assert.rejects(f.act('overstock', { parts: [{ sku: 'MISSING', fillRemaining: true }] }), /files are missing/);
+  await assert.rejects(f.act('overstock', { parts: [{ sku: 'MISSING', fillRemaining: true }] }), { code: 'PREFORM_FILES_CONFIRMATION_REQUIRED' });
   await assert.rejects(f.act('overstock', { parts: [{ sku: 'B', fillRemaining: true }], settings: { partOrientations: {} } }), { code: 'PRINT_ORIENTATION_REQUIRED' });
   assert.equal(f.calls.length, 0);
 });
@@ -716,7 +717,11 @@ test('missing parts only keep their own source cards pending, including legacy w
 test('new queued jobs with missing components do not block available work or complete unfinished source cards', async (t) => {
   const f = fixture(t);
   const incoming = { ...card(2, 'B'), childItems: [{ sku: 'MISSING', quantity: 2 }] }; f.insertCard(incoming);
-  const filled = await f.act('fill_queue', { queueItems: [incoming] });
+  await assert.rejects(f.act('fill_queue', { queueItems: [incoming] }), { code: 'PREFORM_FILES_CONFIRMATION_REQUIRED' });
+  assert.equal(f.calls.length, 0);
+  const check = await f.service.getPreformBuildPreflight({ items: [incoming], settings: f.settings });
+  const filled = await f.act('fill_queue', { queueItems: [incoming], settings: { ...f.settings,
+    filePreflight: { fingerprint: check.fingerprint, entries: check.entries, allowedMissingKeys: check.missingFiles.map(part => part.key) } } });
   assert.equal(filled.addedCount, 1);
   assert.equal(filled.unavailableParts[0].sku, 'MISSING');
   assert.deepEqual(clone(filled.unavailableParts[0].queueItemIds), [2]);
@@ -778,10 +783,9 @@ test('missing selected overstock rejects the whole addition without changing the
   const reservations = f.store.getPrintBuildReservations({ shop: 'shop-a' });
   for (const parts of [[{ sku: 'MISSING', quantity: 4 }], [{ sku: 'B', quantity: 2 }, { sku: 'MISSING', quantity: 4 }]]) {
     await assert.rejects(f.act('overstock', { parts }), (err) => {
-      assert.equal(err.status, 422);
-      assert.match(err.message, /Overstock was not added/);
-      assert.match(err.message, /MISSING/);
-      assert.match(err.message, /No changes were saved/);
+      assert.equal(err.status, 409);
+      assert.equal(err.code, 'PREFORM_FILES_CONFIRMATION_REQUIRED');
+      assert.equal(err.preflight.missingFiles[0].sku, 'MISSING');
       return true;
     });
     assert.equal(f.project.revision, 1);
@@ -888,6 +892,7 @@ function api(f) {
     store, resolveAuth: () => state.auth,
     fetchSheet: async () => ({ skuMap: new Map() }), buildCatalog: () => [{ sku: 'B', title: 'Adapter B', typeRaw: 'SLS' }],
     service: {
+      getPreformBuildPreflight: async ({ scope }) => require('../preformFilePreflight').createPreformFileCheck({ scope, entries: [] }),
       getPrintQueueOrientationKeys: () => [],
       getPendingPreformProjectParts: require('../preformBuildService').getPendingPreformProjectParts,
       getPreformProjectRecoveryStatus: async (args) => { state.recoveryCalls += 1; return state.recover(args); },

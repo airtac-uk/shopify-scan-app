@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createPreformWorkerStorage, workerError, normalizeShop, normalizeJobId, payloadDigest } = require('./preformWorkerStorage');
 const { normalizePreformProgress } = require('./preformProgress');
+const { normalizePreformFileCheck } = require('./preformFilePreflight');
 
 const UPDATE_OPERATIONS = new Set(['release', 'rebuild', 'repack', 'overstock', 'fill_queue', 'remove_overstock']);
 // IDs become FORM filenames in the local service, so validate them before any
@@ -49,6 +50,7 @@ function publicJob(job) {
 }
 function structuredError(error, { storage, shop } = {}) {
   const status = Number(error.status);
+  const preflight = normalizePreformFileCheck(error.preflight);
   const packingValidation = require('./preformPackingDiagnostics').normalizePreformPackingDiagnostics(error.packingValidation);
   let buildDiagnostics;
   if (error.code === 'PREFORM_PACKING_INVALID' && storage && shop) {
@@ -64,6 +66,7 @@ function structuredError(error, { storage, shop } = {}) {
     ...(error.code ? { code: String(error.code) } : {}),
     ...(packingValidation ? { packingValidation } : {}),
     ...(buildDiagnostics ? { buildDiagnostics } : {}),
+    ...(preflight ? { preflight } : {}),
     ...(Array.isArray(error.orientationRequired) ? { orientationRequired: error.orientationRequired } : {}) };
 }
 function redactWorkerData(value, token) {

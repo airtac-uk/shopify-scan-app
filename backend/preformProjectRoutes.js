@@ -6,11 +6,12 @@ const { getPreformReviewStatus, getPreformReviewFilename } = require('./preformR
 const { applySheetPackingFlags, canCageSheetRow, isPreformQueueItemEligible } = require('./printQueueService');
 const { preformErrorDiagnostics } = require('./preformPackingDiagnostics');
 const { getPreformPlanningContext, getPreformProjectPlanningItems } = require('./preformPlanningContext');
+const { FILE_CHECK_OPERATIONS, checkPreformOperationFiles } = require('./preformBuildPreflight');
 
 const PLANNING_OPERATIONS = new Set(['repack', 'rebuild', 'fill_queue']);
 function projectActionInput(body, revision) {
   return { operation: String(body?.operation || ''), revision, sceneKey: body?.sceneKey,
-    sku: body?.sku, queueItemIds: body?.queueItemIds,
+    sku: body?.sku, queueItemIds: body?.queueItemIds, preflight: body?.preflight,
     parts: Array.isArray(body?.parts) ? body.parts.map(part => ({ sku: part.sku,
       quantity: part.quantity, fillRemaining: part.fillRemaining === true })) : undefined };
 }
@@ -195,10 +196,55 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatal
     }
     return res.status(err.status || 500).json({ success: false, error: err.message || 'Saved build operation failed.',
       ...(err.code ? { code: err.code } : {}),
+      ...(err.preflight ? { preflight: err.preflight } : {}),
       ...preformErrorDiagnostics(err, { includeArtifact: Boolean(taskId) }),
       ...(err.workerJobId ? { workerJobId: err.workerJobId, mayStillBeRunning: err.mayStillBeRunning === true } : {}),
       ...projectStatus });
   }
+  router.post('/api/print-queue/preform-preflight', async (req, res) => {
+    let auth;
+    try {
+      auth = resolveAuth(req, res, { requireUser: true });
+      if (!auth) return;
+      const operation = String(req.body?.operation || 'prepare');
+      if (!FILE_CHECK_OPERATIONS.has(operation)) throw projectError('Unknown build operation.', 400);
+      let project = operation === 'prepare' ? null : load(auth.shop, req.body?.projectId);
+      if (project && (project.manifest.returnedToQueueAt || Number(req.body?.revision) !== project.revision)) {
+        throw projectError('This saved build changed. Refresh it before checking its files.');
+      }
+      const settings = store.getPrintQueueSettings({ shop: auth.shop });
+      const sheet = await fetchSheet();
+      if (project && ['repack', 'rebuild'].includes(operation)) {
+        project = { ...project, manifest: { ...project.manifest,
+          sourceQueueItems: applySheetPackingFlags({ items: project.manifest.sourceQueueItems || [], skuMap: sheet.skuMap }) } };
+      }
+      const reservations = store.getPrintBuildReservations({ shop: auth.shop });
+      const requestedIds = Array.isArray(req.body?.queueItemIds) ? new Set(req.body.queueItemIds.map(Number)) : null;
+      const items = ['prepare', 'fill_queue'].includes(operation)
+        ? applySheetPackingFlags({ items: store.getActivePrintQueueItems({ shop: auth.shop, queueKey: 'sls' }), skuMap: sheet.skuMap })
+          .filter(item => isPreformQueueItemEligible(item) && item.stageKey === 'needs_printed'
+            && !reservations[item.id] && (!requestedIds || requestedIds.has(Number(item.id)))) : [];
+      let parts = [];
+      if (operation === 'overstock') {
+        const requested = Array.isArray(req.body?.parts) ? req.body.parts : [];
+        if (!requested.length || requested.length > 100) throw projectError('Choose the overstock parts to add.', 400);
+        const catalog = new Map(buildCatalog({ skuMap: sheet.skuMap, queueKey: 'sls' })
+          .filter(item => !item.isRework).map(item => [item.sku, item]));
+        parts = requested.map(entry => {
+          const sku = String(entry.sku || '').trim().toUpperCase(), item = catalog.get(sku);
+          const quantity = entry.fillRemaining === true ? 1 : Number(entry.quantity);
+          if (!item || !Number.isInteger(quantity) || quantity < 1 || quantity > 1000) throw projectError('Choose an SLS catalog part and a valid quantity.', 400);
+          return { sku, quantity, title: item.title || sku, sourceType: 'catalog', purpose: 'overstock',
+            requiresCage: item.requiresCage === true, ...(entry.fillRemaining === true ? { fillRemaining: true } : {}) };
+        });
+      }
+      if (operation === 'prepare' && !items.length) throw projectError('No unallocated print jobs are eligible for PreForm.', 400);
+      const preflight = await checkPreformOperationFiles({ store, service, auth, operation, project, items, parts,
+        settings, input: projectActionInput(req.body, project?.revision), enforce: false });
+      res.setHeader('Cache-Control', 'private, no-store');
+      return res.json({ success: true, preflight });
+    } catch (err) { return fail(res, err, auth); }
+  });
   router.get('/api/preform-projects', (req, res) => {
     try {
       const auth = resolveAuth(req, res);
@@ -295,23 +341,12 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatal
       if (project.manifest.returnedToQueueAt) throw projectError('These parts were returned to the queue. Prepare a new build from Needs Printed.');
       if (Number(req.body?.revision) !== project.revision) throw projectError('This build changed in another session. Refresh it before trying again.');
       const operation = String(req.body?.operation || '');
-      if (req.body?.async === true && !['return_to_queue', 'approve'].includes(operation)) {
-        if (!['repack', 'rebuild', 'overstock', 'fill_queue', 'remove_overstock', 'release'].includes(operation)) throw projectError('Unknown build operation.', 400);
-        const input = projectActionInput(req.body, project.revision);
-        if (PLANNING_OPERATIONS.has(operation)) {
-          const reservations = operation === 'fill_queue' ? store.getPrintBuildReservations({ shop: auth.shop }) : {};
-          const requestedIds = Array.isArray(input.queueItemIds) ? new Set(input.queueItemIds.map(Number)) : null;
-          const incoming = operation === 'fill_queue' ? store.getActivePrintQueueItems({ shop: auth.shop, queueKey: 'sls' })
-            .filter(item => item.stageKey === 'needs_printed' && !reservations[item.id]
-              && (!requestedIds || requestedIds.has(Number(item.id)))) : [];
-          input.planning = getPreformPlanningContext({ store, shop: auth.shop, operation, projectId: project.id,
-            items: getPreformProjectPlanningItems(project, incoming), input });
-        }
-        return await taskRunner.respond({ res, auth, operation, projectId: project.id, input, handler: actOnPreformProject });
-      }
       const currentTask = store.getCurrentPreformTask?.({ shop: auth.shop });
       if (currentTask && ['queued', 'running', 'recovering'].includes(currentTask.status)
         && currentTask.id !== req.preformTaskId) {
+        if (req.body?.async === true && currentTask.operation === operation && currentTask.projectId === project.id) {
+          return res.status(202).json({ success: true, task: currentTask });
+        }
         return res.status(409).json({ success: false, task: currentTask,
           error: 'A build operation is already running. Follow its progress before changing saved builds.' });
       }
@@ -414,6 +449,17 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatal
           items: getPreformProjectPlanningItems(project, queueItems), input: projectActionInput(req.body, project.revision),
           taskId: req.preformTaskId });
       }
+      await checkPreformOperationFiles({ store, service, auth, operation, project, items: queueItems,
+        parts: parts.filter(part => operation === 'overstock').map(part => ({ ...part, sourceType: 'catalog', purpose: 'overstock' })),
+        settings, input: projectActionInput(req.body, project.revision), acknowledgment: req.body?.preflight,
+        acceptedPreflight: req.preformTaskId && req.preformTaskAuth ? req.body?.acceptedFilePreflight : undefined });
+      if (req.body?.async === true && !['return_to_queue', 'approve'].includes(operation)) {
+        if (!['repack', 'rebuild', 'overstock', 'fill_queue', 'remove_overstock', 'release'].includes(operation)) throw projectError('Unknown build operation.', 400);
+        const input = projectActionInput(req.body, project.revision);
+        input.acceptedFilePreflight = settings.filePreflight;
+        if (PLANNING_OPERATIONS.has(operation)) input.planning = settings.planning;
+        return await taskRunner.respond({ res, auth, operation, projectId: project.id, input, handler: actOnPreformProject });
+      }
       attemptedProject = project;
       attemptedOperation = operation;
       const result = await service.updateSavedPreformProject({ shop: auth.shop, project, sceneKey: String(req.body.sceneKey || ''), operation, parts, queueItems, settings,
@@ -431,8 +477,9 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, buildCatal
     } catch (err) {
       let project;
       if (attemptedProject && err.status !== 400) {
+        const preflightOnly = ['PRINT_ORIENTATION_REQUIRED', 'PREFORM_FILES_CONFIRMATION_REQUIRED'].includes(err.code);
         try {
-          project = store.recordPreformProjectFailure?.({ shop: auth.shop, id: attemptedProject.id,
+          if (!preflightOnly) project = store.recordPreformProjectFailure?.({ shop: auth.shop, id: attemptedProject.id,
             expectedRevision: attemptedProject.revision, operation: attemptedOperation, error: err });
         } catch (_) { /* Preserve the original operation error if its receipt cannot be stored. */ }
         project ||= store.getPreformProject({ shop: auth.shop, id: attemptedProject.id });

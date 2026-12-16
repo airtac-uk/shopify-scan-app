@@ -36,6 +36,7 @@ function fixture(script, { cached = [], initialProject = project() } = {}) {
     fetch: async (url, options = {}) => {
       const pathname = new URL(url, 'http://review.fixture').pathname;
       state.calls.push({ pathname, method: options.method || 'GET', ...(options.body ? { body: JSON.parse(options.body) } : {}) });
+      if (pathname.endsWith('/preform-preflight')) return response({ success: true, preflight: { fingerprint: 'checked-files', missingFiles: [], orientationRequired: [] } });
       if (pathname.endsWith('/actions')) return state.actionError
         ? response({ success: false, ...state.actionError, project: state.project }, false)
         : response({ success: true, project: state.project, repackedBuildCount: 1 });

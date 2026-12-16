@@ -13056,6 +13056,16 @@ html.theme-light .print-file-drop-hint { color: #38526b; }
 .print-build-reservation { font-size: 13px; font-weight: 700; }
 .print-build-reservation a { color: #f0bc76; }
 .print-build-selectors { display: flex; flex-wrap: wrap; gap: 12px; }
+.build-preflight-dialog { width: min(640px, calc(100vw - 48px)); max-height: calc(100vh - 64px); box-sizing: border-box; padding: 24px; border: 1px solid #d08a4a; border-radius: 12px; background: #171f29; color: #e7edf5; }
+.build-preflight-dialog::backdrop { background: #000b; }
+.build-preflight-dialog h2 { margin-top: 0; }
+.build-preflight-dialog p, .build-preflight-dialog li { line-height: 1.5; }
+.build-preflight-dialog ul { max-height: 40vh; overflow-y: auto; padding-left: 22px; overflow-wrap: anywhere; }
+.build-preflight-dialog li { margin: 9px 0; }
+.build-preflight-dialog__actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; margin-top: 22px; }
+.build-preflight-dialog__actions button { width: auto; min-height: 44px; padding: 10px 14px; border-radius: 7px; font-size: 14px; }
+.build-preflight-dialog__actions button:first-child { background: #324257; }
+html.theme-light .build-preflight-dialog { background: #fff; color: #172c41; }
 .print-build-selectors label { display: grid; gap: 5px; min-width: 240px; }
 .print-build-selectors select { width: 100%; padding: 9px; border-radius: 6px; }
 .print-build-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin: 16px 0; }

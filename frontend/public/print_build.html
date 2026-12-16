@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SLS Builds</title>
-  <link rel="stylesheet" href="css/style.css?v=project-approval-20261214" />
+  <link rel="stylesheet" href="css/style.css?v=build-file-preflight-20261216" />
   <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.164.1/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.164.1/examples/jsm/"}}</script>
   <script src="/js/theme-secret.js" defer></script>
 </head>
@@ -108,9 +108,18 @@
     </div>
   </div>
 </main>
+<dialog id="buildPreflightDialog" class="build-preflight-dialog" aria-labelledby="buildPreflightTitle" aria-describedby="buildPreflightDescription">
+  <h2 id="buildPreflightTitle">Some model files are unavailable</h2>
+  <p id="buildPreflightDescription"></p>
+  <ul id="buildPreflightFiles"></ul>
+  <div class="build-preflight-dialog__actions">
+    <button id="buildPreflightCancel" type="button" autofocus>Cancel — fix files first</button>
+    <button id="buildPreflightContinue" type="button">Continue with available parts</button>
+  </div>
+</dialog>
 <script src="/js/auth-guard.js"></script>
 <script src="/js/employee-shell.js"></script>
 <script src="/js/preform-task-progress.js?v=cage-review-20261214-2"></script>
-<script src="/js/print-build.js?v=project-approval-20261214"></script>
+<script src="/js/print-build.js?v=build-file-preflight-20261216"></script>
 </body>
 </html>

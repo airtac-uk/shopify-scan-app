@@ -2,6 +2,7 @@ const crypto = require('node:crypto');
 const fetch = require('node-fetch');
 const { normalizePreformProgress, notifyPreformProgress } = require('./preformProgress');
 const { normalizePreformPackingDiagnostics, normalizePreformBuildDiagnostics } = require('./preformPackingDiagnostics');
+const { normalizePreformFileCheck } = require('./preformFilePreflight');
 
 const OPERATIONS = new Set(['prepare', 'update', 'preview']);
 const JOB_STATUSES = new Set(['queued', 'running', 'succeeded', 'failed']);
@@ -199,6 +200,8 @@ function createPreformWorkerClient({ fetchImpl = fetch, env = process.env, sleep
             const error = workerError(redact(details.message || 'The remote build failed.', config),
               Number(details.status) || 502, details.code || 'PREFORM_WORKER_JOB_FAILED');
             if (Array.isArray(details.orientationRequired)) error.orientationRequired = details.orientationRequired;
+            const preflight = normalizePreformFileCheck(details.preflight, { redact: value => redact(value, config) });
+            if (preflight) error.preflight = preflight;
             const packingValidation = normalizePreformPackingDiagnostics(details.packingValidation, { redact: value => redact(value, config) });
             if (packingValidation) error.packingValidation = packingValidation;
             if (details.code === 'PREFORM_PACKING_INVALID') {

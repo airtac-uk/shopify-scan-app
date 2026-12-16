@@ -188,6 +188,38 @@ test('terminal failures retain orientation details, status and job ID without re
   assert.equal(f.requests.length, 1);
 });
 
+test('terminal file-check decisions preserve bounded public preflight details without leaking worker fields', async () => {
+  const missing = { key: 'queued:missing', sku: 'MISSING', title: 'Missing part', quantity: 2,
+    status: 'missing', reason: `Unavailable /private/worker/source.stl ${token}`,
+    localPath: '/private/worker/source.stl', rawBody: { token } };
+  const ready = { key: 'queued:ready', sku: 'READY', title: 'Ready part', quantity: 1,
+    status: 'ready', driveFile: { id: 'drive-ready', name: 'READY.form', modifiedTime: '', localPath: '/private/worker/ready.form' } };
+  const preflight = { fingerprint: 'f'.repeat(64), checkedCount: 2, readyCount: 1,
+    missingFiles: [missing], orientationRequired: [], entries: [ready, missing], localPath: '/private/worker' };
+  const f = fixture([job('failed', { error: { status: 409, code: 'PREFORM_FILES_CONFIRMATION_REQUIRED',
+    message: 'Decide whether to continue without missing files', preflight } })]);
+  await assert.rejects(f.client.runJob(input), error => {
+    assert.equal(error.code, 'PREFORM_FILES_CONFIRMATION_REQUIRED');
+    assert.equal(error.status, 409);
+    assert.equal(error.mayStillBeRunning, false);
+    assert.equal(error.preflight.fingerprint, preflight.fingerprint);
+    assert.equal(error.preflight.readyCount, 1);
+    assert.equal(error.preflight.missingFiles[0].sku, 'MISSING');
+    assert.doesNotMatch(JSON.stringify(error.preflight), /localPath|rawBody|\/private\/|fixture-worker-token/);
+    return true;
+  });
+  assert.equal(f.requests.length, 1, 'a missing-file decision must never automatically resubmit packing');
+});
+
+test('malformed file-check metadata is omitted from terminal worker errors', async () => {
+  const f = fixture([job('failed', { error: { status: 409, code: 'PREFORM_FILES_CONFIRMATION_REQUIRED',
+    message: 'Model files need review', preflight: { fingerprint: 'not-a-fingerprint', localPath: '/private/worker' } } })]);
+  await assert.rejects(f.client.runJob(input), error => {
+    assert.equal(error.preflight, undefined);
+    return true;
+  });
+});
+
 test('terminal packing failures forward only bounded safe collision diagnostics', async () => {
   const collisionPairs = Array.from({ length: 20 }, () => ({ kind: 'external', rawScene: { token }, models: [
     { id: 'cage-a', type: 'cage', name: `SHIM x20 ${token}`, localPath: '/private/model.form' },

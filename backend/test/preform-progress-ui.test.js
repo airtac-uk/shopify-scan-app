@@ -34,7 +34,8 @@ function fixture({ stored = new Map(), script } = {}) {
       calls.push({ url, options });
       if (state.error && url.startsWith('/api/preform-tasks/')) throw new Error(state.error);
       let data;
-      if (url.startsWith('/api/preform-tasks/')) data = { success: true, task: state.current };
+      if (url.endsWith('/preform-preflight')) data = { success: true, preflight: { fingerprint: 'checked-files', missingFiles: [], orientationRequired: [] } };
+      else if (url.startsWith('/api/preform-tasks/')) data = { success: true, task: state.current };
       else if (options.method === 'POST') data = state.postError ? { success: false, ...state.postError } : { success: true, task: state.postTask };
       else if (url === '/api/preform-projects') data = { success: true, projects: [project()] };
       else if (url.endsWith('/recovery')) data = { success: true, revision: 2, recovery: { entries: [] } };
@@ -42,7 +43,7 @@ function fixture({ stored = new Map(), script } = {}) {
         || { ...project(), id: decodeURIComponent(url.split('/').at(-1)) } };
       else if (url.startsWith('/api/print-queue?')) { state.queueRefreshes += 1; data = { success: true, items: [] }; }
       else data = { success: true, items: [], requirements: [], project: project() };
-      const status = url.startsWith('/api/preform-tasks/') ? state.currentStatus : state.postError && options.method === 'POST' ? 409 : 200;
+      const status = url.endsWith('/preform-preflight') ? 200 : url.startsWith('/api/preform-tasks/') ? state.currentStatus : state.postError && options.method === 'POST' ? 409 : 200;
       return { ok: status < 400, status, json: async () => {
         if (state.unreadable && url.startsWith('/api/preform-tasks/')) throw new Error('HTML response');
         return clone(data);
@@ -174,9 +175,9 @@ test('review actions request async work once, stay busy, then apply the saved ta
   f.state.postTask = running({ operation: 'repack', projectId: 'project-1' });
   await f.run('actOnBuild("repack")');
   assert.equal(f.run('buildBusy'), true);
-  assert.equal(JSON.parse(f.calls.find(call => call.options.method === 'POST').options.body).async, true);
+  assert.equal(JSON.parse(f.calls.find(call => call.url.endsWith('/actions')).options.body).async, true);
   await f.run('actOnBuild("repack")');
-  assert.equal(f.calls.filter(call => call.options.method === 'POST').length, 1);
+  assert.equal(f.calls.filter(call => call.url.endsWith('/actions') && call.options.method === 'POST').length, 1);
   f.state.current = { ...f.state.postTask, status: 'succeeded', result: { success: true, project: project(), repackedBuildCount: 1 } };
   await f.tick();
   assert.equal(f.run('buildBusy'), false);
@@ -226,7 +227,7 @@ test('workspace prepare and project-action conflicts attach to the running task 
     f.state.postError = { error: 'Another build is running.', task: running({ operation: 'repack', projectId: 'other-project' }) };
     await f.run(operation === 'prepare' ? 'prepareSlsBuilds()' : 'actOnBuild("repack")');
     assert.equal(f.run('buildBusy'), true);
-    assert.equal(f.calls.filter(call => call.options.method === 'POST').length, 1);
+    assert.equal(f.calls.filter(call => call.options.method === 'POST' && !call.url.endsWith('/preform-preflight')).length, 1);
     assert.equal(f.run('savedProject.reviewStatus.level'), 'ok');
   }
 });

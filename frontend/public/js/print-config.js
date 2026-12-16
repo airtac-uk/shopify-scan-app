@@ -744,7 +744,10 @@ function renderOrientationWalkthrough() {
   const clearUnused = document.getElementById('printOrientationClearUnusedBtn');
   if (clearUnused) clearUnused.disabled = orientationLoading;
   const back = document.getElementById('printOrientationReturnBtn');
-  if (back) back.hidden = !complete;
+  if (back) {
+    back.hidden = !complete;
+    back.href = orientationBuildReturnUrl();
+  }
   for (const id of ['printConfigSourcePanel', 'printConfigSourceControls', 'printOrientationLookupForm', 'printOrientationSavedList']) {
     const el = document.getElementById(id);
     if (el) el.hidden = active;
@@ -820,10 +823,22 @@ async function continueOrientationWalkthrough() {
     disposeOrientationViewer();
     orientationCurrentEuler = null;
     renderOrientationWalkthrough();
-    setWalkthroughMessage('No files currently require orientation. Return to Print Queue and choose Prepare SLS Builds.', 'success');
+    setWalkthroughMessage('Orientations are ready. Return to SLS builds and run the file check again before packing.', 'success');
     return;
   }
   await loadWalkthroughPart(urgentOrientationRequirements[0].sku);
+}
+
+function orientationBuildReturnUrl() {
+  const fallback = '/print_build.html?orientationReady=1';
+  const requested = new URLSearchParams(window.location.search).get('returnTo');
+  if (!requested) return fallback;
+  try {
+    const target = new URL(requested, window.location.origin);
+    if (target.origin !== window.location.origin || target.pathname !== '/print_build.html') return fallback;
+    target.searchParams.set('orientationReady', '1');
+    return `${target.pathname}${target.search}`;
+  } catch (_) { return fallback; }
 }
 
 async function startOrientationWalkthrough(preferredSku = '') {

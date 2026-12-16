@@ -218,6 +218,7 @@ function fixture(t, { files = [file('A'), file('B')], capacity = 2, partMassKg =
       if (name === './preformPartMetrics') return require('../preformPartMetrics');
       if (name === './preformModelImporter') return require('../preformModelImporter');
       if (name === './preformCandidatePlanner') return require('../preformCandidatePlanner');
+      if (name === './preformFilePreflight') return require('../preformFilePreflight');
       return require(name);
     },
   });
@@ -228,6 +229,13 @@ function fixture(t, { files = [file('A'), file('B')], capacity = 2, partMassKg =
   const preformCalls = () => calls.filter((call) => call.path.startsWith('/v1/'));
   const mediaCalls = () => calls.filter((call) => call.search.includes('alt=media'));
   return { root, calls, forms, scenes, service, settings, prepare, preformCalls, mediaCalls };
+}
+
+async function approvedMissingSettings(f, items, overrides = {}) {
+  const settings = { ...f.settings, ...overrides };
+  const check = await f.service.getPreformBuildPreflight({ items, settings });
+  return { ...settings, filePreflight: { fingerprint: check.fingerprint, scope: {}, entries: check.entries,
+    allowedMissingKeys: check.missingFiles.map(part => part.key) } };
 }
 
 test('mixed quantities overflow into three complete builds, exactly once, with 4 mm between parts and 5 mm at walls', async (t) => {
@@ -460,7 +468,7 @@ test('explicit recovery during Repack All includes newly available oriented part
   const files = [file('A')];
   const f = fixture(t, { files });
   const items = [item('A'), item('B', 1, { id: 2 })];
-  const initial = await f.prepare(items);
+  const initial = await f.prepare(items, await approvedMissingSettings(f, items));
   initial.manifest.sourceQueueItems = items;
   files.push(file('B'));
   const recovered = await f.service.updateSavedPreformProject({
@@ -823,7 +831,7 @@ test('retrying missing files accepts recovered FORM parts and retains existing n
   const files = [file('A', { name: 'A.form' })];
   const f = fixture(t, { files });
   const items = [item('A'), item('B', 1, { id: 2 })];
-  const initial = await f.prepare(items, { partOrientations: {} });
+  const initial = await f.prepare(items, await approvedMissingSettings(f, items, { partOrientations: {} }));
   assert.equal(initial.manifest.missingFiles.length, 1);
   initial.manifest.sourceQueueItems = items;
   files.push(file('B', { name: 'B.form' }));
@@ -1029,7 +1037,8 @@ test('API errors preserve the server message and never save an unpacked scene', 
 
 test('missing model files keep the result partial so queue cards stay in Needs Printed', async (t) => {
   const f = fixture(t, { files: [file('A')] });
-  const result = await f.prepare([item('A'), item('MISSING', 1, { id: 2 })]);
+  const items = [item('A'), item('MISSING', 1, { id: 2 })];
+  const result = await f.prepare(items, await approvedMissingSettings(f, items));
   assert.equal(result.hasBuildIssues, true);
   assert.equal(result.partialBuild, true);
   assert.equal(result.manifest.missingFiles[0].sku, 'MISSING');
@@ -1068,6 +1077,8 @@ function route(f, items, settings = f.settings, taskRunner, taskStore) {
       },
     },
     getPrintQueueOrientationKeys: f.service.getPrintQueueOrientationKeys,
+    getPreformBuildPreflight: f.service.getPreformBuildPreflight,
+    checkPreformOperationFiles: require('../preformBuildPreflight').checkPreformOperationFiles,
     getDriveModelFileForSku: f.service.getDriveModelFileForSku,
     getOrientationFileStatus: f.service.getPrintPartOrientationStatus,
     preparePreformBuildFromQueueItems: f.service.preparePreformBuildFromQueueItems,
@@ -1161,7 +1172,13 @@ test('the build endpoint leaves all queue cards in place after a packing error o
   assert.equal(result.status, 500);
   assert.deepEqual(result.moved, []);
   const partial = fixture(t, { files: [file('A')] });
-  const partialResult = await route(partial, [item('A'), item('MISSING', 1, { id: 2 })])();
+  const call = route(partial, [item('A'), item('MISSING', 1, { id: 2 })]);
+  const check = await call();
+  assert.equal(check.status, 409);
+  assert.equal(check.data.code, 'PREFORM_FILES_CONFIRMATION_REQUIRED');
+  assert.equal(partial.preformCalls().length, 0);
+  const partialResult = await call({ preflight: { fingerprint: check.data.preflight.fingerprint,
+    allowMissing: true, missingKeys: check.data.preflight.missingFiles.map(part => part.key) } });
   assert.equal(partialResult.status, 200);
   assert.equal(partialResult.data.hasBuildIssues, true);
   assert.deepEqual(partialResult.moved, []);
@@ -1314,3 +1331,81 @@ for (const fileName of ['assembly.step', 'BRACKET.STP']) {
     assert.deepEqual(clean(result.manifest.missingFiles), []);
   });
 }
+
+
+test('metadata preflight checks every available, missing and unoriented model without touching PreForm or downloading bytes', async t => {
+  const f = fixture(t);
+  const check = await f.service.getPreformBuildPreflight({ items: [item('A'), item('B'), item('MISSING')],
+    settings: { partOrientations: { A: saved(file('A')) } } });
+  assert.equal(check.checkedCount, 3);
+  assert.equal(check.readyCount, 1);
+  assert.equal(check.missingFiles[0].sku, 'MISSING');
+  assert.equal(check.orientationRequired[0].sku, 'B');
+  assert.equal(f.preformCalls().length, 0);
+  assert.equal(f.mediaCalls().length, 0);
+});
+
+test('a newly available unoriented model blocks all downloading and PreForm work after a missing-file check', async t => {
+  const files = [file('A')], f = fixture(t, { files });
+  const items = [item('A'), item('B')];
+  const settings = await approvedMissingSettings(f, items);
+  files.push(file('B'));
+  await assert.rejects(f.prepare(items, settings), error => {
+    assert.equal(error.code, 'PRINT_ORIENTATION_REQUIRED');
+    assert.equal(error.orientationRequired[0].sku, 'B');
+    return true;
+  });
+  assert.equal(f.mediaCalls().length, 0);
+  assert.equal(f.preformCalls().length, 0);
+});
+
+test('a media download failure stops before PreForm and can only be skipped by explicit consent for that file snapshot', async t => {
+  const f = fixture(t, { failDownload: 'file-B' });
+  const items = [item('A'), item('B')];
+  const checked = await f.service.getPreformBuildPreflight({ items, settings: f.settings });
+  let decision;
+  await assert.rejects(f.prepare(items, { filePreflight: { fingerprint: checked.fingerprint, entries: checked.entries } }), error => {
+    assert.equal(error.code, 'PREFORM_FILES_CONFIRMATION_REQUIRED');
+    assert.equal(error.preflight.fingerprint, checked.fingerprint);
+    assert.equal(error.preflight.missingFiles[0].sku, 'B');
+    decision = error.preflight;
+    return true;
+  });
+  assert.equal(f.preformCalls().length, 0);
+  const failedDownloads = f.mediaCalls().filter(call => call.path.endsWith('/file-B')).length;
+  const result = await f.prepare(items, { filePreflight: { fingerprint: checked.fingerprint, entries: checked.entries,
+    allowedMissingKeys: decision.missingFiles.map(part => part.key) } });
+  assert.equal(result.manifest.parts.length, 1);
+  assert.equal(result.manifest.parts[0].sku, 'A');
+  assert.equal(result.manifest.missingFiles[0].sku, 'B');
+  assert.equal(f.mediaCalls().filter(call => call.path.endsWith('/file-B')).length, failedDownloads, 'explicitly skipped unavailable bytes are not fetched again');
+});
+
+test('consent to a missing model never permits a different model download failure', async t => {
+  const f = fixture(t, { files: [file('B')], failDownload: 'file-B' });
+  const items = [item('MISSING'), item('B')];
+  const settings = await approvedMissingSettings(f, items);
+  await assert.rejects(f.prepare(items, settings), error => {
+    assert.equal(error.code, 'PREFORM_FILES_CONFIRMATION_REQUIRED');
+    assert.ok(error.preflight.missingFiles.some(part => part.sku === 'B'));
+    return true;
+  });
+  assert.equal(f.preformCalls().length, 0);
+});
+
+
+test('a saved cached part never hides a fresh pending quantity of the same SKU during file checks', async t => {
+  const f = fixture(t, { files: [file('A', { modifiedTime: 'new-version' })] });
+  const check = await f.service.getPreformBuildPreflight({ parts: [
+    { sku: 'A', quantity: 1, sourceType: 'catalog', _preflightSaved: true, localPath: '/cached/A.stl',
+      driveFileId: 'file-A', driveFileName: 'A.stl', driveModifiedTime: 'old-version', orientation: zero },
+    { sku: 'A', quantity: 2, sourceType: 'catalog' },
+  ], settings: { partOrientations: {} } });
+  assert.equal(check.checkedCount, 2);
+  assert.equal(check.readyCount, 1);
+  assert.equal(check.orientationRequired[0].sku, 'A');
+  assert.equal(check.orientationRequired[0].driveFile.modifiedTime, 'new-version');
+  assert.ok(check.entries.find(entry => entry.key.startsWith('SAVED:')));
+  assert.equal(f.preformCalls().length, 0);
+  assert.equal(f.mediaCalls().length, 0);
+});

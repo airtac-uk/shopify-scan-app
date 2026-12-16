@@ -57,6 +57,7 @@ const {
   uploadPrintModelToDrive,
   getPendingPreformProjectParts,
   getPreformProjectRecoveryStatus,
+  getPreformBuildPreflight,
   getDriveModelFileForSku,
   getPrintQueueOrientationKeys,
   getPrintPartOrientationStatus: getOrientationFileStatus,
@@ -68,6 +69,7 @@ const {
 const { preparePreformBuildFromQueueItems, updateSavedPreformProject, openDriveModelFileStreamForSku,
   sendPreformArtifact, isRemotePreformManifest, completePreformWorkerRequest } = require('./preformExecutionService');
 const { createPreformProjectRouter, serializePreformProject, prepareAndSavePreformProject } = require('./preformProjectRoutes');
+const { checkPreformOperationFiles } = require('./preformBuildPreflight');
 const { createPrintUploadRouter } = require('./printUploadRoutes');
 const { createFdmPrinterRouter } = require('./fdmPrinterRoutes');
 const { openFdmDriveFile } = require('./fdmDriveFiles');
@@ -6431,18 +6433,12 @@ router.post('/api/print-queue/preform-build', async function preparePrintQueueBu
         error: 'PreForm build preparation is only available for the SLS / Adapter print queue.',
       });
     }
-    if (req.body?.async === true) {
-      const reservations = sessionsStore.getPrintBuildReservations({ shop: auth.shop });
-      const items = sessionsStore.getActivePrintQueueItems({ shop: auth.shop, queueKey })
-        .filter(item => item.stageKey === DEFAULT_PRINT_QUEUE_STAGE && !reservations[item.id]);
-      const planning = getPreformPlanningContext({ store: sessionsStore, shop: auth.shop, items,
-        operation: 'prepare', input: { queueKey } });
-      return await preformTaskRunner.respond({ res, auth, operation: 'prepare', input: { queueKey, planning },
-        handler: preparePrintQueueBuild });
-    }
     const currentTask = sessionsStore.getCurrentPreformTask?.({ shop: auth.shop });
     if (currentTask && ['queued', 'running', 'recovering'].includes(currentTask.status)
       && currentTask.id !== req.preformTaskId) {
+      if (req.body?.async === true && currentTask.operation === 'prepare' && !currentTask.projectId) {
+        return res.status(202).json({ success: true, task: currentTask });
+      }
       return res.status(409).json({ success: false, task: currentTask,
         error: 'A build operation is already running. Follow its progress before starting another.' });
     }
@@ -6463,21 +6459,15 @@ router.post('/api/print-queue/preform-build', async function preparePrintQueueBu
     }
 
     const printQueueSettings = sessionsStore.getPrintQueueSettings({ shop: auth.shop });
-    const orientationRequired = await findPrintQueueOrientationRequirements({
-      shop: auth.shop,
-      items: needsPrintedItems,
-      settings: printQueueSettings,
-    });
-    if (orientationRequired.length > 0) {
-      const flagged = sessionsStore.flagPrintOrientationRequests({
-        shop: auth.shop, requirements: orientationRequired, requestedBy: auth.userId,
-      });
-      return res.status(409).json({
-        success: false,
-        code: 'PRINT_ORIENTATION_REQUIRED',
-        error: 'Urgent model orientations are required before preparing this build.',
-        orientationRequired: flagged,
-      });
+    await checkPreformOperationFiles({ store: sessionsStore,
+      service: { getPreformBuildPreflight, getPrintQueueOrientationKeys }, auth, operation: 'prepare',
+      items: needsPrintedItems, settings: printQueueSettings, input: { queueKey }, acknowledgment: req.body?.preflight,
+      acceptedPreflight: req.preformTaskId && req.preformTaskAuth ? req.body?.acceptedFilePreflight : undefined });
+    if (req.body?.async === true) {
+      const planning = getPreformPlanningContext({ store: sessionsStore, shop: auth.shop, items: needsPrintedItems,
+        operation: 'prepare', input: { queueKey } });
+      return await preformTaskRunner.respond({ res, auth, operation: 'prepare',
+        input: { queueKey, planning, preflight: req.body?.preflight, acceptedFilePreflight: printQueueSettings.filePreflight }, handler: preparePrintQueueBuild });
     }
 
     const orientationSkus = getPrintQueueOrientationKeys(needsPrintedItems);
@@ -6528,6 +6518,7 @@ router.post('/api/print-queue/preform-build', async function preparePrintQueueBu
       success: false,
       error: err.message || 'Server error',
       ...(err.code ? { code: err.code } : {}),
+      ...(err.preflight ? { preflight: err.preflight } : {}),
       ...preformErrorDiagnostics(err, { includeArtifact: Boolean(req.preformTaskId) }),
       ...(err.workerJobId ? { workerJobId: err.workerJobId, mayStillBeRunning: err.mayStillBeRunning === true } : {}),
     });
@@ -8692,7 +8683,7 @@ router.use(createPreformTaskRouter({ store: sessionsStore, resolveAuth: resolveA
 router.use(createPreformProjectRouter({
   store: sessionsStore, resolveAuth: resolveAuthenticatedRequest, taskRunner: preformTaskRunner,
   fetchSheet: fetchPickListSheet, buildCatalog: buildPrintCatalogFromSheet,
-  service: { updateSavedPreformProject, getPrintQueueOrientationKeys, getPendingPreformProjectParts, getPreformProjectRecoveryStatus,
+  service: { updateSavedPreformProject, getPrintQueueOrientationKeys, getPendingPreformProjectParts, getPreformProjectRecoveryStatus, getPreformBuildPreflight,
     sendPreformArtifact, isRemotePreformManifest, completePreformWorkerRequest },
 }));
 

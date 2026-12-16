@@ -52,6 +52,7 @@ function fixture(t, { remote = true, failUpdate = false, failCommit = false, art
       args.res.end('remote bytes');
     },
     getPrintQueueOrientationKeys: require('../preformBuildService').getPrintQueueOrientationKeys,
+    getPreformBuildPreflight: async ({ scope }) => require('../preformFilePreflight').createPreformFileCheck({ scope, entries: [] }),
     getPendingPreformProjectParts: () => clone(pendingParts),
     getPreformProjectRecoveryStatus: async args => { recoveryCalls.push(args); return clone(recovery); },
     updateSavedPreformProject: async args => {
@@ -73,6 +74,8 @@ function fixture(t, { remote = true, failUpdate = false, failCommit = false, art
     store: { ...store,
       ...(failCommit ? { savePreformProjectRecord: () => { throw new Error('Database commit failed'); } } : {}),
       getPrintQueueSettings: () => ({ driveFolderIds: ['model-folder'] }),
+      getActivePrintQueueItems: () => db.prepare("SELECT * FROM print_queue_items WHERE shop=? AND removedAt IS NULL").all(shop)
+        .map(row => ({ ...row, childItems: JSON.parse(row.childItemsJson || '[]') })),
       getPrintPartOrientationsForSkus: ({ skus }) => {
         orientationLookups.push([...skus]);
         return { A: { orientation: { x: 0, y: 0, z: 0 } }, B: { orientation: { x: 0.2, y: 0, z: 0 } } };
@@ -397,7 +400,7 @@ for (const operation of ['repack', 'rebuild']) {
     assert.equal(result.data.code, 'PRINT_ORIENTATION_REQUIRED');
     assert.equal(f.updates.length, 0, 'no worker geometry operation starts');
     assert.equal(f.flags[0].requirements[0].sku, 'B');
-    assert.equal(f.project().reviewError.code, 'PRINT_ORIENTATION_REQUIRED');
+    assert.equal(f.project().reviewError, before.reviewError, 'file-check failures do not invalidate the previous layout');
     assert.equal(f.project().revision, before.revision);
     assert.deepEqual(f.project().manifest, before.manifest);
     assert.deepEqual(f.store.getPrintBuildReservations({ shop }), reservations);
@@ -621,12 +624,76 @@ test('async orientation preflight failures keep their actionable flags and last 
     pendingParts: [{ sku: 'B', quantity: 1 }],
   });
   const response = await f.call('POST', '/api/preform-projects/:id/actions', { body: { operation: 'repack', async: true } });
-  assert.equal(response.status, 202);
-  await f.taskRunner.waitForIdle();
-  const task = f.store.getPreformTask({ shop, id: response.data.task.id });
-  assert.equal(task.status, 'failed');
-  assert.equal(task.error.code, 'PRINT_ORIENTATION_REQUIRED');
-  assert.equal(task.error.orientationRequired[0].sku, 'B');
-  assert.match(task.error.project.reviewDownloadUrl, /\/review$/);
+  assert.equal(response.status, 409);
+  assert.equal(response.data.code, 'PRINT_ORIENTATION_REQUIRED');
+  assert.equal(response.data.orientationRequired[0].sku, 'B');
+  assert.match(response.data.project.reviewDownloadUrl, /\/review$/);
+  assert.equal(f.store.getCurrentPreformTask({ shop }), null);
   assert.equal(f.updates.length, 0);
+});
+
+
+for (const operation of ['prepare', 'repack', 'rebuild', 'fill_queue', 'overstock']) {
+  test(`${operation} file preflight is authenticated and creates no worker request or build task`, async t => {
+    const f = fixture(t, { catalogItems: [{ sku: 'B', title: 'Part B' }] });
+    f.db.prepare("INSERT INTO print_queue_items (shop,id,stageKey,sourceType,sku,quantity,childItemsJson) VALUES (?,2,'needs_printed','catalog','B',1,'[]')").run(shop);
+    const entry = { sku: 'B', sourceType: 'catalog', quantity: 1, status: 'missing', reason: 'No matching file' };
+    f.service.getPreformBuildPreflight = async ({ scope }) => require('../preformFilePreflight').createPreformFileCheck({ scope, entries: [entry] });
+    const body = { operation, projectId: f.project().id, revision: 1, sceneKey: 'scene-1', sku: 'B', parts: [{ sku: 'B', quantity: 1 }] };
+    const denied = await f.call('POST', '/api/print-queue/preform-preflight', { auth: null, body });
+    assert.equal(denied.status, 401);
+    const checked = await f.call('POST', '/api/print-queue/preform-preflight', { body });
+    assert.equal(checked.status, 200);
+    assert.equal(checked.data.preflight.missingFiles[0].sku, 'B');
+    assert.equal(f.updates.length, 0);
+    assert.equal(f.store.getCurrentPreformTask({ shop }), null);
+    assert.equal(f.project().revision, 1);
+  });
+}
+
+test('saved-build missing files require explicit matching consent before a background task is accepted', async t => {
+  const f = fixture(t);
+  f.service.getPreformBuildPreflight = async ({ scope }) => require('../preformFilePreflight').createPreformFileCheck({ scope,
+    entries: [{ sku: 'B', sourceType: 'catalog', quantity: 1, status: 'missing', reason: 'Missing file' }] });
+  const body = { operation: 'repack', async: true, projectId: f.project().id, revision: 1 };
+  const checked = await f.call('POST', '/api/print-queue/preform-preflight', { body });
+  const blocked = await f.call('POST', '/api/preform-projects/:id/actions', { body });
+  assert.equal(blocked.status, 409);
+  assert.equal(blocked.data.code, 'PREFORM_FILES_CONFIRMATION_REQUIRED');
+  assert.equal(f.updates.length, 0);
+  assert.equal(f.store.getCurrentPreformTask({ shop }), null);
+  const accepted = await f.call('POST', '/api/preform-projects/:id/actions', { body: { ...body,
+    preflight: { fingerprint: checked.data.preflight.fingerprint, allowMissing: true,
+      missingKeys: checked.data.preflight.missingFiles.map(part => part.key) } } });
+  assert.equal(accepted.status, 202);
+  await f.taskRunner.waitForIdle();
+  assert.equal(f.updates.length, 1);
+  assert.deepEqual(f.updates[0].settings.filePreflight.allowedMissingKeys, checked.data.preflight.missingFiles.map(part => part.key));
+});
+
+
+test('a confirmed download failure remains excluded after its asynchronous task becomes current', async t => {
+  const f = fixture(t);
+  const entry = { sku: 'B', sourceType: 'catalog', quantity: 1, status: 'ready',
+    driveFile: { id: 'file-B', name: 'B.stl', modifiedTime: 'version-1' } };
+  f.service.getPreformBuildPreflight = async ({ scope }) => require('../preformFilePreflight').createPreformFileCheck({ scope, entries: [entry] });
+  const body = { operation: 'repack', async: true, projectId: f.project().id, revision: 1 };
+  const checked = await f.call('POST', '/api/print-queue/preform-preflight', { body });
+  const check = checked.data.preflight;
+  const failed = f.store.startPreformTask({ shop, userId: 'operator', operation: 'repack', projectId: f.project().id,
+    input: { operation: 'repack' }, runToken: 'failed-download' }).task;
+  f.store.updatePreformTask({ shop, id: failed.id, expectedRunToken: 'failed-download', status: 'failed',
+    error: { code: 'PREFORM_FILES_CONFIRMATION_REQUIRED', preflight: { ...check,
+      entries: check.entries.map(item => ({ ...item, status: 'missing', reason: 'Media download failed' })) } } });
+  const retryCheck = await f.call('POST', '/api/print-queue/preform-preflight', { body });
+  assert.equal(retryCheck.data.preflight.missingFiles[0].sku, 'B');
+  const accepted = await f.call('POST', '/api/preform-projects/:id/actions', { body: { ...body,
+    preflight: { fingerprint: check.fingerprint, allowMissing: true,
+      missingKeys: retryCheck.data.preflight.missingFiles.map(item => item.key) } } });
+  assert.equal(accepted.status, 202);
+  await f.taskRunner.waitForIdle();
+  assert.equal(f.updates.length, 1);
+  assert.deepEqual(f.updates[0].settings.filePreflight.allowedMissingKeys, retryCheck.data.preflight.missingFiles.map(item => item.key));
+  const completed = f.store.getPreformTask({ shop, id: accepted.data.task.id });
+  assert.equal(completed.status, 'succeeded');
 });

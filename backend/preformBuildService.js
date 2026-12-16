@@ -14,6 +14,7 @@ const { CAGE_FRAME_CLEARANCE_CHECK } = require('./preformPackingValidation');
 const { createPreformModelImporter } = require('./preformModelImporter');
 const { createPreformPartMetricsCache, readNativePartMetrics, estimatePlanningCost } = require('./preformPartMetrics');
 const { createPreformCandidatePlanner, assignPlanningPriorities } = require('./preformCandidatePlanner');
+const { filePartKey, createPreformFileCheck, normalizePreformFileCheck } = require('./preformFilePreflight');
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 const DRIVE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
@@ -1059,6 +1060,10 @@ function toPreformOrientation(orientation) {
 
 function getMatchingPartOrientation({ part, file, settings = {} }) {
   if (!file?.id || getFileExtension(file.name) === 'form') return null;
+  if (part._preflightSaved === true && String(part.driveFileId || `CACHED:${getPartOrientationKey(part)}`) === String(file.id)
+    && String(part.driveModifiedTime || '') === String(file.modifiedTime || '') && normalizePreformOrientation(part.orientation)) {
+    return { orientation: normalizePreformOrientation(part.orientation), lockMode: part.lockMode || PREFORM_ROTATION_LOCK, updatedAt: part.orientationUpdatedAt || null };
+  }
   const orientations = settings.partOrientations && typeof settings.partOrientations === 'object'
     ? settings.partOrientations
     : {};
@@ -2304,24 +2309,30 @@ function namePreformJobs(jobs, existingNames = new Set()) {
   });
 }
 
-async function resolvePreformBuildParts(buildParts, settings, buildDir) {
+async function inspectPreformBuildParts(buildParts, settings) {
   const resolvedParts = [];
   const orientationRequired = [];
   const missingFiles = [];
   const skippedCustomItems = [];
+  const entries = [];
   let checkedCount = 0;
   reportPreformProgress({ stage: 'checking_files', completed: 0, total: buildParts.length, unit: 'files' });
 
   for (const part of buildParts) {
     try {
       let file = null;
-      if (part.sourceType === 'custom') {
+      if (part._preflightSaved === true && part.localPath) {
+        // Existing builds use their saved geometry and pose, rather than
+        // replacing it with a newer library version during a file check.
+        file = { id: part.driveFileId || `CACHED:${getPartOrientationKey(part)}`,
+          name: part.driveFileName || path.basename(part.localPath),
+          modifiedTime: part.driveModifiedTime || '', size: part.driveFileSize || '' };
+      } else if (part.sourceType === 'custom') {
         const driveFileId = extractDriveFileId(part.customFileUrl);
         if (!driveFileId) {
-          skippedCustomItems.push({
-            ...part,
-            reason: 'Custom job does not have a Google Drive file link.',
-          });
+          const reason = 'Custom job does not have a Google Drive file link.';
+          skippedCustomItems.push({ ...part, reason });
+          entries.push(preflightEntry(part, { status: 'missing', reason }));
           continue;
         }
         file = await getDriveFileById(driveFileId);
@@ -2330,10 +2341,9 @@ async function resolvePreformBuildParts(buildParts, settings, buildDir) {
       }
 
       if (!file) {
-        missingFiles.push({
-          ...part,
-          reason: 'No matching FORM/STL/3MF file found in Google Drive.',
-        });
+        const reason = 'No matching FORM/STL/3MF file found in Google Drive.';
+        missingFiles.push({ ...part, reason });
+        entries.push(preflightEntry(part, { status: 'missing', reason }));
         continue;
       }
 
@@ -2348,6 +2358,9 @@ async function resolvePreformBuildParts(buildParts, settings, buildDir) {
           driveFile: { id: file.id, name: file.name, modifiedTime: file.modifiedTime || '' },
         });
       }
+      entries.push(preflightEntry(part, { status: nativeForm || storedOrientation ? 'ready' : 'orientation_required',
+        orientationStatus: getPrintPartOrientationStatus(settings.partOrientations?.[getPartOrientationKey(part)], file),
+        driveFile: { id: file.id, name: file.name, modifiedTime: file.modifiedTime || '', size: String(file.size || '') } }));
       resolvedParts.push({
         ...part,
         driveFileId: file.id,
@@ -2362,20 +2375,88 @@ async function resolvePreformBuildParts(buildParts, settings, buildDir) {
         orientationUpdatedAt: storedOrientation?.updatedAt || null,
       });
     } catch (err) {
-      missingFiles.push({
-        ...part,
-        reason: err.message || 'Failed to resolve model file.',
-      });
+      const reason = err.message || 'Failed to resolve model file.';
+      missingFiles.push({ ...part, reason });
+      entries.push(preflightEntry(part, { status: 'missing', reason }));
     } finally {
       reportPreformProgress({ stage: 'checking_files', completed: ++checkedCount, total: buildParts.length, unit: 'files' });
     }
   }
 
+  return { resolvedParts, missingFiles, skippedCustomItems, orientationRequired, entries };
+}
+
+function preflightEntry(part, values) {
+  const orientationKey = getPartOrientationKey(part);
+  const key = filePartKey({ ...part, orientationKey });
+  const savedKey = part._preflightSaved === true ? `SAVED:${JSON.stringify([key, part.driveFileId || '', part.driveModifiedTime || '', part.driveFileName || ''])}` : key;
+  return { key: savedKey, sku: part.sku || '', title: part.title || part.sku || 'Custom file',
+    quantity: part.quantity, sourceType: part.sourceType || (part.customFileUrl ? 'custom' : 'catalog'),
+    purpose: part.purpose || 'queued', orientationKey, ...values };
+}
+
+async function getPreformBuildPreflight({ items = [], parts = [], settings = {}, scope = {} } = {}) {
+  const eligibleParts = parts.filter(part => !part.isRework);
+  // Saved geometry and fresh pending quantities can share a SKU while using
+  // different file revisions. Never let a cached job hide that fresh lookup.
+  const saved = new Map();
+  for (const part of eligibleParts.filter(part => part._preflightSaved === true)) {
+    const key = preflightEntry(part, {}).key;
+    const previous = saved.get(key);
+    saved.set(key, previous ? { ...previous, quantity: previous.quantity + Math.max(1, Number(part.quantity) || 1) } : { ...part });
+  }
+  const requested = [...saved.values(), ...mergeBuildParts([
+    ...items.filter(isPreformQueueItemEligible).flatMap(expandQueueItemToBuildParts),
+    ...eligibleParts.filter(part => part._preflightSaved !== true),
+  ])];
+  const inspected = await inspectPreformBuildParts(requested, settings);
+  return createPreformFileCheck({ scope, entries: inspected.entries });
+}
+
+function missingFileDecision(check, missingFiles) {
+  const error = projectError('Some model files are unavailable. Decide whether to continue without them before packing.', 409);
+  error.code = 'PREFORM_FILES_CONFIRMATION_REQUIRED';
+  const failures = new Map(missingFiles.map(part => [part.key || filePartKey({ ...part, orientationKey: getPartOrientationKey(part) }), part]));
+  error.preflight = normalizePreformFileCheck({ ...check, entries: check.entries.map(entry => failures.has(entry.key)
+    ? { ...entry, status: 'missing', reason: failures.get(entry.key).reason } : entry) });
+  return error;
+}
+
+async function resolvePreformBuildParts(buildParts, settings, buildDir) {
+  const inspected = await inspectPreformBuildParts(buildParts, settings);
+  const { resolvedParts, missingFiles, skippedCustomItems, orientationRequired, entries } = inspected;
+  const approved = settings.filePreflight;
+  const check = createPreformFileCheck({ scope: approved?.scope || {}, entries });
+  // The app checks the complete operation before accepting a background task.
+  // Each worker rechecks its actual downloads before creating any PreForm scene.
+  const expected = new Map((approved?.entries || []).map(entry => [entry.key, entry]));
+  const permitted = new Set(approved?.allowedMissingKeys || []);
   if (orientationRequired.length) {
-    const error = new Error('Every STL/3MF part must have a saved orientation matching its current model file before preparing a build. FORM files use their embedded orientation.');
+    const error = projectError('Save the required model orientations before preparing this build. FORM files use their embedded orientation.', 409);
     error.code = 'PRINT_ORIENTATION_REQUIRED';
     error.orientationRequired = orientationRequired;
     throw error;
+  }
+  const changed = approved && entries.some(entry => {
+    const previous = expected.get(entry.key);
+    return !previous || JSON.stringify(previous.driveFile || null) !== JSON.stringify(entry.driveFile || null);
+  });
+  const unavailable = entries.filter(entry => entry.status === 'missing');
+  if (changed || unavailable.some(entry => !permitted.has(entry.key))) {
+    throw missingFileDecision({ ...check, fingerprint: changed ? check.fingerprint : approved?.fingerprint || check.fingerprint },
+      unavailable.length ? unavailable : entries.filter(entry => !expected.has(entry.key)
+        || JSON.stringify(expected.get(entry.key)?.driveFile || null) !== JSON.stringify(entry.driveFile || null))
+        .map(entry => ({ ...entry, reason: 'The model file changed after the file check. Check all files again.' })));
+  }
+  // A download failure from this exact file snapshot can be explicitly skipped
+  // on the next attempt. New failures are never covered by an earlier choice.
+  for (const part of [...resolvedParts]) {
+    const key = filePartKey({ ...part, orientationKey: getPartOrientationKey(part) });
+    if (permitted.has(key)) {
+      resolvedParts.splice(resolvedParts.indexOf(part), 1);
+      delete part.file;
+      missingFiles.push({ ...part, reason: 'Skipped after the operator confirmed this file was unavailable.' });
+    }
   }
 
   // Validate all orientations before downloading or sending any models to PreForm.
@@ -2395,6 +2476,13 @@ async function resolvePreformBuildParts(buildParts, settings, buildDir) {
     }
   }
 
+  const downloadFailures = missingFiles.filter(part => !permitted.has(filePartKey({ ...part, orientationKey: getPartOrientationKey(part) })));
+  if (downloadFailures.length) {
+    const failures = new Map(downloadFailures.map(part => [filePartKey({ ...part, orientationKey: getPartOrientationKey(part) }), part]));
+    const failedEntries = entries.map(entry => failures.has(entry.key) ? { ...entry, status: 'missing', reason: failures.get(entry.key).reason } : entry);
+    const failedCheck = createPreformFileCheck({ scope: approved?.scope || {}, entries: failedEntries });
+    throw missingFileDecision({ ...failedCheck, fingerprint: approved?.fingerprint || failedCheck.fingerprint }, failedCheck.missingFiles);
+  }
   return { resolvedParts, missingFiles, skippedCustomItems };
 }
 
@@ -2573,6 +2661,14 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
         if (!usesNativeFormOrientation(job) && !normalizePreformOrientation(job.orientation)) throw projectError('Every saved STL/3MF part needs a valid orientation before repacking. Save its orientation and rebuild the job first.');
         if (!job.localPath || !fs.existsSync(job.localPath)) throw projectError(`The saved model file for ${getPreformJobLabel(job)} is unavailable. No changes were saved.`, 404);
       }
+    }
+  }
+  for (const build of builds) for (const job of build.jobs || []) {
+    if (!usesNativeFormOrientation(job) && !normalizePreformOrientation(job.orientation)) {
+      throw projectError('A saved model has no valid orientation. No PreForm work has started.', 409);
+    }
+    if (!job.localPath || !fs.existsSync(job.localPath)) {
+      throw projectError(`The saved model file for ${getPreformJobLabel(job)} is unavailable. No PreForm work has started.`, 404);
     }
   }
   const directory = path.join(manifest.buildDir, `revision-${project.revision + 1}-${crypto.randomUUID()}`);
@@ -2861,6 +2957,7 @@ module.exports = {
   uploadPrintModelToDrive,
   getPendingPreformProjectParts,
   getPreformProjectRecoveryStatus,
+  getPreformBuildPreflight,
   updateSavedPreformProject: (args) => withPreformProgress(args?.onProgress, () => updateSavedPreformProject(args)),
   getDriveModelFileForSku,
   getPrintQueueOrientationKeys,

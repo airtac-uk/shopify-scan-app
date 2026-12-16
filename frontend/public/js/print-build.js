@@ -660,11 +660,86 @@ function isOwnPreparedTask(task) {
   }
   return task?.operation === 'prepare' && task.id === initiatedPrepareTaskId;
 }
-function showBuildPreparationError(error) {
+function rememberBuildActionTask(id) {
+  try {
+    if (id) window.sessionStorage?.setItem('slsBuilds.actionTask', id);
+    else window.sessionStorage?.removeItem('slsBuilds.actionTask');
+  } catch (_) { /* The operator still sees the saved task if storage is unavailable. */ }
+}
+function isOwnBuildActionTask(task) {
+  try { return Boolean(task?.id && window.sessionStorage?.getItem('slsBuilds.actionTask') === task.id); }
+  catch (_) { return false; }
+}
+function buildOrientationWalkthroughUrl(requirements = []) {
+  const url = new URL('/print_config.html', window.location.origin);
+  url.searchParams.set('walkthrough', 'urgent');
+  if (requirements[0]?.sku) url.searchParams.set('orient', requirements[0].sku);
+  const destination = new URL('/print_build.html', window.location.origin);
+  if (savedProject?.id) destination.searchParams.set('project', savedProject.id);
+  url.searchParams.set('returnTo', `${destination.pathname}${destination.search}`);
+  return `${url.pathname}${url.search}`;
+}
+function openBuildOrientations(requirements) {
+  buildOrientationsError = ''; renderBuildOrientations(requirements);
+  const href = buildOrientationWalkthroughUrl(requirements);
+  $('buildStatusActions').innerHTML = `<a class="print-queue-status-action" href="${escapeHtml(href)}">Orient files before packing</a>`;
+  if (typeof window.location.assign === 'function') window.location.assign(href);
+  else window.location.href = href;
+}
+function confirmMissingBuildFiles(preflight) {
+  const missing = preflight.missingFiles || [];
+  const dialog = $('buildPreflightDialog');
+  const description = `${missing.length} ${missing.length === 1 ? 'model file is' : 'model files are'} unavailable. Continue with the available parts, or cancel to fix the files first? Missing parts will stay pending.`;
+  if (!dialog?.showModal) return Promise.resolve(window.confirm?.(`${description}\n\n${missing.map(part => `${part.sku || part.title || part.customFileName || 'Model'}${part.quantity ? ` × ${part.quantity}` : ''}: ${part.reason || 'File unavailable'}`).join('\n')}`) === true);
+  $('buildPreflightDescription').textContent = description;
+  $('buildPreflightFiles').innerHTML = missing.map(part => `<li><strong>${escapeHtml(part.sku || part.title || part.customFileName || 'Model')}${part.quantity ? ` × ${escapeHtml(part.quantity)}` : ''}</strong> — ${escapeHtml(part.reason || 'File unavailable')}</li>`).join('');
+  return new Promise(resolve => {
+    const finish = accepted => {
+      $('buildPreflightCancel').removeEventListener('click', cancel);
+      $('buildPreflightContinue').removeEventListener('click', proceed);
+      dialog.removeEventListener('cancel', cancel);
+      dialog.close(); resolve(accepted);
+    };
+    const cancel = event => { event?.preventDefault(); finish(false); };
+    const proceed = () => finish(true);
+    $('buildPreflightCancel').addEventListener('click', cancel);
+    $('buildPreflightContinue').addEventListener('click', proceed);
+    dialog.addEventListener('cancel', cancel);
+    dialog.showModal();
+  });
+}
+async function checkBuildFiles(operation, extra = {}) {
+  setBuildStatus('Checking every required model file before contacting PreForm…', 'info');
+  const data = await readBuildResponse(await fetch('/api/print-queue/preform-preflight', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ operation, ...(operation !== 'prepare' ? { projectId: savedProject.id,
+      revision: savedProject.revision, sceneKey: activeBuildKey } : {}), ...extra }),
+  }));
+  const preflight = data.preflight;
+  if (!preflight?.fingerprint) throw new Error('The model-file check was incomplete. No build was started. Refresh and try again.');
+  if (preflight.orientationRequired?.length) {
+    setBuildStatus('These files need orientation before packing. Opening the orientation walkthrough…', 'warning');
+    openBuildOrientations(preflight.orientationRequired);
+    return null;
+  }
+  if (preflight.missingFiles?.length && !await confirmMissingBuildFiles(preflight)) {
+    setBuildStatus('Build preparation cancelled. No PreForm work was started.', 'info');
+    return null;
+  }
+  return { fingerprint: preflight.fingerprint, ...(preflight.missingFiles?.length ? { allowMissing: true,
+    missingKeys: preflight.missingFiles.map(part => part.key) } : {}) };
+}
+function showBuildPreparationError(error, navigate = true) {
   setBuildStatus(error.message, 'error');
   if (error.data?.code === 'PRINT_ORIENTATION_REQUIRED') {
-    buildOrientationsError = ''; renderBuildOrientations(error.data.orientationRequired);
-    $('buildStatusActions').innerHTML = '<a class="print-queue-status-action" href="/print_config.html?walkthrough=urgent">Orient flagged files, then prepare again</a>';
+    if (navigate) openBuildOrientations(error.data.orientationRequired || []);
+    else {
+      buildOrientationsError = ''; renderBuildOrientations(error.data.orientationRequired);
+      $('buildStatusActions').innerHTML = `<a class="print-queue-status-action" href="${escapeHtml(buildOrientationWalkthroughUrl(error.data.orientationRequired || []))}">Orient flagged files, then prepare again</a>`;
+    }
+  } else if (error.data?.code === 'PREFORM_FILES_CONFIRMATION_REQUIRED') {
+    const missing = error.data.preflight?.missingFiles || [];
+    setBuildStatus(`${error.message} No PreForm work was started. Check files and try again.${missing.length ? ` Unavailable: ${missing.map(part => part.sku || part.title || 'Model').join(', ')}.` : ''}`, 'warning');
   }
 }
 async function prepareSlsBuilds(task = null) {
@@ -674,9 +749,12 @@ async function prepareSlsBuilds(task = null) {
   setBuildStatus('Checking queued parts and saved orientations, then preparing SLS builds…', 'info');
   try {
     if (task && task.status !== 'succeeded') throw buildTaskFailure(task);
+    const preflight = task ? null : await checkBuildFiles('prepare');
+    if (!task && !preflight) return;
+    if (!task) setBuildStatus('Model files checked. Preparing SLS builds…', 'info');
     const data = task ? task.result : await readBuildResponse(await fetch('/api/print-queue/preform-build', {
       method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ queueKey: 'sls', ...(buildTaskMonitor ? { async: true } : {}) }),
+      body: JSON.stringify({ queueKey: 'sls', preflight, ...(buildTaskMonitor ? { async: true } : {}) }),
     }));
     if (data.task && buildTaskMonitor) {
       rememberPreparedTask(data.task.id);
@@ -750,7 +828,7 @@ function initializeBuildTasks() {
             $('buildStatusActions').innerHTML = `<a class="print-queue-status-action" href="/print_build.html?project=${encodeURIComponent(resultProject.id)}">Review the completed build</a>`;
           }
         }
-        else if (task.status !== 'succeeded') showBuildPreparationError(buildTaskFailure(task));
+        else if (task.status !== 'succeeded') showBuildPreparationError(buildTaskFailure(task), false);
         return;
       }
       await actOnBuild(task.operation, {}, task);
@@ -774,14 +852,20 @@ async function actOnBuild(operation, extra = {}, task = null) {
     : operation === 'repack' ? 'Repacking all builds for fresh review. Queue stages stay unchanged. This can take several minutes…'
       : extra.parts?.some((part) => part.fillRemaining) ? 'Filling the remaining space with overstock. PreForm will determine how many copies fit. This can take several minutes…'
         : 'Updating the saved build. Packing can take several minutes…');
+  let submitted = Boolean(task);
   try {
     if (task && task.status !== 'succeeded') throw buildTaskFailure(task);
+    const preflight = !task && ['repack', 'rebuild', 'fill_queue', 'overstock'].includes(operation) ? await checkBuildFiles(operation, extra) : null;
+    if (!task && ['repack', 'rebuild', 'fill_queue', 'overstock'].includes(operation) && !preflight) return;
+    if (preflight) setBuildStatus('Model files checked. Preparing and packing the build…', 'info');
+    submitted = true;
     const data = task ? task.result : await readBuildResponse(await fetch(`/api/preform-projects/${encodeURIComponent(savedProject.id)}/actions`, {
       method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify({ operation, ...(operation !== 'approve' ? { sceneKey: activeBuildKey } : {}), revision: savedProject.revision, ...extra,
+        ...(preflight ? { preflight } : {}),
         ...(buildTaskMonitor && !['return_to_queue', 'approve'].includes(operation) ? { async: true } : {}) }),
     }));
-    if (data.task && buildTaskMonitor) { await buildTaskMonitor.watch(data.task); return; }
+    if (data.task && buildTaskMonitor) { rememberBuildActionTask(data.task.id); await buildTaskMonitor.watch(data.task); return; }
     savedProject = data.project;
     if (operation === 'approve') {
       savedProjectList = [savedProject, ...savedProjectList.filter(project => project.id !== savedProject.id)];
@@ -830,13 +914,12 @@ async function actOnBuild(operation, extra = {}, task = null) {
       return;
     }
     if (err.data?.project?.id === savedProject.id) savedProject = err.data.project;
-    else if (!['return_to_queue', 'approve'].includes(operation) && (task || !buildTaskMonitor)) savedProject = { ...savedProject, reviewStatus: { level: 'error', reviewOnly: true,
+    else if (submitted && !['PRINT_ORIENTATION_REQUIRED', 'PREFORM_FILES_CONFIRMATION_REQUIRED'].includes(err.data?.code) && !['return_to_queue', 'approve'].includes(operation) && (task || !buildTaskMonitor)) savedProject = { ...savedProject, reviewStatus: { level: 'error', reviewOnly: true,
       message: `The last build update failed: ${err.message}` } };
     renderBuildProject();
-    setBuildStatus(err.message, 'error');
-    if (err.data?.code === 'PRINT_ORIENTATION_REQUIRED') $('buildStatusActions').innerHTML = '<a class="print-queue-status-action" href="/print_config.html?walkthrough=urgent" target="_blank" rel="noopener">Orient flagged files, then retry</a>';
+    showBuildPreparationError(err, !task || isOwnBuildActionTask(task));
     if (!task && buildTaskMonitor && !err.data) buildTaskMonitor.discover();
-  } finally { activeBuildOperation = ''; setBuildBusy(false); }
+  } finally { if (task && isOwnBuildActionTask(task)) rememberBuildActionTask(''); activeBuildOperation = ''; setBuildBusy(false); }
 }
 
 async function showBuildContents() {

@@ -60,6 +60,10 @@ function stableSelection(value) {
   const snapshot = JSON.parse(JSON.stringify(value || {}));
   delete snapshot.planning;
   delete snapshot.async;
+  // File-check receipts travel with a durable task, but do not change its
+  // order-demand selection. Keep using the captured demand while it runs.
+  delete snapshot.preflight;
+  delete snapshot.acceptedFilePreflight;
   const stable = entry => {
     if (Array.isArray(entry)) return entry.map(stable);
     if (entry && typeof entry === 'object') return Object.fromEntries(Object.keys(entry).sort().map(key => [key, stable(entry[key])]));

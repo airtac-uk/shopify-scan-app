@@ -6,6 +6,8 @@ const test = require('node:test');
 const { createPreformPlanningContext, getPreformPlanningContext, getPreformPlanningSkus,
   getPreformProjectPlanningItems, reusePreformPlanningContext } = require('../preformPlanningContext');
 const { createPreformProjectRouter, serializePreformProject } = require('../preformProjectRoutes');
+const { checkPreformOperationFiles } = require('../preformBuildPreflight');
+const { createPreformFileCheck } = require('../preformFilePreflight');
 
 const shop = 'example.myshopify.com';
 const clone = value => JSON.parse(JSON.stringify(value));
@@ -76,6 +78,16 @@ test('a fresh attempt after orientation or terminal packing failures captures cu
   }
 });
 
+test('file-check receipts preserve the demand snapshot without weakening the actual action selection', () => {
+  const planning = createPreformPlanningContext({ shop, items: cards, awaitingRows: demand(2) });
+  const input = { operation: 'repack', revision: 4, sceneKey: 'scene-1' };
+  const task = { shop, operation: 'repack', projectId: 'project-1', status: 'running',
+    input: { ...input, planning, preflight: { fingerprint: 'receipt' }, acceptedFilePreflight: { allowedMissingKeys: ['B'] } } };
+  assert.deepEqual(reusePreformPlanningContext({ task, shop, operation: 'repack', projectId: 'project-1', input }), planning);
+  assert.equal(reusePreformPlanningContext({ task, shop, operation: 'repack', projectId: 'project-1',
+    input: { ...input, sceneKey: 'another' } }), null);
+});
+
 test('project serialization exposes valid batch counts without leaking source or order planning details', () => {
   const build = index => ({ buildId: `scene-${index + 1}`, importedCount: 3, heightRatio: .95,
     massPackingDensity: .3, parts: [], previews: {} });
@@ -114,6 +126,8 @@ function prepareFixture() {
     sessionsStore: store, getPreformPlanningContext, fetchPickListSheet: async () => ({ skuMap: new Map() }),
     applySheetReworkFlags: ({ items }) => items, isPreformQueueItemEligible: () => true,
     findPrintQueueOrientationRequirements: async () => [], getPrintQueueOrientationKeys: () => [],
+    checkPreformOperationFiles,
+    getPreformBuildPreflight: async ({ scope }) => createPreformFileCheck({ scope, entries: [] }),
     prepareAndSavePreformProject: async args => { calls.push(args); return { project: null, buildResult: { manifest: {} } }; },
     preparePreformBuildFromQueueItems() {}, completePreformWorkerRequest() {}, getPreformBuildDownloads: () => ({}),
     preformErrorDiagnostics: () => ({}),
@@ -162,7 +176,9 @@ for (const operation of ['repack', 'rebuild', 'fill_queue']) {
       savePreformProjectRecord: ({ manifest }) => ({ ...project, revision: 4, manifest }) };
     const router = createPreformProjectRouter({ store, resolveAuth: () => ({ shop, userId: 'operator' }),
       fetchSheet: async () => ({ skuMap: new Map() }), buildCatalog: () => [],
-      service: { getPrintQueueOrientationKeys: () => [], updateSavedPreformProject: async args => {
+      service: { getPrintQueueOrientationKeys: () => [], getPendingPreformProjectParts: () => [],
+        getPreformBuildPreflight: async ({ scope }) => createPreformFileCheck({ scope, entries: [] }),
+        updateSavedPreformProject: async args => {
         received = args; return { manifest: clone(project.manifest) };
       } },
       taskRunner: { respond: async ({ res, input }) => {
