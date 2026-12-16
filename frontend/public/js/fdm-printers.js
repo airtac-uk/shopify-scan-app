@@ -71,6 +71,14 @@ function fdmPrinterState(printer) {
   return fdmKnownStates.has(state) ? state : 'unknown';
 }
 
+function fdmRemainingTime(value) {
+  const seconds = Number(value);
+  if (!Number.isFinite(seconds) || seconds <= 0) return '';
+  const minutes = Math.ceil(seconds / 60);
+  const hours = Math.floor(minutes / 60);
+  return hours > 0 ? `${hours}h ${minutes % 60}m` : `${minutes}m`;
+}
+
 function fdmControllerBlock(printer) {
   if (printer.status?.controllerAvailable !== false) return null;
   const owner = String(printer.status.controllerOwner || '').trim();
@@ -849,8 +857,8 @@ function fdmRenderPrinters({ background = false } = {}) {
     const run = printer.activeRun;
     const progress = Number(printer.status?.progress);
     const hasProgress = printer.status?.progress != null && Number.isFinite(progress) && progress >= 0 && progress <= 100;
-    const remaining = Number(printer.status?.remainingSeconds);
-    const progressLabel = `${hasProgress ? `${Math.round(progress)}%` : 'Progress unavailable'}${Number.isFinite(remaining) && remaining > 0 ? ` · about ${Math.ceil(remaining / 60)} min remaining` : ''}`;
+    const remaining = fdmRemainingTime(printer.status?.remainingSeconds);
+    const progressLabel = `${hasProgress ? `${Math.round(progress)}%` : 'Progress unavailable'}${remaining ? ` · about ${remaining} remaining` : ''}`;
     const next = printer.nextJob || printer.nextRun;
     const id = String(printer.id);
     const review = fdmPrinterUi.reviews.get(id);

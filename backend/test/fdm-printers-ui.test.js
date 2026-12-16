@@ -98,6 +98,24 @@ test('loading, polling and restoring an interrupted request never send a printer
   assert.equal(f.run('fdmPrinterUi.receipts.values().next().value.phase'), 'uncertain');
 });
 
+test('remaining time uses hours and minutes on both the FDM queue and printer dashboard', async () => {
+  for (const mode of ['dashboard', 'summary']) {
+    const f = fixture({ mode });
+    for (const [seconds, label] of [[79 * 60, '1h 19m'], [59 * 60, '59m'], [60 * 60, '1h 0m'],
+      [121 * 60, '2h 1m'], [59 * 60 + 1, '1h 0m'], [1, '1m']]) {
+      f.state.data.printers[0].status = { state: 'printing', observedAt: timestamp, progress: 25, remainingSeconds: seconds };
+      await f.refresh();
+      assert.ok(f.element('fdmPrinterCards').innerHTML.includes(`about ${label} remaining`));
+    }
+    for (const seconds of [undefined, null, 0, -60, 'unknown']) {
+      f.state.data.printers[0].status.remainingSeconds = seconds;
+      await f.refresh();
+      assert.doesNotMatch(f.element('fdmPrinterCards').innerHTML, /about .* remaining/);
+    }
+    assert.ok(f.calls.every(call => call.method === 'GET'));
+  }
+});
+
 test('recorded failures stay visible after refresh with recovered quantities and safely escaped reasons', async () => {
   const f = fixture();
   f.state.data.runs = [{ id: 'failed-run', printerId: 'test-h2s', state: 'cleared', failedAt: timestamp,
