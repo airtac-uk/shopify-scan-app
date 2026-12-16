@@ -872,6 +872,83 @@ test('only matching fresh printer-job telemetry establishes running and terminal
   f.report('printing', { jobKey: command.jobKey }); assert.equal(f.getPrinter().activeRun.state, 'finished');
 });
 
+test('sent confirmation deadlines are durable and repeated acknowledgements cannot extend the window', t => {
+  const f = fixture(t); f.printer(); f.recipe(); const id = f.card(); f.report('idle'); f.clear();
+  const command = f.claim(); f.mark(command, 'sent');
+  const started = f.getPrinter().activeRun;
+  assert.equal(Date.parse(started.confirmationDeadlineAt) - Date.parse(started.confirmationStartedAt), 180000);
+  f.advance(45000); f.mark(command, 'sent', { confirmationTimeoutMs: 600000 });
+  assert.equal(f.getPrinter().activeRun.confirmationDeadlineAt, started.confirmationDeadlineAt);
+  const rebuilt = createFdmDispatchStore(f.db, f.options);
+  assert.equal(rebuilt.getFdmDashboard({ shop }).printers[0].activeRun.confirmationStartedAt, started.confirmationStartedAt);
+  assert.equal(rebuilt.getFdmDashboard({ shop }).printers[0].activeRun.confirmationDeadlineAt, started.confirmationDeadlineAt);
+  assert.equal(rebuilt.claimFdmCommand({ shop, bridgeId: 'bridge-1', workerId: 'another-worker' }), null);
+  assert.equal(f.progress(id).good, 0); assert.equal(f.progress(id).reserved, 2);
+});
+
+test('early preparation reports with missing, previous or generic job identity remain unconfirmed during the grace window', t => {
+  for (const key of [null, 'previous-job', '/data/Metadata/plate_1.gcode', 'plate_2.gcode']) {
+    const f = fixture(t); f.printer(); f.recipe(); f.card(); f.report('idle', { jobKey: 'previous-job' }); f.clear();
+    const command = f.claim(); f.mark(command, 'sent');
+    f.advance(15000); f.report('printing', { jobKey: key });
+    assert.equal(f.getPrinter().activeRun.state, 'sent');
+    assert.equal(f.getPrinter().activeRun.error, null);
+    assert.equal(f.getPrinter().activeRun.startedAt, null, 'PREPARE without this job identity cannot confirm printing');
+    f.advance(30000); f.report('printing', { jobKey: command.jobKey });
+    assert.equal(f.getPrinter().activeRun.state, 'running');
+    assert.equal(f.getPrinter().activeRun.error, null);
+  }
+});
+
+test('unidentifiable activity becomes uncertain after the deadline and genuine late confirmation resolves it', t => {
+  const f = fixture(t); f.printer(); f.recipe(); f.card(); f.report('idle'); f.clear();
+  const command = f.claim(); f.mark(command, 'sent');
+  f.advance(180000); f.report('printing', { jobKey: '/data/Metadata/plate_1.gcode' });
+  assert.equal(f.getPrinter().activeRun.state, 'unknown');
+  assert.match(f.getPrinter().activeRun.error, /unidentifiable/);
+  assert.equal(f.claim(), null);
+  f.report('printing', { jobKey: command.jobKey });
+  assert.equal(f.getPrinter().activeRun.state, 'running');
+  assert.equal(f.getPrinter().activeRun.error, null);
+});
+
+test('an explicit different job never receives the unconfirmed-start grace period', t => {
+  for (const jobKey of ['another-print', '7bf89ccd-6f97-4c78-a24c-9e7c1dcb91f9']) {
+    const f = fixture(t); f.printer(); f.recipe(); f.card(); f.report('idle'); f.clear();
+    const command = f.claim(); f.mark(command, 'sent');
+    f.report('printing', { jobKey });
+    assert.equal(f.getPrinter().activeRun.state, 'unknown');
+    assert.equal(f.claim(), null);
+  }
+});
+
+test('a late uncertain acknowledgement cannot replace fresh confirmation of the exact printing job', t => {
+  for (const state of ['printing', 'paused']) {
+    const f = fixture(t); f.printer(); f.recipe(); f.card(); f.report('idle'); f.clear();
+    const command = f.claim(); f.mark(command, 'sent'); f.report(state, { jobKey: command.jobKey });
+    const confirmed = f.getPrinter().activeRun.state;
+    f.mark(command, 'unknown', { error: 'A delayed confirmation request timed out' });
+    assert.equal(f.getPrinter().activeRun.state, confirmed);
+    assert.equal(f.getPrinter().activeRun.error, null);
+    f.advance(100000);
+    f.mark(command, 'unknown', { error: 'Confirmation is no longer fresh' });
+    assert.equal(f.getPrinter().activeRun.state, 'unknown', 'stale telemetry cannot suppress a real uncertainty');
+  }
+});
+
+test('confirmation timeout overrides are bounded and cannot mutate the run when invalid', t => {
+  const f = fixture(t); f.printer(); f.recipe(); f.card(); f.report('idle'); f.clear();
+  const command = f.claim();
+  for (const timeout of [9999, 600001, -1, 10000.5, '180000', NaN]) {
+    assert.throws(() => f.mark(command, 'sent', { confirmationTimeoutMs: timeout }), { code: 'FDM_INVALID' });
+    assert.equal(f.getPrinter().activeRun.state, 'claimed');
+    assert.equal(f.getPrinter().activeRun.confirmationDeadlineAt, null);
+  }
+  f.mark(command, 'sent', { confirmationTimeoutMs: 10000 });
+  const run = f.getPrinter().activeRun;
+  assert.equal(Date.parse(run.confirmationDeadlineAt) - Date.parse(run.confirmationStartedAt), 10000);
+});
+
 test('uncertain starts survive reconstruction and are never claimed or automatically resent', t => {
   const f = fixture(t); f.printer(); f.recipe(); f.card(); f.report('idle');
   f.clear(); const command = f.claim(); f.mark(command, 'unknown', { error: 'Connection ended after sending start' });

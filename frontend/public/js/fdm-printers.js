@@ -79,6 +79,37 @@ function fdmRemainingTime(value) {
   return hours > 0 ? `${hours}h ${minutes % 60}m` : `${minutes}m`;
 }
 
+function fdmRefreshedStatus() {
+  const printers = fdmPrinterUi.printers;
+  const names = entries => entries.map(printer => printer.name || printer.model || 'Printer').join(', ');
+  const uncertain = printers.filter(printer => printer.activeRun?.state === 'unknown');
+  if (uncertain.length) return { type: 'error', message: `${names(uncertain)}: ${uncertain[0].activeRun.error
+    || 'The requested print has not been confirmed. Check the printer before continuing.'}` };
+  const failed = printers.filter(printer => printer.activeRun?.state === 'failed');
+  if (failed.length) return { type: 'error', message: `${names(failed)}: ${failed[0].activeRun.error
+    || 'The print failed. Record the recovered parts before continuing.'}` };
+  const sent = printers.filter(printer => printer.activeRun?.state === 'sent');
+  if (sent.length) return { type: 'info', message: `Waiting for printer confirmation: ${names(sent)}. The start request was sent; the printer has not confirmed this job yet.` };
+  const preparing = printers.filter(printer => ['queued', 'claimed', 'preparing'].includes(printer.activeRun?.state));
+  if (preparing.length) return { type: 'info', message: `Preparing print: ${names(preparing)}. Waiting for the printer to confirm printing.` };
+  const unresolved = [...fdmPrinterUi.receipts.values()].find(receipt => {
+    const printer = printers.find(entry => String(entry.id) === receipt.printerId);
+    return printer && ['uncertain', 'retry'].includes(receipt.phase)
+      && (receipt.action === 'failure' || receipt.cycleId === String(printer.cycleId))
+      && !['running', 'paused', 'finished', 'failed'].includes(printer.activeRun?.state);
+  });
+  if (unresolved) return { type: 'error', message: unresolved.message || 'The previous request was not confirmed. Check it before continuing.' };
+  const running = printers.filter(printer => printer.activeRun?.state === 'running');
+  if (running.length) return { type: 'success', message: `Printer confirmed printing: ${names(running)}.` };
+  const paused = printers.filter(printer => printer.activeRun?.state === 'paused');
+  if (paused.length) return { type: 'info', message: `Print paused: ${names(paused)}. Check the printer before continuing.` };
+  return { type: 'info', message: fdmMode() === 'dashboard' && fdmAutomaticStart()
+    ? 'Clear the bed, then print the next job. Matching recipes and filament slots are selected automatically.' : fdmMode() === 'dashboard' && fdmUploadOnly()
+      ? 'Send a prepared file to the printer. Choose its filament and press Print on the printer touchscreen.' : fdmMode() === 'dashboard'
+        ? 'Review the next request and choose its recipe and colour. Only the final Clear & Next requests a print.'
+        : 'Open the printer dashboard to clear a finished plate and request the next job.' };
+}
+
 function fdmControllerBlock(printer) {
   if (printer.status?.controllerAvailable !== false) return null;
   const owner = String(printer.status.controllerOwner || '').trim();
@@ -487,13 +518,14 @@ function fdmFileSendProgress(printer) {
     if (!pending && run?.state === 'awaiting_start' && !(startUploaded && receipt?.phase === 'accepted')) return null;
     if (!pending && !['queued', 'claimed', 'preparing', 'sent'].includes(run?.state)
       && (receipt?.phase !== 'accepted' || receipt.clearOnly)) return null;
-    const starting = startUploaded || run?.state === 'sent';
+    const confirming = run?.state === 'sent', starting = startUploaded || confirming;
     return { title: pending && receipt?.clearOnly ? 'Recording finished plate…' : fdmPrinterUi.error ? 'Reconnecting to print request…'
-      : starting ? 'Starting printer…' : pending ? `Preparing print on ${printer.name || printer.model || 'printer'}…`
+      : confirming ? 'Waiting for printer confirmation…' : starting ? 'Starting printer…' : pending ? `Preparing print on ${printer.name || printer.model || 'printer'}…`
         : run?.state === 'queued' ? 'Waiting for workshop Mac…' : 'Preparing and starting print…',
     detail: pending && receipt?.clearOnly ? 'Saving the completed quantity. No new print is being started.'
       : fdmPrinterUi.error ? 'The job may still be starting. Waiting for a fresh printer update.'
-        : starting ? 'Starting the exact uploaded file. Waiting for the printer to confirm.'
+        : confirming ? 'The start request was sent. Waiting for the printer to identify this job and confirm printing; this can take a few minutes. The request will not be sent again.'
+          : starting ? 'Starting the exact uploaded file. Waiting for the printer to confirm.'
           : 'The file is being prepared, sent and started automatically. This can take a moment.',
     job: receipt?.fileTitle || run?.recipe?.title || '', fileName: receipt?.fileName || run?.recipe?.sourceFileName || '',
     clearOnly: pending && receipt?.clearOnly === true, automatic: true };
@@ -855,6 +887,8 @@ function fdmRenderPrinters({ background = false } = {}) {
     const state = fdmPrinterState(printer), control = fdmPrinterControl(printer);
     const receipt = fdmPrinterUi.receipts.get(fdmCycleKey(printer));
     const run = printer.activeRun;
+    const displayState = run?.state === 'unknown' ? 'unknown' : run?.state === 'sent' ? 'starting' : state;
+    const displayStateLabel = run?.state === 'unknown' ? 'Needs checking' : run?.state === 'sent' ? 'Waiting for confirmation' : state;
     const progress = Number(printer.status?.progress);
     const hasProgress = printer.status?.progress != null && Number.isFinite(progress) && progress >= 0 && progress <= 100;
     const remaining = fdmRemainingTime(printer.status?.remainingSeconds);
@@ -873,11 +907,11 @@ function fdmRenderPrinters({ background = false } = {}) {
     const partial = printer.activeRun?.state === 'failed' && dashboard ? `<label class="fdm-printer-partial">Good parts from the failed plate (enter 0 if none)<input type="number" min="0" step="1" inputmode="numeric" required placeholder="Enter a quantity" data-fdm-good-quantity="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}" value="${fdmEscape(fdmGoodQuantityValue(printer))}" ${receipt ? 'disabled' : ''} /></label>` : '';
     const reconcile = run?.state === 'unknown' && dashboard ? `<fieldset class="fdm-printer-reconcile"><legend>Check uncertain print</legend><p>Check the actual printer and bed. Confirm whether this job ran; resolving the record will not start another print.</p><label class="fdm-printer-partial">Good parts if the job printed<input type="number" min="0" step="1" inputmode="numeric" data-fdm-reconcile-good="${fdmEscape(id)}" data-fdm-run="${fdmEscape(run.id)}" value="${fdmEscape(fdmPrinterUi.reconcileQuantities.get(run.id) || '')}" placeholder="Enter quantity, including zero" /></label><div class="fdm-reconcile-actions"><button type="button" data-fdm-reconcile="not_started" data-fdm-printer-id="${fdmEscape(id)}" data-fdm-run="${fdmEscape(run.id)}" ${fdmCanReconcile(printer) ? '' : 'disabled'}>It did not start</button><button type="button" data-fdm-reconcile="printed" data-fdm-printer-id="${fdmEscape(id)}" data-fdm-run="${fdmEscape(run.id)}" ${fdmCanReconcile(printer) ? '' : 'disabled'}>It printed</button></div>${fdmCanReconcile(printer) ? '' : '<p>Wait for fresh idle status or the stopped job matching this run before confirming an outcome.</p>'}</fieldset>` : '';
     return `<article class="fdm-printer-card" data-fdm-printer="${fdmEscape(id)}">
-      <div class="fdm-printer-card__head"><h2>${fdmEscape(printer.name || printer.model || 'Printer')}</h2><span class="fdm-printer-state" data-state="${state}">${fdmEscape(state)}</span></div>
+      <div class="fdm-printer-card__head"><h2>${fdmEscape(printer.name || printer.model || 'Printer')}</h2><span class="fdm-printer-state" data-state="${displayState}">${fdmEscape(displayStateLabel)}</span></div>
       <p class="fdm-printer-model">${fdmEscape(printer.model || 'Model not configured')} · ${Number(printer.nozzleMm) > 0 ? `${fdmEscape(printer.nozzleMm)} mm` : 'Nozzle not set'} · ${fdmEscape(printer.material || 'Material not set')}</p>${dashboard ? `<div><button type="button" class="fdm-printer-settings" data-fdm-printer-settings="${fdmEscape(id)}">Printer settings</button></div>` : ''}
       ${controllerLabel ? `<p class="fdm-printer-model" data-fdm-controller-status>${fdmEscape(controllerLabel)}</p>` : ''}
       <dl><dt>Current job</dt><dd>${fdmEscape(run ? fdmRunTitle(run) : printer.status?.jobKey || 'No active job')}${run?.retryOfRunId ? '<small class="fdm-failure-retry-note">Retry of failed print</small>' : ''}</dd>${dashboard && !fdmCompactFlow() ? `<dt>Next job</dt><dd>${fdmEscape(next ? fdmRunTitle(next) : 'Next eligible job is selected when you press Clear & Next.')}</dd>` : ''}</dl>
-      ${state === 'printing' || state === 'paused' ? `<progress class="fdm-printer-progress" max="100" ${hasProgress ? `value="${progress}"` : ''} aria-label="${fdmEscape(printer.name || printer.model)} print progress"></progress><p class="fdm-printer-progress-text">${fdmEscape(progressLabel)}</p>` : ''}
+      ${(state === 'printing' || state === 'paused') && !['unknown', 'sent'].includes(run?.state) ? `<progress class="fdm-printer-progress" max="100" ${hasProgress ? `value="${progress}"` : ''} aria-label="${fdmEscape(printer.name || printer.model)} print progress"></progress><p class="fdm-printer-progress-text">${fdmEscape(progressLabel)}</p>` : ''}
       ${dashboard ? fdmFailureOpen(printer) ? fdmRenderFailure(printer) : (fdmCompactFlow() ? `${fdmRenderSendNext(printer, partial)}${reconcile}` : `${fdmRenderNextReview(printer)}<div class="fdm-printer-action">${partial}${canClearOnly ? `<label class="fdm-next-review__check"><input type="checkbox" data-fdm-review-field="bedClear" data-fdm-review-printer="${fdmEscape(id)}" ${review?.bedClear ? 'checked' : ''} /> I removed the finished parts and checked the bed is clear.</label><button type="button" data-fdm-clear-finished="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}" ${control.enabled && review?.bedClear && (!receipt || receipt.clearOnly) ? '' : 'disabled'}>${receipt?.clearOnly ? 'RETRY CLEAR FINISHED PLATE' : 'Clear finished plate'}</button><p class="fdm-printer-block">Records the parts from this plate. No next print starts.</p>` : ''}<button type="button" data-fdm-clear-next="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}" ${control.enabled && reviewReady ? '' : 'disabled'}>${control.label}</button><p class="fdm-printer-block">${fdmEscape(dispatchReason)}</p><p class="fdm-printer-request" data-type="${receipt?.phase === 'uncertain' || receipt?.phase === 'retry' ? 'error' : 'info'}" role="status">${fdmEscape(receipt?.phase === 'uncertain' || receipt?.phase === 'retry' ? receipt.message || '' : '')}</p></div>${reconcile}`) + fdmRenderFailure(printer) : ''}
       ${dashboard ? fdmRenderFailureHistory(printer) : ''}
     </article>`;
@@ -939,11 +973,8 @@ async function fdmRefreshPrinters() {
       .map(bridge => `<option value="${fdmEscape(bridge.id)}">${fdmEscape(bridge.name || bridge.id)}</option>`).join('');
     fdmPrinterUi.error = '';
     fdmSetMessage('fdmPrintersUpdated', `Last checked ${new Date().toLocaleTimeString('en-GB')}`);
-    fdmSetMessage('fdmPrintersStatus', fdmMode() === 'dashboard' && fdmAutomaticStart()
-      ? 'Clear the bed, then print the next job. Matching recipes and filament slots are selected automatically.' : fdmMode() === 'dashboard' && fdmUploadOnly()
-      ? 'Send a prepared file to the printer. Choose its filament and press Print on the printer touchscreen.' : fdmMode() === 'dashboard'
-      ? 'Review the next request and choose its recipe and colour. Only the final Clear & Next requests a print.'
-      : 'Open the printer dashboard to clear a finished plate and request the next job.');
+    const requestStatus = fdmRefreshedStatus();
+    fdmSetMessage('fdmPrintersStatus', requestStatus.message, requestStatus.type);
     fdmRenderRecipes();
     if (fdmMode() === 'dashboard' && fdmCompactFlow()) await Promise.all(fdmPrinterUi.printers.map(printer =>
       fdmLoadNextReview(String(printer.id), { preserve: true, background: true })));

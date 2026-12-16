@@ -250,7 +250,8 @@ function createFdmPrinterRouter({ store, resolveAuth, openFile, refreshQueue = a
   router.post('/api/fdm/bridge/commands/:id/result', bridge, wrap(async (req, res) => {
     owned(req);
     const command = store.markFdmCommand({ shop: req.fdmAuth.shop, id: req.params.id,
-      workerId: req.body?.workerId, status: req.body?.status, jobKey: req.body?.jobKey, fileName: req.body?.fileName, error: req.body?.error });
+      workerId: req.body?.workerId, status: req.body?.status, jobKey: req.body?.jobKey, fileName: req.body?.fileName,
+      confirmationTimeoutMs: req.body?.confirmationTimeoutMs, error: req.body?.error });
     res.json({ success: true, command });
   }));
   router.get('/api/fdm/bridge/commands/:id/file', bridge, wrap(async (req, res) => {

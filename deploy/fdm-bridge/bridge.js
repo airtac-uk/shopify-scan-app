@@ -95,8 +95,12 @@ function cloudClient(config, fetchImpl = fetch) {
 }
 class FdmBridge {
   constructor({ config, journal, cloud, drivers, prepare = prepareFdmFile, inspect = inspectFdmArchive, log = console.log,
-    controller = null, appId = 'production', appName = 'Production', preparation = null }) {
+    controller = null, appId = 'production', appName = 'Production', preparation = null,
+    now = Date.now, wait = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
     Object.assign(this, { config, journal, cloud, drivers, prepare, inspect, log, controller, appId, appName });
+    this.now = now; this.wait = wait;
+    const timeout = Number(config.startConfirmationTimeoutMs);
+    this.startConfirmationTimeoutMs = Number.isSafeInteger(timeout) && timeout >= 10000 && timeout <= 600000 ? timeout : 180000;
     this.workerId = journal.value.workerId; this.busy = false;
     this.inFlight = new Map();
     this.preparation = preparation || { tail: Promise.resolve() };
@@ -106,6 +110,57 @@ class FdmBridge {
     return this.cloud.request(this.endpoint(command, '/result'), { workerId: this.workerId, status,
       jobKey: command.runId, error, ...extra });
   }
+  startConfirmationWindow() {
+    const started = this.now();
+    return { confirmationStartedAt: new Date(started).toISOString(),
+      confirmationDeadlineAt: new Date(started + this.startConfirmationTimeoutMs).toISOString() };
+  }
+  async waitForPrintStart(command, saved) {
+    const driver = this.drivers.get(command.printerId);
+    const deadline = Date.parse(saved?.confirmationDeadlineAt);
+    let message = 'The printer has not confirmed this job within the waiting period. Check the printer before continuing; Start will not be sent again.';
+    // The window is fixed by the durable start intent. Reconnects, duplicate
+    // acknowledgements and status polls must never give it another full window.
+    if (driver && Number.isFinite(deadline)) {
+      while (this.now() <= deadline) {
+        try {
+          const after = await this.report(command.printerId, driver, Math.min(10000, Math.max(1, deadline - this.now())));
+          const active = ['printing', 'paused', 'finished', 'failed'].includes(after.state);
+          if (after.jobKey === command.runId && active) {
+            this.journal.record(command, 'observed', { error: null });
+            if (this.lastError?.printerId === command.printerId) this.lastError = null;
+            return { confirmed: true, state: after.state };
+          }
+          const key = after.jobKey;
+          const pendingIdentity = !key || key === command.clearanceJobKey
+            || /(?:^|[\\/])Metadata[\\/]plate_\d+\.gcode$/i.test(key);
+          if (active && !pendingIdentity) {
+            message = 'The printer reported a different job. Check the printer before continuing; Start will not be sent again.';
+            break;
+          }
+        } catch (_) {
+          // A missed status frame or app reconnect during printer preparation
+          // is not a failed start. Keep observing without publishing Start.
+        }
+        const remaining = deadline - this.now();
+        if (remaining <= 0) break;
+        await this.wait(Math.min(2000, remaining));
+      }
+    }
+    this.journal.record(command, 'unknown', { error: message });
+    try { await this.result(command, 'unknown', message); } catch (_) { /* Later status can still confirm this exact job. */ }
+    this.lastError = { printerId: command.printerId, message };
+    this.log(`${command.printerId}: ${message}`);
+    return { confirmed: false };
+  }
+  async startAndConfirm(command, driver, payload, window) {
+    try { await driver.start(payload); }
+    catch (_) { /* MQTT delivery can be ambiguous. Observe; never resend. */ }
+    this.journal.record(command, 'sent', window);
+    try { await this.result(command, 'sent', undefined, { confirmationTimeoutMs: this.startConfirmationTimeoutMs }); }
+    catch (_) { /* Durable intent and telemetry survive a missed app acknowledgement. */ }
+    return this.waitForPrintStart(command, window);
+  }
   async recover() {
     await this.cloud.request('/api/fdm/bridge/restart', { workerId: this.workerId });
     const result = await this.cloud.request(`/api/fdm/bridge/commands?workerId=${encodeURIComponent(this.workerId)}`);
@@ -113,6 +168,16 @@ class FdmBridge {
       if (['running', 'paused'].includes(command.run?.state)) continue;
       const saved = this.journal.value.commands[command.id], phase = saved?.phase;
       const driver = this.drivers.get(command.printerId);
+      const confirmation = saved?.confirmationDeadlineAt ? saved : command.run;
+      const deadline = Date.parse(confirmation?.confirmationDeadlineAt);
+      if (driver && ['start_intent', 'sent'].includes(phase) && Number.isFinite(deadline)
+        && deadline > this.now() && deadline - this.now() <= 600000 && !this.inFlight.has(command.printerId)) {
+        const task = this.waitForPrintStart(command, confirmation)
+          .catch(() => this.log('Printer confirmation is pending. Check its status before continuing.'))
+          .finally(() => this.inFlight.delete(command.printerId));
+        this.inFlight.set(command.printerId, task);
+        continue;
+      }
       const owner = this.controller && driver ? this.controller.getOwnership({ printerId: driver.config.serial }) : null;
       const ownUpload = owner?.appId === this.appId && owner.commandId === command.id && owner.runId === command.runId;
       if (command.recipe?.dispatchMode === 'printer_screen' && (phase === 'uploaded' || command.run?.state === 'awaiting_start'
@@ -145,8 +210,8 @@ class FdmBridge {
         : 'The local bridge restarted during this print request. Check the printer before continuing.');
     }
   }
-  async report(printerId, driver) {
-    const status = await driver.freshStatus();
+  async report(printerId, driver, timeoutMs) {
+    const status = await driver.freshStatus(timeoutMs);
     const uploaded = Object.values(this.journal.value.commands).filter(entry => entry.printerId === printerId
       && entry.dispatchMode === 'printer_screen' && entry.phase === 'uploaded').sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))[0];
     if (uploaded) {
@@ -283,18 +348,10 @@ class FdmBridge {
       driver.assertReady(latest, validation.command);
       if (this.config.printingEnabled !== true || driver.config.developerModeConfirmed !== true) throw new Error('Local printing was disabled during preparation.');
       if (lease) this.controller.markStartIntent(lease);
-      this.journal.record(command, 'start_intent', { sha256: prepared.sha256, profileFingerprint: prepared.profileFingerprint });
+      const confirmation = this.startConfirmationWindow();
+      this.journal.record(command, 'start_intent', { sha256: prepared.sha256, profileFingerprint: prepared.profileFingerprint, ...confirmation });
       issued = true; // Any failure from here is ambiguous; NEVER retry the LAN send.
-      await driver.start(payload);
-      this.journal.record(command, 'sent');
-      await this.result(command, 'sent');
-      const after = await this.report(command.printerId, driver);
-      if (after.jobKey === command.runId && ['printing', 'paused', 'finished', 'failed'].includes(after.state)) {
-        this.journal.record(command, 'observed');
-      } else {
-        this.journal.record(command, 'unknown');
-        await this.result(command, 'unknown', 'The printer has not confirmed the requested job. Check it before continuing.');
-      }
+      await this.startAndConfirm(command, driver, payload, confirmation);
     } catch (error) {
       if (printerScreen && uploadIntent) {
         const phase = uploaded ? 'uploaded' : 'unknown';
@@ -378,13 +435,10 @@ class FdmBridge {
         throw Object.assign(new Error('Local printing was disabled before the uploaded-file start.'), { code: 'FDM_START_BLOCKED' });
       }
       this.controller.markStartIntent(owner);
-      this.journal.record(command, 'start_intent', { fileName: command.fileName });
+      const confirmation = this.startConfirmationWindow();
+      this.journal.record(command, 'start_intent', { fileName: command.fileName, ...confirmation });
       issued = true;
-      await driver.start(payload);
-      this.journal.record(command, 'sent'); await this.result(command, 'sent');
-      const after = await this.report(command.printerId, driver);
-      if (after.jobKey === command.runId && ['printing', 'paused', 'finished', 'failed'].includes(after.state)) this.journal.record(command, 'observed');
-      else { this.journal.record(command, 'unknown'); await this.result(command, 'unknown', 'The printer has not confirmed this start. Check it before continuing.'); }
+      await this.startAndConfirm(command, driver, payload, confirmation);
     } catch (error) {
       const state = issued ? 'unknown' : 'failed';
       const message = issued ? 'Print start could not be confirmed. Check the printer; this command will not be resent.'

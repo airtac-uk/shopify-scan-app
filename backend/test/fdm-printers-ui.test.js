@@ -1082,9 +1082,67 @@ test('automatic refresh reconnects to an accepted print without resubmitting or 
   const f = fixture({ dispatchFlow: 'automatic', reviewReady: false, printers: [printer({ activeRun: { id: 'accepted-print',
     state: 'sent', recipe: recipe({ dispatchMode: 'lan_start' }) } })] });
   f.state.preview = automaticPreview(); await f.refresh();
-  assert.match(f.element('fdmPrinterCards').innerHTML, /Starting printer/);
+  assert.match(f.element('fdmPrinterCards').innerHTML, /Waiting for printer confirmation/);
+  assert.match(f.element('fdmPrinterCards').innerHTML, /can take a few minutes/);
+  assert.match(f.element('fdmPrintersStatus').textContent, /has not confirmed this job yet/);
+  assert.equal(f.element('fdmPrintersStatus').dataset.type, 'info');
   assert.doesNotMatch(f.element('fdmPrinterCards').innerHTML, /File uploaded|open the file on the printer/);
   assert.ok(f.calls.every(call => call.method === 'GET'));
+});
+
+test('polling preserves an uncertain-start warning until the matching run genuinely confirms printing', async () => {
+  const unconfirmed = printer({ activeRun: { id: 'requested-run', state: 'unknown', jobKey: 'requested-run',
+    error: 'The printer has not confirmed the requested job. Check it before continuing.', recipe: recipe({ dispatchMode: 'lan_start' }) },
+  status: { state: 'printing', observedAt: timestamp, jobKey: 'unrelated-run', progress: 27 } });
+  const f = fixture({ dispatchFlow: 'automatic', reviewReady: false, printers: [unconfirmed] });
+  f.state.preview = automaticPreview();
+  await f.refresh();
+  assert.equal(f.element('fdmPrintersStatus').dataset.type, 'error');
+  assert.match(f.element('fdmPrintersStatus').textContent, /has not confirmed the requested job/);
+  assert.match(f.element('fdmPrinterCards').innerHTML, /data-state="unknown">Needs checking/);
+  assert.doesNotMatch(f.element('fdmPrinterCards').innerHTML, /data-state="printing"|aria-label="Test H2S print progress"/);
+  f.run('fdmScheduleRefresh()'); await f.timers[0]();
+  assert.match(f.element('fdmPrintersStatus').textContent, /has not confirmed the requested job/);
+  assert.equal(f.element('fdmPrintersStatus').dataset.type, 'error');
+  f.state.data.printers[0] = { ...unconfirmed, activeRun: { ...unconfirmed.activeRun, state: 'running', error: null },
+    status: { ...unconfirmed.status, jobKey: 'requested-run' } };
+  await f.refresh();
+  assert.equal(f.element('fdmPrintersStatus').dataset.type, 'success');
+  assert.match(f.element('fdmPrintersStatus').textContent, /Printer confirmed printing: Test H2S/);
+  assert.match(f.element('fdmPrinterCards').innerHTML, /data-state="printing"/);
+  assert.doesNotMatch(f.element('fdmPrinterCards').innerHTML, /has not confirmed the requested job|Waiting for printer confirmation/);
+  assert.ok(f.calls.every(call => call.method === 'GET'), 'confirmation polling never sends another start');
+});
+
+test('a sent job remains waiting through early busy telemetry and browser reload, without claiming printing', async () => {
+  const sent = printer({ activeRun: { id: 'pending-run', state: 'sent', jobKey: 'pending-run', recipe: recipe({ dispatchMode: 'lan_start' }) },
+    status: { state: 'printing', observedAt: timestamp, jobKey: null, progress: 1 } });
+  const f = fixture({ dispatchFlow: 'automatic', reviewReady: false, printers: [sent] });
+  f.state.preview = automaticPreview(); await f.refresh();
+  assert.match(f.element('fdmPrinterCards').innerHTML, /Waiting for confirmation/);
+  assert.doesNotMatch(f.element('fdmPrinterCards').innerHTML, /data-state="printing"|<strong>Printing<\/strong>/);
+  assert.equal(f.element('fdmPrintersStatus').dataset.type, 'info');
+  const reloaded = fixture({ dispatchFlow: 'automatic', reviewReady: false, printers: [sent], storage: f.storage });
+  reloaded.state.preview = automaticPreview(); reloaded.run('fdmReadReceipts(); fdmScheduleRefresh()');
+  await reloaded.refresh(); await reloaded.timers[0]();
+  assert.match(reloaded.element('fdmPrintersStatus').textContent, /Waiting for printer confirmation/);
+  assert.ok(reloaded.calls.every(call => call.method === 'GET'));
+});
+
+test('refresh keeps real failed-run and unresolved request errors visible instead of restoring generic instructions', async () => {
+  const failed = fixture({ printers: [printer({ activeRun: { id: 'failed', state: 'failed', error: 'Preparation failed before starting.', recipe: recipe() } })] });
+  await failed.refresh(); await failed.refresh();
+  assert.equal(failed.element('fdmPrintersStatus').dataset.type, 'error');
+  assert.match(failed.element('fdmPrintersStatus').textContent, /Preparation failed before starting/);
+  const unresolved = fixture({ printers: [printer({ activeRun: null })] });
+  unresolved.run('fdmPrinterUi.receipts.set("unresolved", { printerId:"test-h2s",cycleId:"test-cycle-1",phase:"uncertain",message:"The request result was not confirmed." });');
+  await unresolved.refresh();
+  assert.equal(unresolved.element('fdmPrintersStatus').dataset.type, 'error');
+  assert.match(unresolved.element('fdmPrintersStatus').textContent, /result was not confirmed/);
+  unresolved.state.data.printers[0].cycleId = 'new-cycle';
+  await unresolved.refresh();
+  assert.equal(unresolved.element('fdmPrintersStatus').dataset.type, 'info', 'old-cycle receipts must not resurrect old warnings');
+  assert.ok([...failed.calls, ...unresolved.calls].every(call => call.method === 'GET'));
 });
 
 test('automatic clear of the last plate remains a clearance without requiring any mapping or recipe', async () => {

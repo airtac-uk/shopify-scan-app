@@ -13,17 +13,27 @@ function fixture(t, options = {}) {
   const stateDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fdm-bridge-')));
   fs.chmodSync(stateDir, 0o700);
   t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
-  const config = { stateDir, printingEnabled: true, slicer: { nativeSlicingEnabled: false } };
+  const config = { stateDir, printingEnabled: true, slicer: { nativeSlicingEnabled: false },
+    ...(options.confirmationTimeoutMs != null ? { startConfirmationTimeoutMs: options.confirmationTimeoutMs } : {}) };
   const journal = new Journal(stateDir), events = [], results = [], requests = [], logs = [];
   const command = { id: 'command-one', runId: 'run-one', printerId: 'printer-one', clearanceJobKey: 'prior-run',
     recipe: { sourceFileName: 'ready.gcode.3mf', plateIndex: 1, quantityPerPlate: 4,
       nozzleMm: .4, material: 'PLA', filamentSlots: [{ amsId: 0, slotId: 0 }] },
     printer: { model: 'H2S', nozzleMm: .4, material: 'PLA' }, run: { state: 'queued' } };
-  let starts = 0, prepares = 0, inspections = 0;
+  let starts = 0, prepares = 0, inspections = 0, statusReads = 0, clock = Date.now();
+  const waits = [], now = () => clock;
+  const wait = async milliseconds => {
+    waits.push(milliseconds); clock += milliseconds;
+    await options.onWait?.({ driver, milliseconds, clock });
+  };
   const driver = {
     config: { model: 'H2S', developerModeConfirmed: true, filamentSlots: [{ amsId: 0, slotId: 0 }] },
     status: { state: 'idle', jobKey: 'prior-run', nozzleMm: .4, material: 'PLA' },
-    async freshStatus() { events.push('status'); return { ...this.status, observedAt: new Date().toISOString() }; },
+    async freshStatus() {
+      events.push('status'); statusReads++;
+      const supplied = await options.onStatus?.({ driver: this, starts, statusReads, clock });
+      return { ...(supplied || this.status), observedAt: new Date(clock).toISOString() };
+    },
     assertReady(status, owned) {
       events.push('assertReady');
       assert.equal(owned.id, command.id);
@@ -40,6 +50,7 @@ function fixture(t, options = {}) {
       const saved = JSON.parse(fs.readFileSync(journal.file, 'utf8'));
       assert.equal(saved.commands[command.id].phase, 'start_intent', 'start intent must be fsynced before LAN send');
       assert.equal(payload.print.subtask_name, command.runId);
+      if (options.onStart) return options.onStart({ driver, payload, clock });
       if (options.startError) throw new Error('Transport disconnected after accepting bytes');
       driver.status = { ...driver.status, state: 'printing', jobKey: command.runId };
     },
@@ -75,8 +86,9 @@ function fixture(t, options = {}) {
   };
   const inspect = async () => { events.push('inspect'); inspections++; return { hasGcode: options.hasGcode !== false }; };
   const bridge = new FdmBridge({ config, journal, cloud, drivers: new Map([[command.printerId, driver]]), prepare, inspect,
-    log: text => logs.push(text) });
+    log: text => logs.push(text), now, wait });
   return { stateDir, config, journal, bridge, command, driver, cloud, events, results, requests, logs,
+    now, wait, waits, advance: milliseconds => { clock += milliseconds; },
     get starts() { return starts; }, get prepares() { return prepares; }, get inspections() { return inspections; } };
 }
 
@@ -427,6 +439,147 @@ test('uncertain LAN sends stay unknown and are never replayed by execute, pollin
   assert.equal(f.starts, 1); assert.equal(f.results.at(-1).status, 'unknown');
 });
 
+function confirmationWindow(f, duration = 180000) {
+  const saved = { confirmationStartedAt: new Date(f.now()).toISOString(),
+    confirmationDeadlineAt: new Date(f.now() + duration).toISOString() };
+  f.journal.record(f.command, 'sent', saved);
+  return saved;
+}
+
+test('confirmation uses a three-minute default and only accepts bounded configured windows', t => {
+  for (const [configured, expected] of [[undefined, 180000], [10000, 10000], [600000, 600000],
+    [9999, 180000], [600001, 180000], [Infinity, 180000], [10000.5, 180000]]) {
+    const f = fixture(t, { confirmationTimeoutMs: configured });
+    assert.equal(f.bridge.startConfirmationTimeoutMs, expected);
+    const window = f.bridge.startConfirmationWindow();
+    assert.equal(Date.parse(window.confirmationDeadlineAt) - Date.parse(window.confirmationStartedAt), expected);
+  }
+});
+
+test('a delayed start remains sent through early idle reports and confirms the matching job without another start', async t => {
+  let afterStart = 0;
+  const f = fixture(t, { onStart() {}, onStatus({ driver, starts }) {
+    if (!starts || ++afterStart < 3) return driver.status;
+    return { ...driver.status, state: 'printing', jobKey: 'run-one' };
+  } });
+  await f.bridge.execute(f.command);
+  assert.equal(f.starts, 1);
+  assert.equal(afterStart, 3);
+  assert.equal(f.journal.value.commands[f.command.id].phase, 'observed');
+  assert.equal(f.results.filter(result => result.status === 'sent').length, 1);
+  assert.equal(f.results.some(result => result.status === 'unknown'), false);
+  assert.ok(f.waits.length >= 2);
+  const saved = f.journal.value.commands[f.command.id];
+  assert.equal(Date.parse(saved.confirmationDeadlineAt) - Date.parse(saved.confirmationStartedAt), 180000);
+});
+
+test('preparing reports with old, empty or generic identities do not prematurely fail confirmation', async t => {
+  for (const jobKey of ['prior-run', null, '/data/Metadata/plate_1.gcode']) {
+    let reads = 0;
+    const f = fixture(t, { onStatus({ driver }) {
+      return { ...driver.status, state: 'printing', jobKey: ++reads < 3 ? jobKey : 'run-one' };
+    } });
+    await f.bridge.waitForPrintStart(f.command, confirmationWindow(f));
+    assert.equal(f.journal.value.commands[f.command.id].phase, 'observed');
+    assert.equal(reads, 3);
+    assert.equal(f.results.some(result => result.status === 'unknown'), false);
+    assert.equal(f.starts, 0);
+  }
+});
+
+test('transient fresh-status and app-report errors are retried within the same confirmation window', async t => {
+  let reads = 0;
+  const f = fixture(t, { onStatus({ driver }) {
+    if (++reads === 1) throw Error('Temporary local status timeout');
+    return { ...driver.status, state: 'printing', jobKey: 'run-one' };
+  } });
+  const request = f.cloud.request.bind(f.cloud); let reports = 0;
+  f.cloud.request = async (endpoint, body) => {
+    if (endpoint.includes('/printers/') && ++reports === 1) throw Error('Temporary app connection loss');
+    return request(endpoint, body);
+  };
+  await f.bridge.waitForPrintStart(f.command, confirmationWindow(f));
+  assert.equal(f.journal.value.commands[f.command.id].phase, 'observed');
+  assert.equal(f.results.some(result => result.status === 'unknown'), false);
+  assert.ok(f.waits.length >= 2);
+  assert.equal(f.starts, 0);
+});
+
+test('the complete confirmation deadline expires before an unconfirmed start becomes unknown', async t => {
+  const f = fixture(t), began = f.now();
+  await f.bridge.waitForPrintStart(f.command, confirmationWindow(f, 10000));
+  assert.equal(f.now() - began, 10000);
+  assert.equal(f.journal.value.commands[f.command.id].phase, 'unknown');
+  assert.equal(f.results.filter(result => result.status === 'unknown').length, 1);
+  assert.equal(f.starts, 0);
+  assert.ok(f.waits.every(wait => wait <= 2000));
+});
+
+test('an explicitly different active job stops confirmation immediately and cannot be accepted as this print', async t => {
+  const f = fixture(t);
+  f.driver.status = { ...f.driver.status, state: 'printing', jobKey: 'some-other-run' };
+  await f.bridge.waitForPrintStart(f.command, confirmationWindow(f));
+  assert.equal(f.journal.value.commands[f.command.id].phase, 'unknown');
+  assert.equal(f.waits.length, 0);
+  assert.equal(f.starts, 0);
+});
+
+test('matching paused, finished and failed jobs are observed as their actual states rather than invented printing success', async t => {
+  for (const state of ['paused', 'finished', 'failed']) {
+    const f = fixture(t);
+    f.driver.status = { ...f.driver.status, state, jobKey: f.command.runId };
+    await f.bridge.waitForPrintStart(f.command, confirmationWindow(f));
+    assert.equal(f.journal.value.commands[f.command.id].phase, 'observed');
+    assert.equal(f.results.some(result => result.status === 'running' || result.status === 'unknown'), false);
+    const report = f.requests.find(request => request.endpoint.includes('/printers/'));
+    assert.equal(report.body.status.state, state);
+    assert.equal(f.waits.length, 0);
+  }
+});
+
+test('an uncertain publish that later produces matching telemetry confirms without resending MQTT', async t => {
+  let afterStart = 0;
+  const f = fixture(t, { startError: true, onStatus({ driver, starts }) {
+    if (!starts || ++afterStart < 3) return driver.status;
+    return { ...driver.status, state: 'printing', jobKey: 'run-one' };
+  } });
+  await f.bridge.execute(f.command);
+  assert.equal(f.starts, 1);
+  assert.equal(f.journal.value.commands[f.command.id].phase, 'observed');
+  assert.equal(f.results.some(result => result.status === 'unknown'), false);
+});
+
+test('restart recovery resumes the original confirmation deadline in the background without starting recovered work', async t => {
+  const recoverCommands = [], f = fixture(t, { recoverCommands });
+  const saved = confirmationWindow(f, 10000);
+  f.command.run = { id: f.command.runId, state: 'sent', ...saved };
+  recoverCommands.push(f.command);
+  f.advance(8000);
+  const restarted = new FdmBridge({ config: f.config, journal: new Journal(f.stateDir), cloud: f.cloud,
+    drivers: f.bridge.drivers, now: f.now, wait: f.wait, log() {} });
+  await restarted.recover();
+  await Promise.all([...restarted.inFlight.values()]);
+  assert.equal(f.now(), Date.parse(saved.confirmationDeadlineAt));
+  assert.equal(f.starts, 0); assert.equal(f.prepares, 0);
+  assert.equal(restarted.journal.value.commands[f.command.id].confirmationDeadlineAt, saved.confirmationDeadlineAt);
+  assert.equal(restarted.journal.value.commands[f.command.id].phase, 'unknown');
+  assert.equal(f.results.filter(result => result.status === 'unknown').length, 1);
+});
+
+test('restart can observe the requested print during its saved confirmation window without another LAN start', async t => {
+  const recoverCommands = [], f = fixture(t, { recoverCommands });
+  const saved = confirmationWindow(f);
+  f.command.run = { id: f.command.runId, state: 'sent', ...saved };
+  recoverCommands.push(f.command);
+  f.driver.status = { ...f.driver.status, state: 'printing', jobKey: f.command.runId };
+  const restarted = new FdmBridge({ config: f.config, journal: new Journal(f.stateDir), cloud: f.cloud,
+    drivers: f.bridge.drivers, now: f.now, wait: f.wait, log() {} });
+  await restarted.recover(); await Promise.all([...restarted.inFlight.values()]);
+  assert.equal(restarted.journal.value.commands[f.command.id].phase, 'observed');
+  assert.equal(f.results.some(result => result.status === 'unknown'), false);
+  assert.equal(f.starts, 0); assert.equal(f.prepares, 0);
+});
+
 test('restart recovery distinguishes preparation from durable intent and never starts recovered work', async t => {
   const base = { printerId: 'printer-one', runId: 'run-recovery', run: { state: 'queued' } };
   const commands = ['preparing', 'start_intent', 'sent', 'unknown', 'missing', 'running'].map((phase, index) =>
@@ -486,6 +639,21 @@ test('an explicit uploaded-file command starts the same reserved plate once with
   assert.ok(f.events.indexOf('verify-remote') < f.events.indexOf('validate'));
   await f.bridge.execute(f.command);
   assert.equal(f.original.starts, 1); assert.equal(f.results.at(-1).status, 'unknown');
+});
+
+test('uploaded-file starts wait through preparation reports without another file transfer or start attempt', async t => {
+  let afterStart = 0;
+  const f = uploadedStartFixture(t, { onStart() {}, onStatus({ driver, starts }) {
+    if (!starts || ++afterStart < 3) return driver.status;
+    return { ...driver.status, state: 'printing', jobKey: 'run-one' };
+  } });
+  await f.bridge.execute(f.command);
+  assert.equal(f.original.starts, 1);
+  assert.equal(afterStart, 3);
+  assert.equal(f.journal.value.commands[f.command.id].phase, 'observed');
+  assert.equal(f.results.some(result => result.status === 'unknown'), false);
+  assert.equal(f.events.some(event => ['upload', 'download', 'prepare'].includes(event)), false);
+  assert.equal(f.events.filter(event => event === 'verify-remote').length, 1);
 });
 
 test('uploaded-file starts stop before MQTT if remote bytes or saved local source changed', async t => {

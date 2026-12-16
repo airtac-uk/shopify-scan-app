@@ -588,6 +588,32 @@ test('command, source file and result routes enforce both bridge and worker owne
   assert.equal(f.opened.length, 0);
 });
 
+test('owned sent results persist a bounded printer confirmation window through the bridge route', async t => {
+  const f = fixture(t), ready = await f.setup();
+  const claimed = await f.call('POST', '/api/fdm/bridge/commands/claim', { auth: null, headers: ready.headers,
+    body: { workerId: 'confirmation-worker' } });
+  const command = claimed.data.command;
+  const options = { auth: null, headers: ready.headers, params: { id: command.id },
+    body: { workerId: 'confirmation-worker', status: 'sent', jobKey: command.runId, confirmationTimeoutMs: 240000 } };
+  for (const invalid of [9999, 600001, '240000', 12000.5]) {
+    const result = await f.call('POST', '/api/fdm/bridge/commands/:id/result', {
+      ...options, body: { ...options.body, confirmationTimeoutMs: invalid },
+    });
+    assert.equal(result.status, 400);
+    assert.equal(f.store.getFdmDashboard({ shop }).printers[0].activeRun.state, 'claimed');
+  }
+  const sent = await f.call('POST', '/api/fdm/bridge/commands/:id/result', options);
+  assert.equal(sent.status, 200);
+  const run = f.store.getFdmDashboard({ shop }).printers[0].activeRun;
+  assert.equal(Date.parse(run.confirmationDeadlineAt) - Date.parse(run.confirmationStartedAt), 240000);
+  const details = await f.call('GET', '/api/fdm/bridge/commands/:id', { auth: null, headers: ready.headers,
+    params: { id: command.id }, query: { workerId: 'confirmation-worker' } });
+  assert.equal(details.data.command.run.confirmationDeadlineAt, run.confirmationDeadlineAt);
+  await f.call('POST', '/api/fdm/bridge/commands/:id/result', { ...options,
+    body: { ...options.body, confirmationTimeoutMs: 600000 } });
+  assert.equal(f.store.getFdmDashboard({ shop }).printers[0].activeRun.confirmationDeadlineAt, run.confirmationDeadlineAt);
+});
+
 test('finished and cleared commands remain readable only by their original bridge and worker', async t => {
   const f = fixture(t), ready = await f.setup();
   const claimed = await f.call('POST', '/api/fdm/bridge/commands/claim', { auth: null, headers: ready.headers,

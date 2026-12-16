@@ -129,7 +129,8 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
   }
   for (const [name, type] of Object.entries({ reconciledAt: 'TEXT', reconciledBy: 'TEXT',
     reconciliationResolution: 'TEXT', reconciledGoodQuantity: 'INTEGER', uploadedFileName: 'TEXT', uploadedAt: 'TEXT',
-    failedAt: 'TEXT', failedBy: 'TEXT', failureReason: 'TEXT', failureAction: 'TEXT', retryOfRunId: 'TEXT' })) {
+    failedAt: 'TEXT', failedBy: 'TEXT', failureReason: 'TEXT', failureAction: 'TEXT', retryOfRunId: 'TEXT',
+    confirmationStartedAt: 'TEXT', confirmationDeadlineAt: 'TEXT' })) {
     if (!db.prepare('PRAGMA table_info(fdm_runs)').all().some(column => column.name === name)) {
       db.exec(`ALTER TABLE fdm_runs ADD COLUMN ${name} ${type}`);
     }
@@ -159,6 +160,7 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
     dispatchMode: decode(row.recipeJson)?.dispatchMode || 'lan_start', uploadedFileName: row.uploadedFileName || null, fileName: row.uploadedFileName || null,
     uploadedAt: row.uploadedAt || null,
     createdAt: row.createdAt, startedAt: row.startedAt, finishedAt: row.finishedAt, clearedAt: row.clearedAt,
+    confirmationStartedAt: row.confirmationStartedAt || null, confirmationDeadlineAt: row.confirmationDeadlineAt || null,
     goodQuantity: row.goodQuantity, surplusQuantity: row.surplusQuantity,
     surplusQueueItemId: row.surplusQueueItemId, error: row.error,
     failedAt: row.failedAt || null, failedBy: row.failedBy || null, failureReason: row.failureReason || null,
@@ -177,6 +179,15 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
   function fresh(status) {
     const age = clock() - Date.parse(status?.observedAt);
     return Number.isFinite(age) && age >= -5000 && age <= telemetryMaxAgeMs && status.state !== 'offline';
+  }
+  function awaitingStartIdentity(run, status) {
+    if (run.state !== 'sent' || !Number.isFinite(Date.parse(run.confirmationDeadlineAt))
+      || clock() >= Date.parse(run.confirmationDeadlineAt)) return false;
+    // PREPARE can arrive before Bambu reports the new subtask UUID. A stale
+    // previous ID or an archive's generic inner path is not a different job.
+    // An actual different job name/UUID must still stop this request at once.
+    return !status.jobKey || status.jobKey === run.clearanceJobKey
+      || /(?:^|[\\/])(?:Metadata[\\/])?plate_\d+\.gcode$/i.test(status.jobKey);
   }
   function controllerBlock(status) {
     if (status?.controllerAvailable !== false) return null;
@@ -1181,7 +1192,7 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
               .run(terminal ? state : 'running', timestamp, state, tenant, run.id);
             if (terminal) cycleId = createId();
           }
-        } else if (controlsPrinter && run && !TERMINAL_RUNS.has(run.state) && (['printing', 'paused'].includes(normalized.state)
+        } else if (controlsPrinter && run && !TERMINAL_RUNS.has(run.state) && !awaitingStartIdentity(run, normalized) && (['printing', 'paused'].includes(normalized.state)
           || ['finished', 'failed'].includes(normalized.state) && normalized.jobKey !== run.clearanceJobKey)) {
           const message = 'Printer is running a different or unidentifiable job. Reconcile the pending print before continuing.';
           const state = run.state === 'queued' ? 'failed' : 'unknown';
@@ -1460,9 +1471,13 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
       if (blockReason) throw error(blockReason, 'FDM_START_BLOCKED');
       return commandDetails(command);
     },
-    markFdmCommand({ shop, id, workerId, status, jobKey, fileName, error: message }) {
+    markFdmCommand({ shop, id, workerId, status, jobKey, fileName, confirmationTimeoutMs, error: message }) {
       const tenant = normalizeShop(shop), commandId = required(id, 'command ID'), worker = required(workerId, 'worker ID');
       if (!['sent', 'running', 'failed', 'unknown', 'uploaded'].includes(status)) throw error('Invalid command result.', 'FDM_INVALID', 400);
+      if (status === 'sent' && confirmationTimeoutMs != null
+        && (!Number.isSafeInteger(confirmationTimeoutMs) || confirmationTimeoutMs < 10000 || confirmationTimeoutMs > 600000)) {
+        throw error('Printer confirmation timeout must be between 10 seconds and 10 minutes.', 'FDM_INVALID', 400);
+      }
       return db.transaction(() => {
         const command = db.prepare('SELECT * FROM fdm_commands WHERE shop=? AND id=?').get(tenant, commandId);
         if (!command) throw error('Print command not found.', 'FDM_NOT_FOUND', 404);
@@ -1489,6 +1504,15 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
           throw error('Start this file on the printer screen. Matching printer telemetry confirms printing.', 'FDM_PRINTER_SCREEN_ONLY', 400);
         }
         if (TERMINAL_RUNS.has(run.state)) return readCommand(command);
+        if (status === 'unknown' && ['running', 'paused'].includes(run.state)) {
+          const printerStatus = decode(printerRow(tenant, command.printerId).statusJson);
+          if (fresh(printerStatus) && printerStatus.controllerAvailable !== false
+            && printerStatus.jobKey === run.jobKey && ['printing', 'paused'].includes(printerStatus.state)) {
+            // A timeout/callback can finish after an independent status poll
+            // already confirmed this exact job. Keep that stronger evidence.
+            return readCommand(command);
+          }
+        }
         if (status === 'sent' && ['running', 'paused', 'unknown'].includes(run.state)) {
           // A late send acknowledgement may identify the printer's filename,
           // but cannot establish that an uncertain command actually started.
@@ -1497,6 +1521,11 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
           return readCommand(command);
         }
         const timestamp = time(), nextKey = text(jobKey, 255) || run.jobKey;
+        if (status === 'sent') {
+          db.prepare(`UPDATE fdm_runs SET confirmationStartedAt=COALESCE(confirmationStartedAt,?),
+            confirmationDeadlineAt=COALESCE(confirmationDeadlineAt,?) WHERE shop=? AND id=?`)
+            .run(timestamp, new Date(clock() + (confirmationTimeoutMs ?? 180000)).toISOString(), tenant, run.id);
+        }
         db.prepare('UPDATE fdm_commands SET status=?,updatedAt=?,error=? WHERE shop=? AND id=?')
           .run(status, timestamp, safeErrorText(message) || null, tenant, commandId);
         db.prepare('UPDATE fdm_runs SET state=?,jobKey=?,startedAt=COALESCE(startedAt,?),finishedAt=?,error=? WHERE shop=? AND id=?')

@@ -88,7 +88,9 @@ with zipfile.ZipFile(sys.argv[1],'w') as z:
       return { command: store.getFdmBridgeCommand(args) };
     },
   };
+  let confirmationClock = Date.now();
   const makeBridge = () => new FdmBridge({ config, journal: new Journal(config.stateDir), cloud, controller,
+    now: () => confirmationClock, wait: async milliseconds => { confirmationClock += milliseconds; },
     drivers: new Map([[printerId, driver]]), appId: 'development', appName: 'Development', log: () => {} });
   const dashboard = () => store.getFdmDashboard({ shop });
   const review = () => store.getFdmNextJobReview({ shop, printerId });
