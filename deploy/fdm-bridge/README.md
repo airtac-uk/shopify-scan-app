@@ -25,6 +25,28 @@ flowchart LR
 
 Keep the Mac awake and the bridge running while the queue is used. A disconnected bridge cannot start a printer. A cloud or Mac restart never sends an old command again.
 
+## Production and local testing on the same printers
+
+Use one Mac controller for both apps. Production and development keep separate print queues, bridge tokens and command journals; the controller shares one local connection to each physical printer and prevents either app from starting it while the other owns its bed. Use the same public printer ID and model in both apps. Keep LAN credentials, filament routing and the physical `printers` list in the one private Mac configuration.
+
+The existing top-level `appUrl`, `token`, `bridgeId` and `stateDir` remain the **Production** connection. Its journal stays at the current location. To connect a separately running local development app, create a bridge token in that app, register the same printers there, then add this optional `connections` array to the private configuration:
+
+```json
+"connections": [
+  {
+    "id": "development",
+    "name": "Development",
+    "appUrl": "http://127.0.0.1:3000",
+    "bridgeId": "workshop-mac",
+    "token": "SEPARATE_ONE_TIME_SCOPED_TOKEN_FROM_THE_DEVELOPMENT_APP"
+  }
+]
+```
+
+The controller can use the stable loopback URL while a browser or Shopify reaches the local app through ngrok. Each connection requires its own token; never copy the production token into development. HTTPS is required for other hosts. Connection IDs, app origins and journal directories must be distinct. Per-app printer, state-path and printing-setting overrides are rejected.
+
+The development journal is stored under `<stateDir>/apps/development`; production retains `<stateDir>/journal.json`. Keep these files when either app is temporarily unavailable. One unavailable endpoint does not stop the other connection. Run only this shared controller, with its existing process lock, rather than a second bridge process for development. Start with the global `printingEnabled: false` and verify both apps' status displays before any operator-confirmed print test.
+
 ## Start automatically on this Mac
 
 With the private configuration set to `printingEnabled: false`, preview the per-user LaunchAgent without changing anything:

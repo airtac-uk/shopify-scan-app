@@ -5,10 +5,11 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { Journal, FdmBridge, cloudClient, privateJson, acquireBridgeLock } = require('../bridge');
+const { Journal, FdmBridge, cloudClient, privateJson, acquireBridgeLock, createSharedRuntime } = require('../bridge');
+const { createPrinterController } = require('../controller');
 
 function fixture(t, options = {}) {
-  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fdm-bridge-'));
+  const stateDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fdm-bridge-')));
   fs.chmodSync(stateDir, 0o700);
   t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
   const config = { stateDir, printingEnabled: true, slicer: { nativeSlicingEnabled: false } };
@@ -76,6 +77,128 @@ function fixture(t, options = {}) {
   return { stateDir, config, journal, bridge, command, driver, cloud, events, results, requests, logs,
     get starts() { return starts; }, get prepares() { return prepares; }, get inspections() { return inspections; } };
 }
+
+test('two apps sharing a physical printer cannot both prepare or start it, and clear proof permits a later handoff', async t => {
+  const production = fixture(t), development = fixture(t);
+  const controller = createPrinterController({ directory: path.join(production.stateDir, 'controller') });
+  for (const [f, appId, name] of [[production, 'production', 'Production'], [development, 'development', 'Development']]) {
+    Object.assign(f.bridge, { controller, appId, appName: name }); f.driver.config.serial = 'SHARED-X1C';
+  }
+  await Promise.all([production.bridge.execute(production.command), development.bridge.execute(development.command)]);
+  assert.equal(production.starts + development.starts, 1);
+  assert.equal(production.prepares + development.prepares, 1);
+  assert.equal(development.events.includes('download'), false);
+  assert.equal(development.results.at(-1).status, 'failed');
+  await development.bridge.report(development.command.printerId, development.driver);
+  const blocked = development.requests.filter(request => request.endpoint.includes('/printers/')).at(-1).body.status;
+  assert.equal(blocked.controllerOwner, 'Production'); assert.equal(blocked.controllerAvailable, false); assert.equal(blocked.dispatchEnabled, false);
+  production.command.run = { id: production.command.runId, state: 'cleared', clearedAt: new Date().toISOString() };
+  production.driver.status.state = 'finished';
+  await production.bridge.report(production.command.printerId, production.driver);
+  assert.equal(controller.getOwnership({ printerId: 'SHARED-X1C' }), null);
+  development.command.id = 'next-command';
+  await development.bridge.execute(development.command);
+  assert.equal(development.starts, 1);
+  assert.equal(controller.getOwnership({ printerId: 'SHARED-X1C' }).appId, 'development');
+});
+
+test('a start with an uncertain LAN result keeps the physical printer reserved for its original app', async t => {
+  const production = fixture(t, { startError: true }), development = fixture(t);
+  const controller = createPrinterController({ directory: path.join(production.stateDir, 'controller') });
+  for (const [f, appId] of [[production, 'production'], [development, 'development']]) {
+    Object.assign(f.bridge, { controller, appId, appName: appId }); f.driver.config.serial = 'SHARED-X1C';
+  }
+  await production.bridge.execute(production.command);
+  assert.equal(controller.getOwnership({ printerId: 'SHARED-X1C' }).phase, 'start_intent');
+  await development.bridge.execute(development.command);
+  assert.equal(development.prepares, 0); assert.equal(development.starts, 0);
+  production.command.run = { id: production.command.runId, state: 'failed' };
+  production.driver.status.state = 'idle'; await production.bridge.report(production.command.printerId, production.driver);
+  assert.equal(controller.getOwnership({ printerId: 'SHARED-X1C' }).appId, 'production', 'idle alone cannot release an uncertain print');
+});
+
+test('an app outage does not stop another app reporting through one shared driver and separate durable journals', async t => {
+  const f = fixture(t); let offline = true, connects = 0, closes = 0;
+  const reports = [], config = { ...f.config, printingEnabled: false, appUrl: 'https://production.example',
+    bridgeId: 'workshop-mac', token: 'fdmb_' + 'a'.repeat(43), printers: [{ id: 'printer-one', serial: 'SHARED-X1C', model: 'X1C' }],
+    connections: [{ id: 'development', name: 'Development', appUrl: 'http://127.0.0.1:3000', bridgeId: 'workshop-mac', token: 'fdmb_' + 'b'.repeat(43) }] };
+  const runtime = await createSharedRuntime({ config, log() {},
+    createDriver: printer => ({ config: printer, async connect() { connects++; }, close() { closes++; },
+      async freshStatus() { return { state: 'idle', observedAt: new Date().toISOString() }; } }),
+    createCloud: connection => ({ async request(endpoint, body) {
+      if (connection.id === 'development' && offline) throw new Error('offline');
+      if (endpoint.endsWith('/config')) return { bridgeId: 'workshop-mac', printers: [{ id: 'printer-one', model: 'X1C' }] };
+      if (endpoint.startsWith('/api/fdm/bridge/commands?')) return { commands: [] };
+      if (endpoint.includes('/printers/')) reports.push({ app: connection.id, ...body.status });
+      if (endpoint.endsWith('/claim')) throw new Error('Status-only setup must not claim work');
+      return { success: true };
+    } }),
+  });
+  t.after(() => runtime.close());
+  await Promise.all(runtime.contexts.map(context => runtime.pulse(context)));
+  assert.equal(connects, 1); assert.equal(reports.length, 1); assert.equal(reports[0].app, 'production');
+  assert.equal(runtime.contexts[0].bridge.journal.value.workerId, f.journal.value.workerId);
+  assert.notEqual(runtime.contexts[1].bridge.journal.value.workerId, f.journal.value.workerId);
+  assert.equal(runtime.contexts[1].initialized, false);
+  offline = false; await Promise.all(runtime.contexts.map(context => runtime.pulse(context)));
+  assert.equal(connects, 1); assert.equal(reports.filter(report => report.app === 'development').length, 1);
+  assert.ok(reports.every(report => report.dispatchEnabled === false && report.controllerAvailable === true));
+  assert.equal(closes, 0);
+});
+
+test('startup preserves unresolved journal ownership before an offline app can leave its printer available to another', async t => {
+  const f = fixture(t); f.journal.record(f.command, 'start_intent');
+  const runtime = await createSharedRuntime({ config: { ...f.config, printingEnabled: false,
+    appUrl: 'https://production.example', bridgeId: 'workshop-mac', token: 'fdmb_' + 'a'.repeat(43),
+    printers: [{ id: f.command.printerId, serial: 'SHARED-X1C', model: 'X1C' }] }, log() {},
+    createDriver: config => ({ config, async connect() {}, close() {} }),
+    createCloud: () => ({ async request() { throw new Error('offline'); } }),
+  });
+  t.after(() => runtime.close());
+  await runtime.pulse(runtime.contexts[0]);
+  assert.equal(runtime.controller.get({ printerId: 'SHARED-X1C', appId: 'development' }).controllerAvailable, false);
+  assert.equal(runtime.controller.getOwnership({ printerId: 'SHARED-X1C' }).runId, f.command.runId);
+});
+
+test('a confirmed cleared job is durably remembered and cannot reserve its printer again when its app is offline', async t => {
+  const f = fixture(t); f.driver.config.serial = 'SHARED-X1C';
+  f.bridge.controller = createPrinterController({ directory: path.join(f.stateDir, 'controller') });
+  await f.bridge.execute(f.command);
+  f.command.run = { id: f.command.runId, state: 'cleared', clearedAt: new Date().toISOString() };
+  f.driver.status.state = 'finished';
+  await f.bridge.report(f.command.printerId, f.driver);
+  assert.equal(f.journal.value.commands[f.command.id].phase, 'cleared');
+  const runtime = await createSharedRuntime({ config: { ...f.config, printingEnabled: false,
+    appUrl: 'https://production.example', bridgeId: 'workshop-mac', token: 'fdmb_' + 'a'.repeat(43),
+    printers: [{ id: f.command.printerId, serial: 'SHARED-X1C', model: 'X1C' }] }, log() {},
+    createDriver: config => ({ config, async connect() {}, close() {} }),
+    createCloud: () => ({ async request() { throw new Error('offline'); } }),
+  });
+  t.after(() => runtime.close());
+  await runtime.pulse(runtime.contexts[0]);
+  assert.equal(runtime.controller.get({ printerId: 'SHARED-X1C', appId: 'development' }).controllerAvailable, true);
+});
+
+test('native preparation is serialized across apps even when they use different physical printers', async t => {
+  const first = fixture(t), second = fixture(t), preparation = { tail: Promise.resolve() };
+  first.bridge.preparation = preparation; second.bridge.preparation = preparation;
+  let release, entered;
+  const waiting = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { entered = resolve; });
+  const original = first.bridge.prepare;
+  first.bridge.prepare = async value => { entered(); await waiting; return original(value); };
+  for (const f of [first, second]) fs.writeFileSync(path.join(f.stateDir, 'source.3mf'), 'source archive');
+  const prepare = f => {
+    const directory = path.join(f.stateDir, 'immutable'); fs.mkdirSync(directory, { mode: 0o700 });
+    return f.bridge.preparePlate({ inputPath: path.join(f.stateDir, 'source.3mf'), directory,
+      recipe: f.command.recipe, printer: f.command.printer, slicerConfig: {} });
+  };
+  const one = prepare(first); await started;
+  const two = prepare(second); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(second.prepares, 0, 'another app cannot start a native slicer while the shared one is occupied');
+  release(); await Promise.all([one, two]);
+  assert.equal(first.prepares, 1); assert.equal(second.prepares, 1);
+});
 
 test('journal identity survives restarts and private configuration/state permissions are enforced', t => {
   const f = fixture(t), again = new Journal(f.stateDir);

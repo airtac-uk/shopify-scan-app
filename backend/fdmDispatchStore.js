@@ -138,11 +138,18 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
     const age = clock() - Date.parse(status?.observedAt);
     return Number.isFinite(age) && age >= -5000 && age <= telemetryMaxAgeMs && status.state !== 'offline';
   }
+  function controllerBlock(status) {
+    if (status?.controllerAvailable !== false) return null;
+    return status.controllerOwner ? `${status.controllerOwner} currently controls this printer. Finish its work there before using this queue.`
+      : 'Shared printer control is unavailable. Wait for the workshop controller to make it available.';
+  }
   function printerBlock(row) {
     const status = decode(row.statusJson), run = activeRun(row.shop, row.id);
     if (!row.enabled) return 'Printer is disabled.';
     if (bridgeRow(row.shop, row.bridgeId)?.revokedAt) return 'The local bridge connection was revoked.';
     if (!fresh(status)) return 'Waiting for fresh printer status.';
+    const controllerError = controllerBlock(status);
+    if (controllerError) return controllerError;
     if (status.dispatchEnabled === false) return 'The local bridge is in status-only mode. Enable printing locally after setup.';
     if (!positive(status.nozzleMm) || !status.material) return 'Waiting for verified nozzle and loaded filament information.';
     if (Math.abs(Number(status.nozzleMm) - Number(row.nozzleMm)) > 1e-6 || status.material !== row.material) return 'The loaded filament or nozzle does not match this printer configuration.';
@@ -210,7 +217,7 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
   }
   function compatible(recipe, printer) {
     const observed = decode(printer.statusJson);
-    if (observed.dispatchEnabled === false) return false;
+    if (observed.dispatchEnabled === false || controllerBlock(observed)) return false;
     return recipe.compatibleModels.includes(printer.model)
       && positive(observed.nozzleMm) && Math.abs(recipe.nozzleMm - observed.nozzleMm) < 1e-6
       && Boolean(observed.material) && recipe.material === observed.material
@@ -333,7 +340,10 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
     const allocationError = allocationBlock(run);
     if (allocationError) return allocationError;
     if (printer.bridgeId !== command.bridgeId || !printer.enabled) return 'The printer is no longer enabled on this bridge.';
-    if (!fresh(status) || !['idle', 'finished', 'failed'].includes(status.state)) return 'The printer must report a fresh idle or stopped state before starting.';
+    if (!fresh(status)) return 'The printer must report a fresh idle or stopped state before starting.';
+    const controllerError = controllerBlock(status);
+    if (controllerError) return controllerError;
+    if (!['idle', 'finished', 'failed'].includes(status.state)) return 'The printer must report a fresh idle or stopped state before starting.';
     if ((status.jobKey || null) !== run.clearanceJobKey) return 'Printer bed activity changed after the operator confirmed clearance.';
     if (!compatible(decode(run.recipeJson), printer)) return 'The current material or nozzle no longer matches this recipe.';
     for (const allocation of allocations(command.shop, command.runId)) {
@@ -501,6 +511,14 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
       const age = clock() - observed.getTime();
       if (!Number.isFinite(age) || age < -5000 || age > telemetryMaxAgeMs) return { accepted: false, reason: 'stale', printer: readPrinter(printerRow(tenant, id)) };
       const normalized = { state: status.state, observedAt: observed.toISOString(), jobKey: text(status.jobKey, 255) || null };
+      if (status.controllerAvailable != null && typeof status.controllerAvailable !== 'boolean') {
+        throw error('Shared controller availability must be a boolean.', 'FDM_INVALID', 400);
+      }
+      if (status.controllerOwner != null && typeof status.controllerOwner !== 'string') {
+        throw error('Shared controller owner must be a name.', 'FDM_INVALID', 400);
+      }
+      if (typeof status.controllerAvailable === 'boolean') normalized.controllerAvailable = status.controllerAvailable;
+      if (Object.hasOwn(status, 'controllerOwner')) normalized.controllerOwner = safeErrorText(status.controllerOwner).slice(0, 80) || null;
       if (typeof status.dispatchEnabled === 'boolean') normalized.dispatchEnabled = status.dispatchEnabled;
       if (status.progress != null && Number.isFinite(Number(status.progress))) normalized.progress = Math.max(0, Math.min(100, Number(status.progress)));
       if (status.remainingSeconds != null && Number.isFinite(Number(status.remainingSeconds))) normalized.remainingSeconds = Math.max(0, Math.min(2678400, Number(status.remainingSeconds)));
@@ -511,9 +529,16 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
         if (!row) throw error('Printer not found.', 'FDM_NOT_FOUND', 404);
         const previous = decode(row.statusJson);
         if (Date.parse(previous.observedAt) >= observed.getTime()) return { accepted: false, reason: 'out_of_order', printer: readPrinter(row) };
+        // Once a shared controller has reported an interlock, a legacy or
+        // partial status frame cannot silently erase it. Single-app printers
+        // that never report these fields retain their existing behaviour.
+        for (const field of ['controllerAvailable', 'controllerOwner']) {
+          if (!Object.hasOwn(normalized, field) && Object.hasOwn(previous, field)) normalized[field] = previous[field];
+        }
         const run = activeRun(tenant, id), timestamp = time();
         let cycleId = row.cycleId;
-        if (run && normalized.jobKey === run.jobKey && !TERMINAL_RUNS.has(run.state)) {
+        const controlsPrinter = normalized.controllerAvailable !== false;
+        if (controlsPrinter && run && normalized.jobKey === run.jobKey && !TERMINAL_RUNS.has(run.state)) {
           if (['printing', 'paused', 'finished', 'failed'].includes(normalized.state)) {
             const state = normalized.state === 'printing' ? 'running' : normalized.state;
             const terminal = state === 'finished' || state === 'failed';
@@ -523,7 +548,7 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
               .run(terminal ? state : 'running', timestamp, tenant, run.id);
             if (terminal) cycleId = createId();
           }
-        } else if (run && !TERMINAL_RUNS.has(run.state) && (['printing', 'paused'].includes(normalized.state)
+        } else if (controlsPrinter && run && !TERMINAL_RUNS.has(run.state) && (['printing', 'paused'].includes(normalized.state)
           || ['finished', 'failed'].includes(normalized.state) && normalized.jobKey !== run.clearanceJobKey)) {
           const message = 'Printer is running a different or unidentifiable job. Reconcile the pending print before continuing.';
           const state = run.state === 'queued' ? 'failed' : 'unknown';
@@ -613,7 +638,7 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
             db.prepare('UPDATE fdm_printers SET cycleId=?,updatedAt=? WHERE shop=? AND id=?').run(createId(), timestamp, tenant, command.printerId);
             continue;
           }
-          if (!printer.enabled || !fresh(status) || !['idle', 'finished', 'failed'].includes(status.state)) continue;
+          if (!printer.enabled || !fresh(status) || controllerBlock(status) || !['idle', 'finished', 'failed'].includes(status.state)) continue;
           const run = runRow(tenant, command.runId);
           const allocationError = allocationBlock(run);
           if (allocationError || !compatible(decode(run.recipeJson), printer) || (status.jobKey || null) !== run.clearanceJobKey) {
@@ -718,6 +743,8 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
         }
         if (run.state !== 'unknown' || activeRun(tenant, printerKey)?.id !== key) throw error('Only the current uncertain printer run can be reconciled.');
         const status = decode(row.statusJson);
+        const controllerError = controllerBlock(status);
+        if (controllerError) throw error(controllerError, 'FDM_PRINTER_UNAVAILABLE');
         if (!fresh(status) || !(status.state === 'idle' || ['finished', 'failed'].includes(status.state) && status.jobKey === run.jobKey)) {
           throw error('Confirm the printer is freshly idle, or that its stopped job matches this run, before reconciling it.', 'FDM_PRINTER_UNAVAILABLE');
         }

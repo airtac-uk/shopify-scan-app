@@ -6,6 +6,8 @@ const { pipeline } = require('node:stream/promises');
 const { Readable, Transform } = require('node:stream');
 const { BambuLanPrinter, buildStartCommand } = require('./bambuLan');
 const { prepareFdmFile, inspectFdmArchive } = require('../../backend/fdmSlicer');
+const { resolveConnections } = require('./connections');
+const { createPrinterController } = require('./controller');
 
 function privateJson(file) {
   const stat = fs.lstatSync(file);
@@ -56,7 +58,7 @@ function acquireBridgeLock(directory) {
 }
 function cloudClient(config, fetchImpl = fetch) {
   const base = new URL(config.appUrl);
-  if (base.protocol !== 'https:' && !(base.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(base.hostname))) {
+  if (base.protocol !== 'https:' && !(base.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(base.hostname))) {
     throw new Error('Use HTTPS for the app, or localhost for local testing.');
   }
   if (base.username || base.password || base.search || base.hash || base.pathname !== '/') throw new Error('Configure only the app origin.');
@@ -91,11 +93,12 @@ function cloudClient(config, fetchImpl = fetch) {
   return { request, download };
 }
 class FdmBridge {
-  constructor({ config, journal, cloud, drivers, prepare = prepareFdmFile, inspect = inspectFdmArchive, log = console.log }) {
-    Object.assign(this, { config, journal, cloud, drivers, prepare, inspect, log });
+  constructor({ config, journal, cloud, drivers, prepare = prepareFdmFile, inspect = inspectFdmArchive, log = console.log,
+    controller = null, appId = 'production', appName = 'Production', preparation = null }) {
+    Object.assign(this, { config, journal, cloud, drivers, prepare, inspect, log, controller, appId, appName });
     this.workerId = journal.value.workerId; this.busy = false;
     this.inFlight = new Map();
-    this.prepareTail = Promise.resolve();
+    this.preparation = preparation || { tail: Promise.resolve() };
   }
   endpoint(command, suffix = '') { return `/api/fdm/bridge/commands/${encodeURIComponent(command.id)}${suffix}`; }
   async result(command, status, error) {
@@ -110,6 +113,13 @@ class FdmBridge {
       const phase = this.journal.value.commands[command.id]?.phase;
       const state = phase === 'preparing' ? 'failed' : 'unknown';
       this.journal.record(command, state);
+      const driver = this.drivers.get(command.printerId);
+      if (state === 'failed' && this.controller && driver) {
+        const lease = this.controller.getOwnership({ printerId: driver.config.serial });
+        if (lease?.appId === this.appId && lease.commandId === command.id && lease.runId === command.runId && lease.phase === 'preparing') {
+          this.controller.releaseBeforeStart(lease);
+        }
+      }
       await this.result(command, state, state === 'failed'
         ? 'The bridge stopped during preparation, before any print start was attempted. Confirm the bed again.'
         : 'The local bridge restarted during this print request. Check the printer before continuing.');
@@ -117,8 +127,22 @@ class FdmBridge {
   }
   async report(printerId, driver) {
     const status = await driver.freshStatus();
+    if (this.controller) {
+      const owner = this.controller.getOwnership({ printerId: driver.config.serial });
+      if (owner?.appId === this.appId) {
+        try {
+          const { command } = await this.cloud.request(`/api/fdm/bridge/commands/${encodeURIComponent(owner.commandId)}?workerId=${encodeURIComponent(this.workerId)}`);
+          if (command?.id === owner.commandId && command.printerId === printerId && command.run?.id === owner.runId) {
+            const reconciliation = await this.controller.reconcile({ ...owner, cloudRun: command.run, physicalStatus: status });
+            if (reconciliation.released) this.journal.record(command, 'cleared');
+          }
+        } catch (_) { /* Unknown or unreachable ownership never releases a printer. */ }
+      }
+    }
+    const control = this.controller?.get({ printerId: driver.config.serial, appId: this.appId }) || {};
     await this.cloud.request(`/api/fdm/bridge/printers/${encodeURIComponent(printerId)}/status`, {
-      status: { ...status, dispatchEnabled: this.config.printingEnabled === true && driver.config.developerModeConfirmed === true },
+      status: { ...status, ...control, dispatchEnabled: this.config.printingEnabled === true
+        && driver.config.developerModeConfirmed === true && control.controllerAvailable !== false },
     });
     return status;
   }
@@ -131,7 +155,7 @@ class FdmBridge {
     fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
     // One native preparation at a time on this Mac. Each printer's clearance
     // is still claimed promptly and its bed is rechecked after preparation.
-    const operation = this.prepareTail.catch(() => {}).then(async () => {
+    const operation = this.preparation.tail.catch(() => {}).then(async () => {
       const result = await this.prepare({ inputPath, recipe, printer, slicerConfig,
         outputPath: path.join(cacheDir, `${cacheKey}.gcode.3mf`) });
       const immutable = path.join(directory, 'prepared.gcode.3mf');
@@ -141,7 +165,7 @@ class FdmBridge {
       if (actual.digest('hex') !== result.sha256) throw new Error('The prepared plate changed before dispatch.');
       return { ...result, filePath: immutable };
     });
-    this.prepareTail = operation.then(() => {}, () => {});
+    this.preparation.tail = operation.then(() => {}, () => {});
     return operation;
   }
   async execute(command) {
@@ -150,9 +174,14 @@ class FdmBridge {
     }
     const driver = this.drivers.get(command.printerId);
     this.journal.record(command, 'preparing');
-    let issued = false;
+    let issued = false, lease = null;
     try {
       if (!driver || this.config.printingEnabled !== true || driver.config.developerModeConfirmed !== true) throw new Error('Enable and pair this local printer before starting work.');
+      if (this.controller) {
+        lease = this.controller.acquire({ printerId: driver.config.serial, appId: this.appId, label: this.appName,
+          commandId: command.id, runId: command.runId });
+        if (!lease.acquired) throw Object.assign(new Error('This printer is reserved by another request. Check its controller owner and confirm the bed again.'), { code: 'FDM_CONTROLLER_BUSY' });
+      }
       const owned = (await this.cloud.request(`${this.endpoint(command)}?workerId=${encodeURIComponent(this.workerId)}`)).command;
       if (owned.canStart === false) throw Object.assign(new Error(owned.blockReason || 'The queued print is no longer eligible.'), { code: 'FDM_START_BLOCKED' });
       const initial = await this.report(command.printerId, driver);
@@ -180,6 +209,7 @@ class FdmBridge {
       const validation = await this.cloud.request(this.endpoint(command, '/validate'), { workerId: this.workerId });
       driver.assertReady(latest, validation.command);
       if (this.config.printingEnabled !== true || driver.config.developerModeConfirmed !== true) throw new Error('Local printing was disabled during preparation.');
+      if (lease) this.controller.markStartIntent(lease);
       this.journal.record(command, 'start_intent', { sha256: prepared.sha256, profileFingerprint: prepared.profileFingerprint });
       issued = true; // Any failure from here is ambiguous; NEVER retry the LAN send.
       await driver.start(payload);
@@ -193,6 +223,9 @@ class FdmBridge {
         await this.result(command, 'unknown', 'The printer has not confirmed the requested job. Check it before continuing.');
       }
     } catch (error) {
+      if (!issued && lease?.acquired) {
+        try { this.controller.releaseBeforeStart(lease); } catch (_) { /* A recorded start keeps its ownership until reconciled. */ }
+      }
       const state = issued ? 'unknown' : 'failed';
       // Drivers expose deliberate operator messages, never credentials or raw MQTT payloads.
       const message = issued ? 'Print start could not be confirmed. Check the printer; this command will not be resent.'
@@ -225,41 +258,82 @@ class FdmBridge {
     } finally { this.busy = false; }
   }
 }
+function restoreControllerOwnership(contexts, drivers, controller) {
+  const latest = new Map();
+  for (const context of contexts) {
+    for (const command of Object.values(context.bridge.journal.value.commands)) {
+      if (!['start_intent', 'sent', 'observed', 'unknown', 'cleared'].includes(command.phase)) continue;
+      const driver = drivers.get(command.printerId);
+      if (!driver) throw new Error('An unresolved printer journal refers to an unpaired printer. Check its state before changing pairing.');
+      const current = latest.get(driver.config.serial);
+      if (!current || String(command.updatedAt) > String(current.command.updatedAt)) {
+        latest.set(driver.config.serial, { context, command });
+      }
+    }
+  }
+  for (const [serial, { context, command }] of latest) {
+    if (controller.getOwnership({ printerId: serial })) continue;
+    if (command.phase === 'cleared') continue;
+    const lease = controller.acquire({ printerId: serial, appId: context.connection.id, label: context.connection.name,
+      commandId: command.commandId, runId: command.runId });
+    controller.markStartIntent(lease);
+  }
+}
+async function createSharedRuntime({ config, createDriver = value => new BambuLanPrinter(value),
+  createCloud = cloudClient, createJournal = directory => new Journal(directory),
+  controller = null,
+  log = console.log } = {}) {
+  const connections = resolveConnections(config), drivers = new Map(), serials = new Set(), preparation = { tail: Promise.resolve() };
+  controller ||= createPrinterController({ directory: path.join(config.stateDir, 'controller') });
+  try {
+    for (const printer of config.printers || []) {
+      if (!printer.id || !printer.serial || drivers.has(printer.id) || serials.has(printer.serial.toUpperCase())) {
+        throw new Error('Every paired physical printer needs one distinct ID and serial.');
+      }
+      const driver = createDriver(printer); drivers.set(printer.id, driver); serials.add(printer.serial.toUpperCase());
+      await driver.connect();
+    }
+    const contexts = connections.map(connection => {
+      const bridge = new FdmBridge({ config: { ...config, ...connection }, journal: createJournal(connection.stateDir),
+        cloud: createCloud(connection), drivers: new Map(), controller, preparation,
+        appId: connection.id, appName: connection.name, log });
+      return { connection, bridge, initialized: false, busy: false };
+    });
+    restoreControllerOwnership(contexts, drivers, controller);
+    async function pulse(context) {
+      if (context.busy) return;
+      context.busy = true;
+      try {
+        if (!context.initialized) {
+          const remote = await context.bridge.cloud.request('/api/fdm/bridge/config');
+          if (remote.bridgeId !== context.connection.bridgeId || !Array.isArray(remote.printers)) throw new Error('Bridge identity mismatch');
+          context.bridge.drivers = new Map([...drivers].filter(([id, driver]) => remote.printers.some(printer => printer.id === id && printer.model === driver.config.model)));
+          await context.bridge.recover();
+          context.initialized = true;
+          log(`${context.connection.name}: FDM bridge connected. Printing ${config.printingEnabled === true ? 'enabled for explicit Clear & Next requests' : 'disabled; status checks only'}.`);
+        }
+        await context.bridge.tick();
+      } catch (_) { log(`${context.connection.name}: FDM app connection unavailable; no new print was started.`); }
+      finally { context.busy = false; }
+    }
+    return { drivers, contexts, controller, pulse,
+      close() { for (const driver of drivers.values()) driver.close(); } };
+  } catch (error) { for (const driver of drivers.values()) driver.close(); throw error; }
+}
 async function main(configFile) {
   const config = privateJson(path.resolve(configFile));
   if (!path.isAbsolute(config.stateDir || '')) throw new Error('Configure an absolute, private bridge state directory.');
   // Acquire exclusivity before even reading or rewriting the durable journal.
   const releaseLock = acquireBridgeLock(config.stateDir);
-  const drivers = new Map();
-  const cleanup = () => { for (const driver of drivers.values()) driver.close(); releaseLock(); };
+  let runtime, interval;
+  const cleanup = () => { if (interval) clearInterval(interval); runtime?.close(); releaseLock(); };
   process.once('exit', cleanup);
   process.once('SIGINT', () => process.exit(0)); process.once('SIGTERM', () => process.exit(0));
   try {
-    const journal = new Journal(config.stateDir);
-    const cloud = cloudClient(config), remote = await cloud.request('/api/fdm/bridge/config');
-    if (remote.bridgeId !== config.bridgeId) throw new Error('This token belongs to another bridge.');
-    for (const printer of config.printers || []) {
-      const saved = remote.printers.find(item => item.id === printer.id && item.model === printer.model);
-      if (!saved) throw new Error('Register the same printer ID and model in the app before connecting.');
-      const driver = new BambuLanPrinter(printer); drivers.set(printer.id, driver); await driver.connect();
-    }
-    const bridge = new FdmBridge({ config, journal, cloud, drivers });
-    await bridge.recover();
-    const reporting = new Set();
-    const monitor = setInterval(() => {
-      for (const [id, driver] of drivers) {
-        if (reporting.has(id)) continue;
-        reporting.add(id);
-        bridge.report(id, driver).catch(() => {}).finally(() => reporting.delete(id));
-      }
-    }, 15000);
-    process.once('exit', () => clearInterval(monitor));
-    console.log(`FDM bridge connected. Printing ${config.printingEnabled ? 'enabled for explicit Clear & Next requests' : 'disabled; status checks only'}.`);
-    while (true) {
-      try { await bridge.tick(); } catch (_) { console.log('FDM app connection unavailable; no new print was started.'); }
-      await new Promise(resolve => setTimeout(resolve, 5000));
-    }
+    runtime = await createSharedRuntime({ config });
+    for (const context of runtime.contexts) void runtime.pulse(context);
+    interval = setInterval(() => { for (const context of runtime.contexts) void runtime.pulse(context); }, 5000);
   } catch (error) { cleanup(); throw error; }
 }
 if (require.main === module) main(process.argv[2] || '').catch(error => { console.error(error.message); process.exitCode = 1; });
-module.exports = { Journal, FdmBridge, cloudClient, privateJson, atomicJson, acquireBridgeLock };
+module.exports = { Journal, FdmBridge, cloudClient, privateJson, atomicJson, acquireBridgeLock, createSharedRuntime, restoreControllerOwnership };

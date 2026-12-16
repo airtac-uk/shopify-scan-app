@@ -57,7 +57,16 @@ function fdmPrinterState(printer) {
   return fdmKnownStates.has(state) ? state : 'unknown';
 }
 
+function fdmControllerBlock(printer) {
+  if (printer.status?.controllerAvailable !== false) return null;
+  const owner = String(printer.status.controllerOwner || '').trim();
+  return owner ? `${owner} currently controls this printer. Finish its work there before using this queue.`
+    : 'Shared printer control is unavailable. Wait for the workshop controller to make it available.';
+}
+
 function fdmPrinterControl(printer) {
+  const controllerBlock = fdmControllerBlock(printer);
+  if (controllerBlock) return { enabled: false, label: 'CLEAR & NEXT', reason: controllerBlock };
   const receipt = fdmPrinterUi.receipts.get(fdmCycleKey(printer));
   if (fdmPrinterUi.busyPrinters.has(String(printer.id)) || receipt?.phase === 'pending') {
     return { enabled: false, label: 'SENDING REQUEST…', reason: 'Sending this request once. Wait for confirmation.' };
@@ -100,7 +109,7 @@ function fdmGoodQuantityValue(printer) {
 
 function fdmCanReconcile(printer) {
   const age = Date.now() - Date.parse(printer.status?.observedAt || '');
-  return !fdmPrinterUi.error && !fdmPrinterUi.busyPrinters.has(String(printer.id)) && printer.activeRun?.state === 'unknown'
+  return !fdmControllerBlock(printer) && !fdmPrinterUi.error && !fdmPrinterUi.busyPrinters.has(String(printer.id)) && printer.activeRun?.state === 'unknown'
     && Number.isFinite(age) && age >= -5000 && age <= 90000
     && (fdmPrinterState(printer) === 'idle' || ['finished', 'failed'].includes(fdmPrinterState(printer))
       && printer.status?.jobKey === printer.activeRun.jobKey);
@@ -136,11 +145,16 @@ function fdmRenderPrinters() {
     const progressLabel = `${hasProgress ? `${Math.round(progress)}%` : 'Progress unavailable'}${Number.isFinite(remaining) && remaining > 0 ? ` · about ${Math.ceil(remaining / 60)} min remaining` : ''}`;
     const next = printer.nextJob || printer.nextRun;
     const id = String(printer.id);
+    const owner = String(printer.status?.controllerOwner || '').trim();
+    const controllerLabel = printer.status?.controllerAvailable === false
+      ? owner ? `Controlled by ${owner} · unavailable to this queue` : 'Printer control unavailable'
+      : owner ? `Controlled by ${owner}` : printer.status?.controllerAvailable === true ? 'Printer control available' : '';
     const partial = printer.activeRun?.state === 'failed' && dashboard ? `<label class="fdm-printer-partial">Good parts from the failed plate (enter 0 if none)<input type="number" min="0" step="1" inputmode="numeric" required placeholder="Enter a quantity" data-fdm-good-quantity="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}" value="${fdmEscape(fdmGoodQuantityValue(printer))}" ${receipt ? 'disabled' : ''} /></label>` : '';
     const reconcile = run?.state === 'unknown' && dashboard ? `<fieldset class="fdm-printer-reconcile"><legend>Check uncertain print</legend><p>Check the actual printer and bed. Confirm whether this job ran; resolving the record will not start another print.</p><label class="fdm-printer-partial">Good parts if the job printed<input type="number" min="0" step="1" inputmode="numeric" data-fdm-reconcile-good="${fdmEscape(id)}" data-fdm-run="${fdmEscape(run.id)}" value="${fdmEscape(fdmPrinterUi.reconcileQuantities.get(run.id) || '')}" placeholder="Enter quantity, including zero" /></label><div class="fdm-reconcile-actions"><button type="button" data-fdm-reconcile="not_started" data-fdm-printer-id="${fdmEscape(id)}" data-fdm-run="${fdmEscape(run.id)}" ${fdmCanReconcile(printer) ? '' : 'disabled'}>It did not start</button><button type="button" data-fdm-reconcile="printed" data-fdm-printer-id="${fdmEscape(id)}" data-fdm-run="${fdmEscape(run.id)}" ${fdmCanReconcile(printer) ? '' : 'disabled'}>It printed</button></div>${fdmCanReconcile(printer) ? '' : '<p>Wait for fresh idle status or the stopped job matching this run before confirming an outcome.</p>'}</fieldset>` : '';
     return `<article class="fdm-printer-card" data-fdm-printer="${fdmEscape(id)}">
       <div class="fdm-printer-card__head"><h2>${fdmEscape(printer.name || printer.model || 'Printer')}</h2><span class="fdm-printer-state" data-state="${state}">${fdmEscape(state)}</span></div>
       <p class="fdm-printer-model">${fdmEscape(printer.model || 'Model not configured')} · ${Number(printer.nozzleMm) > 0 ? `${fdmEscape(printer.nozzleMm)} mm` : 'Nozzle not set'} · ${fdmEscape(printer.material || 'Material not set')}</p>${dashboard ? `<div><button type="button" class="fdm-printer-settings" data-fdm-printer-settings="${fdmEscape(id)}">Printer settings</button></div>` : ''}
+      ${controllerLabel ? `<p class="fdm-printer-model" data-fdm-controller-status>${fdmEscape(controllerLabel)}</p>` : ''}
       <dl><dt>Current job</dt><dd>${fdmEscape(run ? fdmRunTitle(run) : printer.status?.jobKey || 'No active job')}</dd>${dashboard ? `<dt>Next job</dt><dd>${fdmEscape(next ? fdmRunTitle(next) : 'Next eligible job is selected when you press Clear & Next.')}</dd>` : ''}</dl>
       ${state === 'printing' || state === 'paused' ? `<progress class="fdm-printer-progress" max="100" ${hasProgress ? `value="${progress}"` : ''} aria-label="${fdmEscape(printer.name || printer.model)} print progress"></progress><p class="fdm-printer-progress-text">${fdmEscape(progressLabel)}</p>` : ''}
       ${dashboard ? `<div class="fdm-printer-action">${partial}<button type="button" data-fdm-clear-next="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}" ${control.enabled ? '' : 'disabled'}>${control.label}</button><p class="fdm-printer-block">${fdmEscape(control.reason)}</p><p class="fdm-printer-request" data-type="${receipt?.phase === 'uncertain' || receipt?.phase === 'retry' ? 'error' : 'info'}" role="status">${fdmEscape(receipt?.phase === 'uncertain' || receipt?.phase === 'retry' ? receipt.message || '' : '')}</p></div>${reconcile}` : ''}

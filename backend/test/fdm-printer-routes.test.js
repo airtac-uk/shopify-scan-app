@@ -214,6 +214,69 @@ test('command, source file and result routes enforce both bridge and worker owne
   assert.equal(f.opened.length, 0);
 });
 
+test('finished and cleared commands remain readable only by their original bridge and worker', async t => {
+  const f = fixture(t), ready = await f.setup();
+  const claimed = await f.call('POST', '/api/fdm/bridge/commands/claim', { auth: null, headers: ready.headers,
+    body: { workerId: 'worker-a' } });
+  const command = claimed.data.command, options = { auth: null, headers: ready.headers,
+    params: { id: command.id }, query: { workerId: 'worker-a' } };
+  f.store.markFdmCommand({ shop, id: command.id, workerId: 'worker-a', status: 'sent' });
+  f.report('printer-a', 'finished', { jobKey: command.jobKey });
+  const finished = await f.call('GET', '/api/fdm/bridge/commands/:id', options);
+  assert.equal(finished.status, 200); assert.equal(finished.data.command.run.state, 'finished');
+  assert.equal(finished.data.command.canStart, false);
+  const printer = f.store.getFdmDashboard({ shop }).printers[0];
+  const cleared = await f.call('POST', '/api/fdm/printers/:id/clear-next', { params: { id: 'printer-a' },
+    body: { expectedCycle: printer.cycleId, idempotencyKey: 'clear-finished-plate' } });
+  assert.equal(cleared.status, 200);
+  f.report('printer-a', 'printing', { controllerAvailable: false, controllerOwner: 'Development', jobKey: 'development-job' });
+  const before = f.db.prepare('SELECT * FROM fdm_runs WHERE shop=? AND id=?').get(shop, command.runId);
+  const commands = f.db.prepare('SELECT COUNT(*) AS n FROM fdm_commands').get().n;
+  const historical = await f.call('GET', '/api/fdm/bridge/commands/:id', options);
+  assert.equal(historical.status, 200); assert.equal(historical.headers['cache-control'], 'no-store');
+  assert.equal(historical.data.command.run.id, command.runId);
+  assert.equal(historical.data.command.run.state, 'cleared'); assert.ok(historical.data.command.run.clearedAt);
+  assert.equal(historical.data.command.canStart, false);
+  assert.doesNotMatch(JSON.stringify(historical.data), /fdmb_|tokenHash/);
+  const otherBridge = f.bridge('bridge-b'), otherTenant = f.bridge('bridge-a', otherShop);
+  for (const denied of [
+    { ...options, query: { workerId: 'worker-b' } },
+    { ...options, headers: { authorization: `Bearer ${otherBridge.token}` } },
+    { ...options, headers: { authorization: `Bearer ${otherTenant.token}` } },
+  ]) assert.equal((await f.call('GET', '/api/fdm/bridge/commands/:id', denied)).status, 404);
+  assert.deepEqual(f.db.prepare('SELECT * FROM fdm_runs WHERE shop=? AND id=?').get(shop, command.runId), before);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM fdm_commands').get().n, commands);
+  assert.equal(f.opened.length, 0, 'historical reads never open a model or send another printer command');
+  f.store.revokeFdmBridge({ shop, id: 'bridge-a' });
+  assert.equal((await f.call('GET', '/api/fdm/bridge/commands/:id', options)).status, 401);
+});
+
+test('scoped bridge telemetry exposes foreign controller ownership and blocks claiming and final start', async t => {
+  const f = fixture(t), ready = await f.setup();
+  const telemetry = await f.call('POST', '/api/fdm/bridge/printers/:id/status', { auth: null, headers: ready.headers,
+    params: { id: 'printer-a' }, body: { status: { state: 'idle', observedAt: '2026-12-15T12:00:00.002Z',
+      nozzleMm: .4, material: 'PLA Basic', controllerAvailable: false, controllerOwner: 'Development' } } });
+  assert.equal(telemetry.status, 200);
+  const dashboard = await f.call('GET', '/api/fdm/printers');
+  assert.equal(dashboard.data.printers[0].canClearAndNext, false);
+  assert.match(dashboard.data.printers[0].blockReason, /Development/);
+  assert.equal(dashboard.data.printers[0].activeRun.state, 'queued');
+  const blockedClaim = await f.call('POST', '/api/fdm/bridge/commands/claim', { auth: null, headers: ready.headers,
+    body: { workerId: 'worker-a' } });
+  assert.equal(blockedClaim.status, 200); assert.equal(blockedClaim.data.command, null);
+  f.report('printer-a', 'idle', { controllerAvailable: true, controllerOwner: 'Production',
+    observedAt: '2026-12-15T12:00:00.003Z' });
+  const claim = await f.call('POST', '/api/fdm/bridge/commands/claim', { auth: null, headers: ready.headers,
+    body: { workerId: 'worker-a' } });
+  assert.ok(claim.data.command);
+  f.report('printer-a', 'idle', { controllerAvailable: false, controllerOwner: 'Development',
+    observedAt: '2026-12-15T12:00:00.004Z' });
+  const blocked = await f.call('POST', '/api/fdm/bridge/commands/:id/validate', { auth: null, headers: ready.headers,
+    params: { id: claim.data.command.id }, body: { workerId: 'worker-a' } });
+  assert.equal(blocked.status, 409); assert.match(blocked.data.error, /Development/);
+  assert.equal(f.opened.length, 0);
+});
+
 test('a claimed command downloads only its own Drive source and is revalidated immediately before start', async t => {
   const f = fixture(t); const ready = await f.setup();
   const claim = await f.call('POST', '/api/fdm/bridge/commands/claim', { auth: null, headers: ready.headers, body: { workerId: 'worker-a' } });

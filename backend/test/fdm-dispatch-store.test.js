@@ -70,6 +70,95 @@ function fixture(t) {
         sku: row.sku, componentKey: 'root', quantity: row.quantity, active: true, createdAt: row.createdAt, ...entry })); } };
 }
 
+test('shared controller availability blocks new requests until this queue owns the printer', t => {
+  const f = fixture(t); f.printer(); f.recipe(); f.card();
+  f.report('idle', { controllerAvailable: false, controllerOwner: 'Production' });
+  assert.equal(f.getPrinter().status.controllerAvailable, false);
+  assert.equal(f.getPrinter().status.controllerOwner, 'Production');
+  assert.equal(f.getPrinter().canClearAndNext, false);
+  assert.match(f.getPrinter().blockReason, /Production currently controls/);
+  assert.throws(() => f.clear(), { code: 'FDM_PRINTER_UNAVAILABLE' });
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM fdm_commands').get().n, 0);
+  f.report('idle');
+  assert.equal(f.getPrinter().status.controllerAvailable, false, 'a partial status cannot erase an established interlock');
+  assert.equal(f.getPrinter().status.controllerOwner, 'Production');
+  f.report('idle', { controllerAvailable: true, controllerOwner: 'Development' });
+  assert.equal(f.getPrinter().canClearAndNext, true);
+  assert.ok(f.clear().command);
+});
+
+test('shared controller status rejects malformed flags and redacts private owner text', t => {
+  const f = fixture(t); f.printer();
+  for (const status of [{ controllerAvailable: 'false' }, { controllerOwner: { name: 'Production' } }]) {
+    assert.throws(() => f.report('idle', status), { code: 'FDM_INVALID' });
+  }
+  assert.equal(f.getPrinter().status.observedAt, null);
+  f.report('idle', { controllerAvailable: false, controllerOwner: 'Production accessCode=12345678' });
+  assert.match(f.getPrinter().status.controllerOwner, /Production/);
+  assert.doesNotMatch(JSON.stringify(f.dashboard()), /12345678/);
+});
+
+test('foreign controller telemetry preserves a queued allocation and cannot claim it', t => {
+  const f = fixture(t); f.printer(); f.recipe(); const id = f.card(); f.report('idle');
+  const queued = f.clear(), before = f.getPrinter().activeRun;
+  f.report('printing', { controllerAvailable: false, controllerOwner: 'Production', jobKey: 'production-job' });
+  assert.deepEqual(f.getPrinter().activeRun, before, 'another queue printing does not fail or rewrite this queue\'s run');
+  assert.equal(f.claim(), null);
+  f.report('idle', { controllerAvailable: false, controllerOwner: 'Production' });
+  assert.equal(f.claim(), null, 'even fresh idle telemetry remains unavailable to this queue');
+  assert.equal(f.db.prepare('SELECT status FROM fdm_commands WHERE id=?').get(queued.command.id).status, 'pending');
+  assert.equal(f.progress(id).reserved, 2); assert.equal(f.progress(id).good, 0);
+  f.report('idle', { controllerAvailable: true, controllerOwner: 'Development' });
+  assert.equal(f.claim().runId, queued.run.id, 'unchanged bed proof is still required when ownership returns');
+});
+
+test('returning hardware ownership never reuses clearance from before another queue printed', t => {
+  const f = fixture(t); f.printer(); f.recipe(); f.card(); f.report('idle');
+  const queued = f.clear();
+  f.report('printing', { controllerAvailable: false, controllerOwner: 'Production', jobKey: 'production-job' });
+  assert.equal(f.claim(), null);
+  f.report('finished', { controllerAvailable: false, controllerOwner: 'Production', jobKey: 'production-job' });
+  assert.equal(f.getPrinter().activeRun.state, 'queued');
+  f.report('finished', { controllerAvailable: true, controllerOwner: 'Development', jobKey: 'production-job' });
+  assert.equal(f.claim(), null);
+  assert.equal(f.getPrinter().activeRun.state, 'failed');
+  assert.match(f.getPrinter().activeRun.error, /different|changed/);
+  assert.equal(f.db.prepare('SELECT workerId FROM fdm_commands WHERE id=?').get(queued.command.id).workerId, null);
+});
+
+test('the final start guard checks controller ownership without changing claimed run history', t => {
+  const f = fixture(t); f.bridge(); f.printer(); f.recipe(); f.card(); f.report('idle'); f.clear();
+  const command = f.claim(), args = { shop, bridgeId: 'bridge-1', id: command.id, workerId: command.workerId };
+  assert.equal(f.store.validateFdmCommandForStart(args).canStart, true);
+  const before = f.getPrinter().activeRun;
+  f.report('idle', { controllerAvailable: false, controllerOwner: 'Production' });
+  assert.throws(() => f.store.validateFdmCommandForStart(args), err => err.code === 'FDM_START_BLOCKED' && /Production/.test(err.message));
+  assert.equal(f.store.getFdmBridgeCommand(args).canStart, false);
+  assert.deepEqual(f.getPrinter().activeRun, before);
+  f.report('idle', { controllerAvailable: true, controllerOwner: 'Development' });
+  assert.equal(f.store.validateFdmCommandForStart(args).canStart, true);
+});
+
+test('legacy single-app telemetry dispatches without shared controller fields', t => {
+  const f = fixture(t); f.printer(); f.recipe(); f.card(); f.report('idle');
+  assert.equal(Object.hasOwn(f.getPrinter().status, 'controllerAvailable'), false);
+  assert.equal(Object.hasOwn(f.getPrinter().status, 'controllerOwner'), false);
+  assert.equal(f.getPrinter().canClearAndNext, true);
+  assert.ok(f.clear().command); assert.ok(f.claim());
+});
+
+test('uncertain run reconciliation waits while another environment controls the printer', t => {
+  const f = fixture(t); f.printer(); f.recipe(); f.card(); f.report('idle'); f.clear();
+  const command = f.claim(); f.mark(command, 'unknown');
+  const before = f.getPrinter().activeRun;
+  f.report('idle', { controllerAvailable: false, controllerOwner: 'Production' });
+  const args = { shop, printerId: 'p1', runId: command.runId, resolution: 'not_started', userId: 'Operator' };
+  assert.throws(() => f.store.resolveFdmUnknownRun(args), err => err.code === 'FDM_PRINTER_UNAVAILABLE' && /Production/.test(err.message));
+  assert.deepEqual(f.getPrinter().activeRun, before);
+  f.report('idle', { controllerAvailable: true, controllerOwner: 'Development' });
+  assert.equal(f.store.resolveFdmUnknownRun(args).run.state, 'failed');
+});
+
 test('waiting orders outrank unpicked lookahead, which outranks ordinary stock', t => {
   const f = fixture(t);
   f.card('A', 2); const b = f.card('B', 2), c = f.card('C', 2);

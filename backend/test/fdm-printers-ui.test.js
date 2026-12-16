@@ -141,6 +141,52 @@ test('busy, offline, unknown, stale and unconfigured printer states cannot dispa
   }
 });
 
+test('a foreign shared controller is visible and prevents Clear & Next even with an old enabled response', async () => {
+  const f = fixture({ printers: [printer({ status: { state: 'idle', observedAt: timestamp,
+    controllerAvailable: false, controllerOwner: 'Production' } })] });
+  await f.refresh();
+  const html = f.element('fdmPrinterCards').innerHTML;
+  assert.match(html, /data-fdm-controller-status>Controlled by Production · unavailable to this queue/);
+  assert.match(html, /data-fdm-clear-next="test-h2s"[^>]*disabled/);
+  assert.match(html, /Production currently controls this printer/);
+  assert.equal(f.run('fdmPrinterControl(fdmPrinterUi.printers[0]).enabled'), false);
+  await f.run('fdmClearAndNext("test-h2s", "test-cycle-1")');
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+  assert.doesNotMatch(html, /data-fdm-(?:takeover|claim-controller|change-controller)/);
+  f.state.data.printers[0].status.controllerAvailable = true;
+  f.state.data.printers[0].status.controllerOwner = 'Development';
+  await f.refresh();
+  assert.equal(f.run('fdmPrinterControl(fdmPrinterUi.printers[0]).enabled'), true);
+  assert.match(f.element('fdmPrinterCards').innerHTML, /Controlled by Development/);
+});
+
+test('controller ownership is escaped and remains read only in the queue summary', async () => {
+  const f = fixture({ mode: 'summary', printers: [printer({ status: { state: 'idle', observedAt: timestamp,
+    controllerAvailable: false, controllerOwner: '<img src=x onerror=alert(1)>' } })] });
+  await f.refresh();
+  const html = f.element('fdmPrinterCards').innerHTML;
+  assert.match(html, /Controlled by &lt;img src=x onerror=alert\(1\)&gt;/);
+  assert.doesNotMatch(html, /<img|data-fdm-clear-next|data-fdm-reconcile/);
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+  const legacy = fixture(); await legacy.refresh();
+  assert.doesNotMatch(legacy.element('fdmPrinterCards').innerHTML, /data-fdm-controller-status/);
+  assert.equal(legacy.run('fdmPrinterControl(fdmPrinterUi.printers[0]).enabled'), true);
+});
+
+test('foreign ownership preserves an accepted receipt while disabling uncertain-run reconciliation', async () => {
+  const f = fixture(); await f.refresh();
+  await f.run('fdmClearAndNext("test-h2s", "test-cycle-1")');
+  f.state.data.printers[0].status.controllerAvailable = false;
+  f.state.data.printers[0].status.controllerOwner = 'Production';
+  f.state.data.printers[0].activeRun.state = 'unknown';
+  await f.refresh();
+  assert.equal(f.run('fdmPrinterUi.receipts.values().next().value.phase'), 'accepted');
+  assert.equal(f.run('fdmCanReconcile(fdmPrinterUi.printers[0])'), false);
+  assert.match(f.element('fdmPrinterCards').innerHTML, /data-fdm-reconcile="not_started"[^>]*disabled/);
+  await f.run('fdmClearAndNext("test-h2s", "test-cycle-1")');
+  assert.equal(f.calls.filter(call => call.method === 'POST').length, 1, 'ownership updates never resend an accepted request');
+});
+
 test('failed plates require an explicit whole good quantity including zero, bounded by the plate recipe', async () => {
   const f = fixture({ printers: [printer({ status: { state: 'failed', observedAt: timestamp },
     activeRun: { state: 'failed', recipe: { title: 'Test plate', quantityPerPlate: 5 } } })] }); await f.refresh();
