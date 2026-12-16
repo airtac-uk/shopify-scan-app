@@ -4,13 +4,13 @@ The iPad uses the app's **FDM printers** page. This Mac maintains an outbound HT
 
 ```mermaid
 flowchart LR
-  iPad["iPad · SEND NEXT TO PRINTER"] --> App["Render · durable FDM queue"]
+  iPad["iPad · PRINT NEXT / CLEAR & PRINT NEXT"] --> App["Render · durable FDM queue"]
   App --- DB[("SQLite · quantities, bed cycles, commands")]
   Drive["Google Drive · prepared 3MF / sliced plates"] --> App
   Mac["Workshop Mac · local bridge + offline slicer"] -->|"HTTPS · scoped bridge token"| App
-  Mac -->|"MQTT TLS · status"| Printers["H2S · H2D · X1C"]
+  Mac -->|"MQTT TLS · status + one explicit start"| Printers["H2S · H2D · X1C"]
   Mac -->|"FTPS · prepared plate"| Printers
-  Operator["Operator · filament mapping + Print"] --> Printers
+  Operator["Operator · clear bed + resolve ambiguous filament choices"] --> iPad
 ```
 
 ## Setup
@@ -19,15 +19,16 @@ flowchart LR
 2. On one **idle** printer, enable **LAN Only → Developer Mode** on its touchscreen. USB printing remains available. LAN-only mode disables Bambu Handy/cloud access. Do not change mode during a print.
 3. Install Node 20.18 or later and Python 3 on the Mac. Run `npm ci --ignore-scripts` in this directory.
 4. Run `node setup.js --config /absolute/private/path/config.json`. The wizard checks the app bridge, discovers or accepts a printer address, verifies its certificate identity, and asks you to trust its fingerprint. It can use Bambu Studio's saved access code for that exact serial. Credentials are never printed or uploaded.
-5. Configure the fitted nozzle and saved printer profiles. Filament selection and final print confirmation happen on the printer touchscreen. H2D recipes retain the file's explicit physical extruder assignments.
-6. Start with `node bridge.js /absolute/private/path/config.json`. Setup defaults to status-only operation (`printingEnabled: false`, `uploadEnabled: false`). Confirm live statuses, then enable `uploadEnabled` and restart the bridge. Keep `printingEnabled: false` for touchscreen-start operation.
+5. Configure the fitted nozzle and saved printer profiles. Load and identify the actual filament on the printer. The app uses fresh reported spool information; H2D recipes retain explicit physical extruder assignments.
+6. Start with `node bridge.js /absolute/private/path/config.json`. Setup defaults to status-only operation (`printingEnabled: false`, `uploadEnabled: false`). Confirm live statuses, then enable `printingEnabled` and restart the bridge when ready for operator-requested prints. There is no automatic queue start just from enabling the bridge.
 7. Save a recipe for each catalogue SKU or uploaded prototype job. Select the Drive file, prepared plate, compatible models and **finished units per plate**. Assemblies may have several mesh objects per finished unit; this count is deliberate operator configuration. A file containing several different SKUs needs separate reviewed recipes/plates.
-8. The dashboard shows the next request and selects its only compatible recipe automatically. If several recipes or variants remain possible, choose the one to send. There is no per-print mode, AMS or confirmation checklist on the iPad.
-9. Press **Send next to printer**. A completed plate can be cleared and its successor sent in one action; a failed plate still requires its recovered-good quantity, including zero. The request reserves the queued units and uploads one prepared file without starting it.
-10. When the dashboard says **File uploaded**, open the displayed `airtac-SKU--UUID.gcode.3mf` file on the printer touchscreen. On the X1C, tap the folder icon and choose **SD card**. Sending the file does not open a print prompt automatically. Choose its filament mappings, check the bed, and press **Print** there. The transfer does not send a remote start command.
-11. The app waits for telemetry identifying that exact generated filename before recording printing or completion. Uploading alone never counts printed parts. Finished cards use the existing Complete / Put Away flow.
+8. The dashboard shows the next request and selects its only compatible recipe automatically. A single used file filament with one matching reported PLA feed can use that slot directly, including a black X1C plate whose file has other unused filament IDs. If recipes, ordered variants or usable slots are ambiguous, choose the relevant option. Multiple used filaments retain their separate file assignments and require their mappings to be resolved. No material/bed/filament confirmation checklist is shown.
+9. Clear the physical bed and press **Print next**, or **Clear & Print next** after a finished plate. A failed plate still requires its recovered-good quantity, including zero. That action reserves one recipe plate, prepares and uploads it, then starts that exact job once.
+10. The progress panel tracks preparation and sending. The bridge rechecks fresh printer state, fitted nozzle and every selected feed before the start. Only matching job telemetry establishes printing; an uncertain result is never automatically sent again.
+11. Existing **File uploaded** jobs can use **Start uploaded file**. This keeps the same run, reservation and filename: the bridge verifies its original source, immutable prepared copy and exact remote bytes before starting it once. It does not download the source again or upload another copy.
+12. Upload-only `printer_screen` jobs remain supported for existing integrations. They wait for a manual touchscreen start; on the X1C, open the folder icon → **SD card** and select the displayed filename. Uploading alone never counts printed parts. Finished cards use the existing Complete / Put Away flow.
 
-Keep the Mac awake and the bridge running while the queue is used. A disconnected bridge cannot send a file. A cloud or Mac restart never repeats a transfer or starts an uploaded file.
+Keep the Mac awake and the bridge running while the queue is used. A disconnected bridge cannot start a job. A cloud or Mac restart never repeats a print-start attempt. An old uploaded file needs a fresh explicit Start uploaded file action before it can run.
 
 ## Production and local testing on the same printers
 
@@ -69,7 +70,7 @@ The agent restarts the bridge after login or process exit. Installation refuses 
 - Overrides apply 0.2 mm layers, four walls and build-plate-only supports. Touchscreen-start preparation preserves the file's individual filament colours and assignments. H2S uses strong part/overhang cooling while retaining the profile's first-layer fan policy.
 - The Mac's normal arrangement distance was 1 mm. The default minimum is therefore **1.25 mm**, configurable as `normalPartSpacingMm * partSpacingMultiplier`. The current CLI has no supported configurable arrangement-gap argument. The adapter checks the prepared layout conservatively using XY bounding boxes; it does not claim to rearrange it. Tight layouts must be adjusted in Bambu Studio. Saved orientations, positions and counts are checked after slicing.
 - Already sliced `.gcode.3mf` files are validated against printer/model/nozzle/material/plate metadata and copied without running a slicer. Their existing process settings remain those saved by the operator; the adapter does not silently reslice them.
-- Filament setup is handled on the printer. Sending a file does not require selecting or confirming loaded AMS slots in the app, and it does not rewrite an already sliced file's colours or G-code.
+- Filament setup is reported by the printer. The app defaults to a sole matching fresh feed and asks for a mapping only when the choice is ambiguous. Automatic single-feed selection requires exactly one proven used file filament; unknown or genuinely multiple filament usage cannot be silently flattened. Existing sliced bytes and native saved palettes/painted assignments are preserved while physical feed routing is recorded separately.
 - Prepared files are bound to an inspected SHA-256 digest and filament definitions. Changing the file in Drive invalidates its previous inspection. Native slicing also checks that saved positions, orientations and painted filament assignments remain intact. The app server needs Python 3 for bounded archive inspection.
 - Raw STL recipes must first be saved as a reviewed oriented 3MF. STEP/STP files remain manual-preparation downloads.
 
@@ -95,7 +96,7 @@ Prototype uploads take priority, then requests already awaited by their orders, 
 
 Queue quantities are reserved across printers. Root parts and sub-SKUs have separate required/printed/reserved counts. A card becomes complete only once every required component is credited. Current sheet `REWORK` flags exclude parts from automatic dispatch, including a final check immediately before starting. Manually managed, unallocated FDM cards retain normal drag controls.
 
-Each send has a durable printer cycle and idempotency key. Commands are claimed once by a stable journaled worker identity. The bridge checks fresh idle state, the configured nozzle and file compatibility, then validates that the queued request remains active. It durably records upload intent before transferring the file. The uploaded file holds that printer's shared ownership while waiting for a touchscreen start; restarting the bridge does not release it or resend it. Matching job telemetry establishes printing. An interrupted transfer or unrelated job requires reconciliation rather than an automatic retry.
+Each operator action has a durable printer cycle and idempotency key. Commands are claimed once by a stable journaled worker identity. The bridge checks fresh idle state, the configured nozzle, selected PLA feeds and file compatibility, then validates that the queued request remains active. It fsyncs its start intention before one non-retained MQTT QoS-0 start message, with offline queuing disabled. Matching job telemetry establishes printing; an uncertain start is never repeated. An existing upload-only file holds the printer's shared ownership and can be promoted to a start only by its own explicit request, after local and remote hash verification.
 
 The bridge stores a private journal and lock under `stateDir`. Never delete the journal to fix a connection problem. A stale lock may be removed only after verifying that its recorded process has stopped. A command in the journal is never resent. Missing/changed certificates, stale status, an unrelated print or changed nozzle prevent transfers. Manual/USB prints are observed but never credited to a queued run merely because the printer finishes.
 

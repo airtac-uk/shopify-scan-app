@@ -1,6 +1,7 @@
 'use strict';
 const crypto = require('node:crypto');
 const { EventEmitter } = require('node:events');
+const { Writable } = require('node:stream');
 
 const idleStates = new Set(['idle', 'finished', 'failed']);
 const runUuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -19,13 +20,16 @@ function printerFileName(command) {
 }
 function printerJobKey(report, evidence, now) {
   const fields = ['gcode_file', 'task_name', 'subtask_name'];
-  if (!evidence) return fields.map(field => uploadedJobKey(report[field])).find(Boolean)
+  // project_file starts report their subtask_name as the exact run UUID,
+  // while gcode_file points to the generic extracted plate inside the archive.
+  const identity = value => runUuidPattern.test(String(value || '')) ? String(value).toLowerCase() : uploadedJobKey(value);
+  if (!evidence) return fields.map(field => identity(report[field])).find(Boolean)
     || report.subtask_name || report.task_name || report.gcode_file || null;
   const recent = fields.map(field => ({ value: report[field], proof: evidence.get(field) }))
     .filter(entry => freshEvidenceAt(entry.proof?.at, now));
   const newest = Math.max(0, ...recent.map(entry => entry.proof.frame));
   const current = recent.filter(entry => entry.proof.frame === newest);
-  const own = [...new Set(current.map(entry => uploadedJobKey(entry.value)).filter(Boolean))];
+  const own = [...new Set(current.map(entry => identity(entry.value)).filter(Boolean))];
   if (own.length > 1) return null;
   if (own.length === 1) return own[0];
   return current.map(entry => entry.value).find(Boolean) || null;
@@ -88,7 +92,7 @@ function explicitFilamentRouting(recipe) {
     throw Object.assign(new Error('Inspect the source file and review every declared PLA filament before printing.'), { code: 'FDM_MAPPING_REQUIRED' });
   }
   if (recipe.mode === 'single_colour') {
-    if (recipe.singleColourPlateConfirmed !== true) throw Object.assign(new Error('Confirm the whole plate should use one selected filament feed.'), { code: 'FDM_MAPPING_REQUIRED' });
+    if (!singleColourApproved(recipe)) throw Object.assign(new Error('Confirm the whole plate should use one selected filament feed.'), { code: 'FDM_MAPPING_REQUIRED' });
     return null;
   }
   const routing = recipe.filamentRouting, count = recipe.filamentDefinitions.length;
@@ -104,6 +108,12 @@ function explicitFilamentRouting(recipe) {
     throw Object.assign(new Error('Keep each file filament material, colour and feed mapping explicit.'), { code: 'FDM_MAPPING_REQUIRED' });
   }
   return ordered;
+}
+function singleColourApproved(recipe) {
+  if (recipe.singleColourPlateConfirmed === true || recipe.routingSource === 'operator') return true;
+  return recipe.routingSource === 'reported' && Array.isArray(recipe.filamentDefinitions)
+    && recipe.filamentDefinitions.every(entry => typeof entry.used === 'boolean')
+    && recipe.filamentDefinitions.filter(entry => entry.used).length === 1;
 }
 function reportedFeeds(report) {
   const feeds = new Map();
@@ -177,7 +187,8 @@ function normalizeStatus(report, observedAt, config, evidenceAt, now = Date.now(
 function buildStartCommand({ printer, recipe, runId, platePath, remoteName, filamentCount, allFilamentsBlackPla = false,
   allFilamentsSingleColourPla = false, sourceSha256 }) {
   if (!['H2S', 'H2D', 'X1C'].includes(printer.model) || !/^[A-Za-z0-9._-]+$/.test(runId)
-    || !/^Metadata\/plate_[1-9][0-9]*\.gcode$/.test(platePath) || remoteName !== `airtac-${runId}.gcode.3mf`) {
+    || !/^Metadata\/plate_[1-9][0-9]*\.gcode$/.test(platePath) || !(remoteName === `airtac-${runId}.gcode.3mf`
+      || /^[A-Za-z0-9._-]+\.gcode\.3mf$/.test(remoteName) && uploadedJobKey(remoteName) === String(runId).toLowerCase())) {
     throw new Error('Invalid printer start metadata.');
   }
   const routing = explicitFilamentRouting(recipe);
@@ -190,7 +201,7 @@ function buildStartCommand({ printer, recipe, runId, platePath, remoteName, fila
     throw Object.assign(new Error('The prepared file does not match the reviewed source identity and filament count.'), { code: 'FDM_SOURCE_CHANGED' });
   }
   if (printer.model !== 'H2D' && slots.length === 1 && count > 1
-    && recipe.mode !== 'multi_colour' && (recipe.mode === 'single_colour' && recipe.singleColourPlateConfirmed === true
+    && recipe.mode !== 'multi_colour' && (recipe.mode === 'single_colour' && singleColourApproved(recipe)
       || recipe.mode == null && (allFilamentsSingleColourPla === true || allFilamentsBlackPla === true
         || requiredColour === '#000000' && printer.singleBlackFeedForAllFilaments === true))) {
     slots = Array.from({ length: count }, () => ({ ...slots[0] }));
@@ -279,6 +290,29 @@ class BambuLanPrinter extends EventEmitter {
       await client.uploadFrom(filePath, remoteName);
       const size = await client.size(remoteName);
       if (size !== require('node:fs').statSync(filePath).size) throw new Error('The complete print file was not uploaded.');
+    } finally { client.close(); }
+  }
+  async verifyUploadedFile(filePath, remoteName) {
+    if (!/^airtac-[A-Za-z0-9._-]+\.gcode\.3mf$/.test(remoteName)) throw new Error('Invalid upload filename.');
+    const fs = require('node:fs'), stat = fs.lstatSync(filePath);
+    if (!stat.isFile() || stat.isSymbolicLink() || !stat.size) throw Object.assign(new Error('The saved prepared file is unavailable.'), { code: 'FDM_SOURCE_CHANGED' });
+    const expected = crypto.createHash('sha256');
+    for await (const chunk of fs.createReadStream(filePath)) expected.update(chunk);
+    const ftp = this.ftp || require('basic-ftp'), client = new ftp.Client(30000);
+    try {
+      await client.access({ host: this.config.host, port: 990, user: 'bblp', password: this.config.accessCode,
+        secure: 'implicit', secureOptions: tlsOptions(this.config) });
+      if (await client.size(remoteName) !== stat.size) throw Object.assign(new Error('The uploaded printer file changed or is incomplete.'), { code: 'FDM_SOURCE_CHANGED' });
+      const actual = crypto.createHash('sha256'); let bytes = 0;
+      await client.downloadTo(new Writable({ write(chunk, _encoding, done) {
+        bytes += chunk.length;
+        if (bytes > stat.size) { done(new Error('The uploaded printer file grew during verification.')); return; }
+        actual.update(chunk); done();
+      } }), remoteName);
+      if (bytes !== stat.size || actual.digest('hex') !== expected.digest('hex')) {
+        throw Object.assign(new Error('The uploaded printer file does not match the prepared plate.'), { code: 'FDM_SOURCE_CHANGED' });
+      }
+      return true;
     } finally { client.close(); }
   }
   assertReady(status, command) {

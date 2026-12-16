@@ -159,7 +159,7 @@ function createPrinterController({ directory, now = () => new Date(), maxStatusA
       const expected = identity(input, true);
       return locked(expected.printerId, target => {
         const record = read(target); requireOwner(record, expected);
-        if (record.phase !== 'preparing') throw fail('A print start is already recorded for this request. It will not be sent again.', 'FDM_CONTROLLER_START_RECORDED');
+        if (!['preparing', 'uploaded'].includes(record.phase)) throw fail('A print start is already recorded for this request. It will not be sent again.', 'FDM_CONTROLLER_START_RECORDED');
         const at = time().toISOString();
         const ownership = { ...record, phase: 'start_intent', startIntentAt: at, updatedAt: at };
         write(target, ownership);

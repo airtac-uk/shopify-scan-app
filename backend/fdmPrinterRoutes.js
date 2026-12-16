@@ -123,16 +123,18 @@ function createFdmPrinterRouter({ store, resolveAuth, openFile, refreshQueue = a
     if (prior) return res.json({ success: true, ...prior });
     await refreshQueue({ ...req.fdmAuth, force: true });
     const preview = store.getFdmNextJobReview({ shop: req.fdmAuth.shop, printerId: req.params.id });
-    if (req.body?.expectedFingerprint && req.body.expectedFingerprint !== preview.sendNext.fingerprint) {
+    const automatic = req.body?.startAutomatically === true, options = automatic ? preview.startNext : preview.sendNext;
+    if (req.body?.expectedFingerprint && req.body.expectedFingerprint !== options.fingerprint) {
       throw Object.assign(new Error('The next request changed. Refresh before sending its file.'), { status: 409, code: 'FDM_SEND_STALE' });
     }
-    if (!preview.sendNext.canSend) throw Object.assign(new Error(preview.sendNext.blockReason), { status: 409, code: 'FDM_PRINTER_UNAVAILABLE' });
-    const choices = preview.sendNext.recipes;
+    if (!(automatic ? options.canStart : options.canSend)) throw Object.assign(new Error(options.blockReason), { status: 409, code: 'FDM_PRINTER_UNAVAILABLE' });
+    const choices = options.recipes;
     const recipe = req.body?.recipeId ? choices.find(entry => entry.id === req.body.recipeId) : choices.length === 1 ? choices[0] : null;
     if (recipe && !recipe.inspection) await inspectSource(req.fdmAuth.shop, recipe);
     const request = { shop: req.fdmAuth.shop, userId: req.fdmAuth.userId, printerId: req.params.id,
       expectedCycle: req.body?.expectedCycle, idempotencyKey: req.body?.idempotencyKey, goodQuantity: req.body?.goodQuantity,
-      recipeId: req.body?.recipeId, variantKey: req.body?.variantKey, expectedFingerprint: req.body?.expectedFingerprint };
+      recipeId: req.body?.recipeId, variantKey: req.body?.variantKey, expectedFingerprint: req.body?.expectedFingerprint,
+      ...(automatic ? { startAutomatically: true, filamentRouting: req.body?.filamentRouting } : {}) };
     let result;
     try { result = store.requestFdmSendNext(request); } catch (error) {
       if (error.code !== 'FDM_INSPECTION_REQUIRED' || !error.recipeId || !error.uploadFingerprint) throw error;
@@ -147,6 +149,15 @@ function createFdmPrinterRouter({ store, resolveAuth, openFile, refreshQueue = a
       result = store.requestFdmSendNext({ ...request, expectedUploadFingerprint: error.uploadFingerprint });
     }
     res.json({ success: true, ...result });
+  }));
+  router.post('/api/fdm/printers/:id/start-uploaded', employee, wrap(async (req, res) => {
+    const request = { shop: req.fdmAuth.shop, userId: req.fdmAuth.userId, printerId: req.params.id,
+      runId: req.body?.runId, expectedCycle: req.body?.expectedCycle, idempotencyKey: req.body?.idempotencyKey,
+      expectedFingerprint: req.body?.expectedFingerprint, filamentRouting: req.body?.filamentRouting };
+    const prior = store.getFdmStartUploadedReceipt(request);
+    if (prior) return res.json({ success: true, ...prior });
+    await refreshQueue({ ...req.fdmAuth, force: true });
+    res.json({ success: true, ...store.requestFdmStartUploaded(request) });
   }));
   router.post('/api/fdm/printers/:id/clear-finished', employee, wrap(async (req, res) => {
     await refreshQueue({ ...req.fdmAuth, force: true });

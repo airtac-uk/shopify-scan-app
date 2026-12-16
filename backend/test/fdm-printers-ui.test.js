@@ -731,6 +731,15 @@ function handoffPreview(overrides = {}) {
     recipes: base.recipes, variantChoices: base.target?.variantChoices || [], ...overrides.sendNext } };
 }
 
+function automaticPreview(overrides = {}) {
+  const base = handoffPreview(overrides);
+  const filamentOptions = [{ recipeId: 'recipe-1', mode: 'single_colour', requiresMapping: false,
+    requiredFilaments: [{ filamentIndex: 1, label: 'Black PLA', automaticSlot: feed(), choices: [feed()] }] }];
+  return { ...base, startNext: { canStart: true, blockReason: null, fingerprint: 'start-fingerprint',
+    recipes: base.recipes, variantChoices: base.target?.variantChoices || [], filamentOptions, ...overrides.startNext },
+  ...(overrides.startUploaded ? { startUploaded: overrides.startUploaded } : {}) };
+}
+
 test('the compact handoff flow defaults its sole recipe and sends one file request without recipe, colour or bed checkboxes', async () => {
   const f = fixture({ dispatchFlow: 'printer_screen', reviewReady: false, printers: [printer({ enabled: false })] });
   f.state.preview = handoffPreview(); await f.refresh();
@@ -932,4 +941,138 @@ test('a failed HTTP handoff stops the spinner and a clear-only request does not 
   assert.match(html, /Recording.*plate|Saving.*plate/i);
   assert.doesNotMatch(html, /Sending.*file|transferring/i);
   finish(); await pending;
+});
+
+test('automatic printing keeps the sole recipe and black feed selected and requests one start without checklists', async () => {
+  const f = fixture({ dispatchFlow: 'automatic', reviewReady: false });
+  f.state.preview = automaticPreview(); await f.refresh();
+  const html = f.element('fdmPrinterCards').innerHTML;
+  assert.match(html, /PRINT NEXT/); assert.match(html, /selected automatically/);
+  assert.doesNotMatch(html, /Confirm recipe and colour|data-fdm-review-field="(?:mode|bedClear|materialConfirmed|filamentSlotVerified)"/);
+  assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").recipeId'), 'recipe-1');
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+  let finish;
+  f.state.postHandler = (_call, response) => new Promise(resolve => { finish = () => resolve(response({ success: true,
+    requestId: 'auto-print', printer: printer({ activeRun: { id: 'new-print', state: 'queued', recipe: recipe({ dispatchMode: 'lan_start' }) } }) })); });
+  const pending = f.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
+  await f.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
+  assert.match(f.element('fdmPrinterCards').innerHTML, /fdm-send-progress__spinner/);
+  assert.doesNotMatch(f.element('fdmPrinterCards').innerHTML, /open the file on the printer|choose filament and press Print/i);
+  const posts = f.calls.filter(call => call.method === 'POST'); assert.equal(posts.length, 1);
+  assert.deepEqual(posts[0].body, { expectedCycle: 'test-cycle-1', idempotencyKey: '00000000-0000-4000-8000-000000000001',
+    expectedFingerprint: 'start-fingerprint', recipeId: 'recipe-1', startAutomatically: true });
+  finish(); await pending;
+  assert.match(f.element('fdmPrinterCards').innerHTML, /Waiting for workshop Mac/);
+});
+
+test('an ambiguous automatic print asks only for its AMS choice and sends the chosen physical feed', async () => {
+  const f = fixture({ dispatchFlow: 'automatic', reviewReady: false });
+  f.state.preview = automaticPreview({ startNext: { filamentOptions: [{ recipeId: 'recipe-1', mode: 'single_colour', requiresMapping: true,
+    requiredFilaments: [{ filamentIndex: 1, label: 'Black PLA', choices: [feed(), feed({ slotId: 3 })] }] }] } });
+  await f.refresh();
+  assert.match(f.element('fdmPrinterCards').innerHTML, /autoFilamentRoute:1/);
+  await f.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+  f.run('fdmChangeReview("test-h2s","autoFilamentRoute:1","0:3")');
+  await f.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
+  assert.deepEqual(f.calls.find(call => call.method === 'POST').body.filamentRouting, [{ filamentIndex: 1, amsId: 0, slotId: 3 }]);
+  assert.equal(f.calls.find(call => call.method === 'POST').body.startAutomatically, true);
+});
+
+test('multicolour automatic prints display each backend-suggested feed for review without material checkboxes', async () => {
+  const purple = feed({ slotId: 2, name: 'Purple', colourHex: '#800080' });
+  const f = fixture({ dispatchFlow: 'automatic', reviewReady: false });
+  f.state.preview = automaticPreview({ startNext: { filamentOptions: [{ recipeId: 'recipe-1', mode: 'multi_colour', requiresMapping: true,
+    requiredFilaments: [{ filamentIndex: 1, label: 'Black', automaticSlot: feed(), choices: [feed()] },
+      { filamentIndex: 2, label: 'Purple', automaticSlot: purple, choices: [purple] }] }] } });
+  await f.refresh();
+  const html = f.element('fdmPrinterCards').innerHTML;
+  assert.match(html, /Check the filament slots/); assert.match(html, /autoFilamentRoute:1/); assert.match(html, /autoFilamentRoute:2/);
+  assert.doesNotMatch(html, /data-fdm-review-field="(?:materialConfirmed|filamentSlotVerified|singleColourPlateConfirmed)"/);
+  await f.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
+  assert.deepEqual(f.calls.find(call => call.method === 'POST').body.filamentRouting,
+    [{ filamentIndex: 1, amsId: 0, slotId: 0 }, { filamentIndex: 2, amsId: 0, slotId: 2 }]);
+});
+
+function uploadedAutomaticFixture({ storage = new Map() } = {}) {
+  const run = { id: 'uploaded-job', recipeId: 'recipe-1', state: 'awaiting_start',
+    uploadedFileName: 'airtac-EXISTING.gcode.3mf', recipe: recipe({ dispatchMode: 'printer_screen' }) };
+  const f = fixture({ dispatchFlow: 'automatic', reviewReady: false, storage,
+    printers: [printer({ status: { state: 'idle', observedAt: timestamp }, activeRun: run })] });
+  const base = automaticPreview();
+  f.state.preview = automaticPreview({ startUploaded: { runId: run.id, fileName: run.uploadedFileName,
+    canStart: true, fingerprint: 'uploaded-fingerprint', filamentOptions: base.startNext.filamentOptions } });
+  return { f, run };
+}
+
+test('an already uploaded job starts only from its explicit button and ignores the old accepted upload receipt', async () => {
+  const storage = new Map([['fdmPrinters.clearNext.v1', JSON.stringify([{ printerId: 'test-h2s', cycleId: 'test-cycle-1',
+    idempotencyKey: '11111111-1111-4111-8111-111111111111', phase: 'accepted', sendOnly: true }])]]);
+  const { f, run } = uploadedAutomaticFixture({ storage });
+  f.run('fdmReadReceipts()'); await f.refresh();
+  assert.match(f.element('fdmPrinterCards').innerHTML, /START THIS JOB/);
+  assert.equal(f.run('fdmAutomaticControl(fdmPrinterUi.printers[0]).enabled'), true);
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+  let finish;
+  f.state.postHandler = (_call, response) => new Promise(resolve => { finish = () => resolve(response({ success: true, requestId: 'start-uploaded',
+    printer: printer({ activeRun: { ...run, state: 'queued', recipe: { ...run.recipe, dispatchMode: 'lan_start' } } }) })); });
+  const pending = f.run('fdmStartUploadedJob("test-h2s","test-cycle-1")');
+  await f.run('fdmStartUploadedJob("test-h2s","test-cycle-1")');
+  assert.match(f.element('fdmPrinterCards').innerHTML, /Starting printer/);
+  const posts = f.calls.filter(call => call.method === 'POST'); assert.equal(posts.length, 1);
+  assert.equal(posts[0].url, '/api/fdm/printers/test-h2s/start-uploaded');
+  assert.deepEqual(posts[0].body, { expectedCycle: 'test-cycle-1', idempotencyKey: '00000000-0000-4000-8000-000000000001',
+    runId: 'uploaded-job', expectedFingerprint: 'uploaded-fingerprint' });
+  finish(); await pending;
+  f.state.data.printers[0] = printer({ activeRun: { ...run, state: 'running', recipe: { ...run.recipe, dispatchMode: 'lan_start' } },
+    status: { state: 'printing', observedAt: timestamp, progress: 1 } });
+  await f.refresh();
+  assert.match(f.element('fdmPrinterCards').innerHTML, /Printing/);
+  assert.doesNotMatch(f.element('fdmPrinterCards').innerHTML, /fdm-send-progress__spinner|find the file on the printer/);
+});
+
+test('an uncertain uploaded-file start survives reload and retries exactly the same request without resending its file', async () => {
+  const { f: first } = uploadedAutomaticFixture(); await first.refresh();
+  first.state.postHandler = () => { throw new Error('Connection lost'); };
+  await first.run('fdmStartUploadedJob("test-h2s","test-cycle-1")');
+  const original = first.calls.find(call => call.method === 'POST').body;
+  const { f: reloaded } = uploadedAutomaticFixture({ storage: first.storage });
+  reloaded.run('fdmReadReceipts()'); await reloaded.refresh();
+  assert.ok(reloaded.calls.every(call => call.method === 'GET'));
+  assert.match(reloaded.element('fdmPrinterCards').innerHTML, /RETRY PRINT REQUEST/);
+  await reloaded.run('fdmStartUploadedJob("test-h2s","test-cycle-1")');
+  assert.deepEqual(reloaded.calls.find(call => call.method === 'POST').body, original);
+  assert.ok(reloaded.calls.filter(call => call.method === 'POST').every(call => call.url.endsWith('/start-uploaded')));
+});
+
+test('automatic refresh reconnects to an accepted print without resubmitting or claiming that upload is completion', async () => {
+  const f = fixture({ dispatchFlow: 'automatic', reviewReady: false, printers: [printer({ activeRun: { id: 'accepted-print',
+    state: 'sent', recipe: recipe({ dispatchMode: 'lan_start' }) } })] });
+  f.state.preview = automaticPreview(); await f.refresh();
+  assert.match(f.element('fdmPrinterCards').innerHTML, /Starting printer/);
+  assert.doesNotMatch(f.element('fdmPrinterCards').innerHTML, /File uploaded|open the file on the printer/);
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+});
+
+test('automatic clear of the last plate remains a clearance without requiring any mapping or recipe', async () => {
+  const f = fixture({ dispatchFlow: 'automatic', reviewReady: false, printers: [printer({ activeRun: {
+    id: 'last', state: 'finished', quantity: 5, recipe: recipe({ dispatchMode: 'lan_start' }) } })] });
+  f.state.preview = automaticPreview({ target: null, recipes: [], startNext: { filamentOptions: [] } });
+  await f.refresh(); assert.match(f.element('fdmPrinterCards').innerHTML, /CLEAR FINISHED PLATE/);
+  await f.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
+  const body = f.calls.find(call => call.method === 'POST').body;
+  assert.equal(body.startAutomatically, true); assert.equal(body.recipeId, undefined); assert.equal(body.filamentRouting, undefined);
+});
+
+test('automatic printing refreshes the completed bed cycle so Clear & Print Next needs no separate reload', async () => {
+  const f = fixture({ dispatchFlow: 'automatic', reviewReady: false });
+  f.state.preview = automaticPreview(); await f.refresh();
+  f.state.data.printers[0] = printer({ cycleId: 'completed-cycle', activeRun: { id: 'completed-job', state: 'finished',
+    recipe: recipe({ dispatchMode: 'lan_start' }) } });
+  f.state.preview = automaticPreview({ cycleId: 'completed-cycle', startNext: { fingerprint: 'completed-fingerprint' } });
+  await f.refresh();
+  assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").stale'), false);
+  assert.equal(f.run('fdmAutomaticControl(fdmPrinterUi.printers[0]).enabled'), true);
+  assert.equal(f.run('fdmAutomaticControl(fdmPrinterUi.printers[0]).label'), 'CLEAR & PRINT NEXT');
+  assert.ok(f.calls.every(call => call.method === 'GET'), 'a new cycle refresh never starts a print without a tap');
 });

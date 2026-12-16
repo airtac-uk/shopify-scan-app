@@ -23,6 +23,120 @@ function uploadStatus(f, state = 'idle', extra = {}, printerId = 'p1') {
     colourHex: undefined, filamentFeeds: undefined, ...extra }, printerId);
 }
 
+function automaticFixture(t, { definitions, feeds, quantity = 4 } = {}) {
+  const f = fixture(t); f.bridge(); f.printer(); const recipe = f.recipe(); const id = f.card('A', quantity);
+  f.store.saveFdmRecipeInspection({ shop, recipeId: recipe.id, recipeRevision: recipe.revision,
+    sourceFileUrl: recipe.sourceFileUrl, plateIndex: recipe.plateIndex, sourceSha256: 'a'.repeat(64),
+    filamentDefinitions: definitions || [{ filamentIndex: 1, material: 'PLA', colourHex: '#000000', used: true },
+      { filamentIndex: 2, material: 'PLA', colourHex: '#800080', used: false },
+      { filamentIndex: 3, material: 'PLA', colourHex: '#00AE42', used: false }] });
+  const reportAuto = (extra = {}) => f.report('idle', { dispatchEnabled: true, uploadEnabled: true,
+    filamentFeeds: feeds || [{ amsId: 0, slotId: 3, material: 'PLA', colourHex: '#000000', verified: true,
+      observedAt: f.options.now().toISOString() }], ...extra });
+  reportAuto();
+  return { ...f, id, reportAuto };
+}
+
+test('compact automatic printing defaults the sole fresh black feed without operator checkbox claims or unused-colour questions', t => {
+  const f = automaticFixture(t); f.setSources(f.id, [{}]);
+  const preview = f.store.getFdmNextJobReview({ shop, printerId: 'p1' });
+  assert.equal(preview.startNext.canStart, true);
+  const option = preview.startNext.filamentOptions[0];
+  assert.equal(option.requiresMapping, false); assert.equal(option.requiredFilaments.length, 1);
+  assert.deepEqual(option.requiredFilaments[0].automaticSlot, { amsId: 0, slotId: 3 });
+  const sent = sendNext(f, { startAutomatically: true, expectedFingerprint: preview.startNext.fingerprint });
+  assert.equal(sent.dispatchMode, 'lan_start'); assert.equal(sent.run.recipe.routingSource, 'reported');
+  assert.equal(sent.run.recipe.mode, 'single_colour');
+  assert.deepEqual(sent.run.recipe.filamentSlots, Array(3).fill({ amsId: 0, slotId: 3 }));
+  assert.deepEqual(sent.run.recipe.filamentDefinitions.map(entry => entry.colourHex), ['#000000', '#800080', '#00AE42']);
+  assert.equal(sent.run.recipe.filamentSlotVerified, undefined); assert.equal(sent.run.recipe.singleColourPlateConfirmed, undefined);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM fdm_next_job_reviews').get().n, 0);
+  const command = f.claim(); assert.ok(command);
+  assert.equal(f.store.validateFdmCommandForStart({ shop, bridgeId: 'bridge-1', id: command.id, workerId: 'worker-1' }).canStart, true);
+  assert.equal(f.progress(f.id).good, 0); assert.equal(f.progress(f.id).reserved, 2);
+});
+
+test('ambiguous fresh feeds need one explicit choice and changing a spool invalidates its displayed start fingerprint', t => {
+  const feeds = [0, 1].map(slotId => ({ amsId: 0, slotId, material: 'PLA', colourHex: '#000000', verified: true,
+    observedAt: '2026-12-15T12:00:00.001Z' }));
+  const f = automaticFixture(t, { feeds });
+  const preview = f.store.getFdmNextJobReview({ shop, printerId: 'p1' });
+  assert.equal(preview.startNext.canStart, true); assert.equal(preview.startNext.filamentOptions[0].requiresMapping, true);
+  assert.throws(() => sendNext(f, { startAutomatically: true }), { code: 'FDM_MAPPING_REQUIRED' });
+  f.reportAuto({ filamentFeeds: feeds.map(feed => ({ ...feed, colourHex: '#FF0000' })) });
+  assert.throws(() => sendNext(f, { startAutomatically: true, expectedFingerprint: preview.startNext.fingerprint,
+    filamentRouting: [{ filamentIndex: 1, amsId: 0, slotId: 1 }] }), { code: 'FDM_SEND_STALE' });
+  assert.equal(f.dashboard().runs.length, 0);
+  f.reportAuto({ filamentFeeds: feeds });
+  const selected = sendNext(f, { startAutomatically: true, filamentRouting: [{ filamentIndex: 1, amsId: 0, slotId: 1 }] });
+  assert.equal(selected.run.recipe.routingSource, 'operator');
+  assert.ok(selected.run.recipe.filamentSlots.every(slot => slot.slotId === 1));
+});
+
+test('automatic starts require the local printing flag and fresh usable filament evidence', t => {
+  const f = automaticFixture(t);
+  f.reportAuto({ dispatchEnabled: false });
+  assert.equal(f.store.getFdmNextJobReview({ shop, printerId: 'p1' }).startNext.canStart, false);
+  assert.throws(() => sendNext(f, { startAutomatically: true }), { code: 'FDM_PRINTER_UNAVAILABLE' });
+  f.reportAuto({ filamentFeeds: [{ amsId: 0, slotId: 3, material: 'PLA', colourHex: '#000000', verified: true,
+    observedAt: new Date(f.options.now().getTime() - 31000).toISOString() }] });
+  assert.throws(() => sendNext(f, { startAutomatically: true }), { code: 'FDM_MAPPING_REQUIRED' });
+  assert.equal(f.dashboard().runs.length, 0);
+});
+
+test('multicolour automatic jobs preserve file colours and require only their used filament mappings', t => {
+  const f = automaticFixture(t, { definitions: [
+    { filamentIndex: 1, material: 'PLA', colourHex: '#000000', used: true },
+    { filamentIndex: 2, material: 'PLA', colourHex: '#00AE42', used: true },
+    { filamentIndex: 3, material: 'PLA', colourHex: '#800080', used: false },
+  ], feeds: [
+    { amsId: 0, slotId: 3, material: 'PLA', colourHex: '#000000', verified: true, observedAt: '2026-12-15T12:00:00.001Z' },
+    { amsId: 0, slotId: 2, material: 'PLA', colourHex: '#00AE42', verified: true, observedAt: '2026-12-15T12:00:00.001Z' },
+  ] });
+  const preview = f.store.getFdmNextJobReview({ shop, printerId: 'p1' });
+  assert.equal(preview.startNext.filamentOptions[0].requiredFilaments.length, 2);
+  assert.throws(() => sendNext(f, { startAutomatically: true }), { code: 'FDM_MAPPING_REQUIRED' });
+  const result = sendNext(f, { startAutomatically: true, filamentRouting: [
+    { filamentIndex: 1, amsId: 0, slotId: 3 }, { filamentIndex: 2, amsId: 0, slotId: 2 },
+  ] });
+  assert.equal(result.run.recipe.mode, 'multi_colour'); assert.equal(result.run.recipe.routingSource, 'operator');
+  assert.deepEqual(result.run.recipe.filamentRouting.map(route => route.slotId), [3, 2, 3]);
+  assert.deepEqual(result.run.recipe.filamentDefinitions.map(definition => definition.colourHex), ['#000000', '#00AE42', '#800080']);
+});
+
+test('an explicitly started existing upload keeps the same command, reservation and file and is idempotent after hours', t => {
+  const f = automaticFixture(t); uploadStatus(f); const sent = sendNext(f), command = f.claim(); uploaded(f, command);
+  f.advance(3 * 60 * 60 * 1000); f.reportAuto();
+  assert.equal(f.claim(), null, 'enabling printing alone never starts an uploaded file');
+  const before = f.progress(f.id), preview = f.store.getFdmNextJobReview({ shop, printerId: 'p1' }).startUploaded;
+  assert.equal(preview.runId, sent.run.id); assert.equal(preview.canStart, true);
+  const request = { shop, printerId: 'p1', runId: sent.run.id, expectedCycle: f.getPrinter().cycleId,
+    expectedFingerprint: preview.fingerprint, idempotencyKey: 'start-uploaded-once', userId: 'Operator' };
+  const result = f.store.requestFdmStartUploaded(request);
+  assert.equal(result.run.id, sent.run.id); assert.equal(result.command.id, command.id);
+  assert.equal(result.command.fileName, preview.fileName); assert.equal(result.command.startUploaded, true);
+  assert.equal(result.command.recipe.dispatchMode, 'lan_start'); assert.equal(result.command.recipe.startUploaded, true);
+  assert.equal(f.progress(f.id).reserved, before.reserved); assert.equal(f.progress(f.id).good, before.good);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM fdm_commands').get().n, 1);
+  f.reportAuto({ dispatchEnabled: false });
+  assert.equal(f.store.requestFdmStartUploaded(request).replayed, true);
+  assert.equal(f.store.getFdmStartUploadedReceipt(request).replayed, true);
+  f.reportAuto(); const claimed = f.claim(); assert.equal(claimed.id, command.id);
+  assert.equal(f.store.validateFdmCommandForStart({ shop, bridgeId: 'bridge-1', id: claimed.id, workerId: 'worker-1' }).canStart, true);
+});
+
+test('uploaded starts reject changed filament snapshots and unrelated printer activity without queuing anything', t => {
+  const f = automaticFixture(t); uploadStatus(f); sendNext(f); const command = f.claim(); uploaded(f, command); f.reportAuto();
+  const preview = f.store.getFdmNextJobReview({ shop, printerId: 'p1' }).startUploaded;
+  f.reportAuto({ filamentFeeds: [{ amsId: 0, slotId: 3, material: 'PLA', colourHex: '#00AE42', verified: true,
+    observedAt: f.options.now().toISOString() }] });
+  const request = { shop, printerId: 'p1', runId: command.runId, expectedCycle: f.getPrinter().cycleId,
+    expectedFingerprint: preview.fingerprint, idempotencyKey: 'stale-start' };
+  assert.throws(() => f.store.requestFdmStartUploaded(request), { code: 'FDM_SEND_STALE' });
+  assert.equal(f.getPrinter().activeRun.state, 'awaiting_start');
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM fdm_start_requests').get().n, 0);
+});
+
 test('Send Next freezes one inspected file request without requiring LAN-start, bed or filament verification flags', t => {
   const f = fixture(t); f.bridge(); f.printer(); f.recipe(); const id = f.card('A', 2); f.setSources(id, [{}]);
   inspectedForSend(f); uploadStatus(f);

@@ -478,6 +478,49 @@ test('touchscreen handoff preserves sliced file filaments without requiring load
   await assert.rejects(f.prepare({ recipe: { ...recipe, sourceSha256: 'a'.repeat(64) } }), error => error.code === 'FDM_SOURCE_CHANGED');
 });
 
+test('automatic reported routing permits one used filament with unused IDs without inventing an operator confirmation', async t => {
+  const f = fixture(t), project = JSON.parse(projectSettings({ materials: ['PLA', 'PLA'] }));
+  project.filament_colour = ['#000000', '#FF0000'];
+  f.writeInput({ 'Metadata/project_settings.config': JSON.stringify(project) }, [
+    { name: 'Metadata/slice_info.config', text: sliceInfo() },
+    { name: 'Metadata/plate_1.gcode', text: '; printer_model = Bambu Lab H2S\n; nozzle_diameter = 0.4\n; filament_type = PLA;PLA\nG28\n' },
+  ]);
+  const recipe = { ...await routedRecipe(f, 'single_colour'), routingSource: 'reported', dispatchMode: 'lan_start' };
+  delete recipe.singleColourPlateConfirmed;
+  assert.deepEqual(recipe.filamentDefinitions.map(entry => entry.used), [true, false]);
+  const result = await f.prepare({ recipe, slicerConfig: {}, run: () => assert.fail('Never reslice a prepared automatic-start job') });
+  assert.deepEqual(fs.readFileSync(result.filePath), fs.readFileSync(f.inputPath));
+  assert.deepEqual(result.filamentColours, ['#000000', '#FF0000']);
+});
+
+test('unknown native filament usage cannot be automatically flattened to one reported feed', async t => {
+  const f = fixture(t), recipe = { ...await routedRecipe(f, 'single_colour'), routingSource: 'reported', dispatchMode: 'lan_start' };
+  delete recipe.singleColourPlateConfirmed;
+  assert.equal(recipe.filamentDefinitions[0].used, null);
+  await assert.rejects(f.prepare({ recipe }), error => error.code === 'FDM_MAPPING_REQUIRED');
+  assert.equal(f.calls.length, 0);
+});
+
+test('operator feed routing keeps native file palette and painted assignments rather than rewriting them to loaded spool colours', async t => {
+  const f = fixture(t), project = JSON.parse(projectSettings({ materials: ['PLA', 'PLA'] }));
+  project.filament_colour = ['#000000', '#FF0000'];
+  const settings = modelConfig().replace('<config>', '<config><object id="1"><metadata key="extruder" value="2"/></object>');
+  f.writeInput({ 'Metadata/project_settings.config': JSON.stringify(project), 'Metadata/model_settings.config': settings });
+  const inspected = await routedRecipe(f), recipe = { ...inspected, routingSource: 'operator', dispatchMode: 'lan_start',
+    filamentRouting: inspected.filamentRouting.map(route => ({ ...route, colourHex: '#00FF00' })) };
+  const result = await f.prepare({ recipe, run: async (command, args, options) => {
+    await f.run(command, args, options);
+    const output = args[args.indexOf('--export-3mf') + 1];
+    const colours = args[args.indexOf('--load-filaments') + 1].split(';').map(file => JSON.parse(fs.readFileSync(file)).filament_colour[0]);
+    assert.deepEqual(colours, ['#000000', '#FF0000']);
+    python(PATCH_ZIP, { input: output, output: `${output}.patched`, changes: {
+      'Metadata/project_settings.config': JSON.stringify({ ...project, filament_colour: colours }),
+      'Metadata/slice_info.config': sliceInfo({ materials: ['PLA', 'PLA'], extruders: [1, 1] }),
+    } }); fs.renameSync(`${output}.patched`, output); return { code: 0 };
+  } });
+  assert.deepEqual(result.filamentColours, ['#000000', '#FF0000']);
+});
+
 test('touchscreen H2D handoff preserves proven file extruders without requiring AMS slot mappings', async t => {
   const f = fixture(t);
   f.writeInput({ 'Metadata/project_settings.config': projectSettings({ modelName: 'Bambu Lab H2D', nozzles: ['0.4', '0.4'] }) }, [

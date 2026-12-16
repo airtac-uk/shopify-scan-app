@@ -34,8 +34,15 @@ function colourHex(value) {
   const colour = `#${match[1].toUpperCase()}`;
   return colour === '#161616' ? '#000000' : colour;
 }
+const trustedFeedRouting = recipe => ['reported', 'operator'].includes(recipe.routingSource);
+const preserveFilePalette = recipe => recipe.dispatchMode === 'printer_screen' || trustedFeedRouting(recipe);
+function singleColourApproved(recipe, definitions = recipe.filamentDefinitions) {
+  return recipe.singleColourPlateConfirmed === true || recipe.routingSource === 'operator'
+    || recipe.routingSource === 'reported' && Array.isArray(definitions)
+      && definitions.every(entry => typeof entry.used === 'boolean') && definitions.filter(entry => entry.used).length === 1;
+}
 function selectedColour(recipe) {
-  if (recipe.mode === 'multi_colour' || recipe.dispatchMode === 'printer_screen') return null;
+  if (recipe.mode === 'multi_colour' || preserveFilePalette(recipe)) return null;
   if (recipe.colourHex == null && !recipe.colour) return null;
   if (recipe.colourHex == null && /^black$/i.test(String(recipe.colour).trim())) return '#000000';
   if (typeof recipe.colourHex !== 'string' || !/^#[0-9a-f]{6}$/i.test(recipe.colourHex)) {
@@ -455,7 +462,7 @@ function applyProfileOverrides(profiles, recipe) {
     if (overrides != null && (!overrides || typeof overrides !== 'object' || Array.isArray(overrides))) throw fail('Slicer overrides must be an object.', 'FDM_PROFILE_INVALID');
   }
   const requestedColour = selectedColour(recipe);
-  if ((recipe.mode === 'multi_colour' || recipe.dispatchMode === 'printer_screen') && recipe.filamentOverrides?.filament_colour != null) {
+  if ((recipe.mode === 'multi_colour' || preserveFilePalette(recipe)) && recipe.filamentOverrides?.filament_colour != null) {
     throw fail('Map each file filament colour separately for a multicolour job.', 'FDM_PROFILE_INVALID');
   }
   if (requestedColour && recipe.filamentOverrides?.filament_colour != null
@@ -480,7 +487,7 @@ function applyProfileOverrides(profiles, recipe) {
       return value.toUpperCase();
     } };
   for (const [overrides, rules, targets, array] of [[{ ...DEFAULT_FDM_POLICY.process, ...recipe.processOverrides }, processRules, [profiles.process], false],
-    [{ ...(recipe.mode === 'multi_colour' || recipe.dispatchMode === 'printer_screen' ? {} : DEFAULT_FDM_POLICY.filament), ...(modelName(profiles.machine.printer_model || profiles.machine.name) === 'H2S' ? DEFAULT_FDM_POLICY.h2sCooling : {}), ...recipe.filamentOverrides,
+    [{ ...(recipe.mode === 'multi_colour' || preserveFilePalette(recipe) ? {} : DEFAULT_FDM_POLICY.filament), ...(modelName(profiles.machine.printer_model || profiles.machine.name) === 'H2S' ? DEFAULT_FDM_POLICY.h2sCooling : {}), ...recipe.filamentOverrides,
       ...(requestedColour ? { filament_colour: requestedColour } : {}) }, filamentRules, profiles.filaments, true]]) {
     if (overrides == null) continue;
     if (!overrides || typeof overrides !== 'object' || Array.isArray(overrides)) throw fail('Slicer overrides must be an object.', 'FDM_PROFILE_INVALID');
@@ -490,12 +497,12 @@ function applyProfileOverrides(profiles, recipe) {
       for (const target of targets) target[key] = array ? [encoded] : encoded;
     }
   }
-  if (recipe.mode === 'multi_colour' || recipe.dispatchMode === 'printer_screen') {
-    const definitions = recipe.dispatchMode === 'printer_screen' ? recipe.filamentDefinitions : recipe.filamentRouting;
+  if (recipe.mode === 'multi_colour' || preserveFilePalette(recipe)) {
+    const definitions = preserveFilePalette(recipe) ? recipe.filamentDefinitions : recipe.filamentRouting;
     if (profiles.filaments.length !== definitions?.length) throw fail('Supply one trusted profile for every file filament.', 'FDM_MAPPING_REQUIRED');
     for (let index = 0; index < profiles.filaments.length; index++) {
       const route = definitions.find(entry => entry.filamentIndex === index + 1);
-      if (!route || recipe.dispatchMode !== 'printer_screen' && !colourHex(route.colourHex)) throw fail('Map every file filament colour explicitly.', 'FDM_MAPPING_REQUIRED');
+      if (!route || !preserveFilePalette(recipe) && !colourHex(route.colourHex)) throw fail('Map every file filament colour explicitly.', 'FDM_MAPPING_REQUIRED');
       if (colourHex(route.colourHex)) profiles.filaments[index].filament_colour = [colourHex(route.colourHex)];
     }
   }
@@ -522,7 +529,8 @@ function recipeMapping(recipe) {
   return { filamentMapping: recipe.filamentMapping || null, extruderMapping: recipe.extruderMapping || null,
     filamentSlots: recipe.filamentSlots || null, mode: recipe.mode || null, sourceSha256: recipe.sourceSha256 || null,
     filamentDefinitions: recipe.filamentDefinitions || null, filamentRouting: recipe.filamentRouting || null,
-    singleColourPlateConfirmed: recipe.singleColourPlateConfirmed === true, dispatchMode: recipe.dispatchMode || null };
+    singleColourPlateConfirmed: recipe.singleColourPlateConfirmed === true, dispatchMode: recipe.dispatchMode || null,
+    routingSource: recipe.routingSource || null };
 }
 function expectedConfiguration(recipe, printer) {
   const target = modelName(printer.model || printer.printerModel);
@@ -617,10 +625,10 @@ function validateFileRouting(recipe, inspection, inputSha256) {
     throw fail('Map every declared file filament to an explicit feed.', 'FDM_MAPPING_REQUIRED');
   }
   if (recipe.mode === 'single_colour') {
-    if (recipe.singleColourPlateConfirmed !== true || slots.some(slot => slot.amsId !== slots[0].amsId || slot.slotId !== slots[0].slotId)) {
+    if (!singleColourApproved(recipe, definitions) || slots.some(slot => slot.amsId !== slots[0].amsId || slot.slotId !== slots[0].slotId)) {
       throw fail('Confirm the whole plate uses one selected feed, or map each filament separately.', 'FDM_MAPPING_REQUIRED');
     }
-    if (!selectedColour(recipe)) throw fail('Choose the verified whole-plate filament colour.', 'FDM_COLOUR_REQUIRED');
+    if (!(trustedFeedRouting(recipe) ? colourHex(recipe.colourHex) : selectedColour(recipe))) throw fail('Choose the verified whole-plate filament colour.', 'FDM_COLOUR_REQUIRED');
     return;
   }
   const routing = recipe.filamentRouting;
@@ -638,13 +646,13 @@ function validatePreparedRouting(recipe, before, after) {
   if (prepared.length !== original.length || prepared.some(entry => entry.material !== 'PLA')) {
     throw fail('The slicer changed the declared file filament IDs or materials. Review the prepared file.', 'FDM_MAPPING_CHANGED');
   }
-  const expected = printerScreen ? original.map(entry => entry.colourHex) : recipe.mode === 'multi_colour'
+  const expected = preserveFilePalette(recipe) ? original.map(entry => entry.colourHex) : recipe.mode === 'multi_colour'
     ? prepared.map(entry => colourHex(recipe.filamentRouting.find(route => route.filamentIndex === entry.filamentIndex)?.colourHex))
     : prepared.map(() => selectedColour(recipe));
   if (prepared.some((entry, index) => expected[index] && entry.colourHex !== expected[index])) {
     throw fail('The prepared file does not preserve the reviewed per-filament colours. Review it in Bambu Studio.', 'FDM_MAPPING_CHANGED');
   }
-  if ((recipe.mode === 'multi_colour' || printerScreen) && before.filamentAssignmentFingerprint
+  if ((recipe.mode === 'multi_colour' || preserveFilePalette(recipe)) && before.filamentAssignmentFingerprint
     && before.filamentAssignmentFingerprint !== after.filamentAssignmentFingerprint) {
     throw fail('The slicer changed the saved part or painted filament assignments. Review the prepared file in Bambu Studio.', 'FDM_MAPPING_CHANGED');
   }

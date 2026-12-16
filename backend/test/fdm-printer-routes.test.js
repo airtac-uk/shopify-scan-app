@@ -94,6 +94,67 @@ function fixture(t, { lookahead = null, refreshQueue, inspectRecipe } = {}) {
 const inspectedFile = () => ({ sourceSha256: 'a'.repeat(64), filamentCount: 1,
   filamentDefinitions: [{ filamentIndex: 1, material: 'PLA', colourHex: '#161616', used: true }] });
 
+function automaticStatus(f, extra = {}) {
+  return f.report('printer-a', 'idle', { dispatchEnabled: true, uploadEnabled: true,
+    filamentFeeds: [{ amsId: 0, slotId: 3, material: 'PLA', colourHex: '#000000', verified: true,
+      observedAt: '2026-12-15T12:00:00.001Z' }], ...extra });
+}
+
+test('compact Send and Print auto-inspects its sole file and freezes reported routing without checkbox fields', async t => {
+  let inspections = 0, refreshes = 0;
+  const f = fixture(t, { refreshQueue: async () => { refreshes++; }, inspectRecipe: async () => { inspections++; return inspectedFile(); } });
+  f.bridge(); f.printer(); f.card(); f.store.saveFdmRecipe({ shop, ...recipe() }); automaticStatus(f);
+  const preview = f.store.getFdmNextJobReview({ shop, printerId: 'printer-a' });
+  assert.equal(preview.startNext.filamentOptions[0].requiresInspection, true);
+  const body = { startAutomatically: true, expectedCycle: preview.cycleId, expectedFingerprint: preview.startNext.fingerprint,
+    idempotencyKey: 'send-print-once', shop: otherShop, userId: 'Forged' };
+  const route = '/api/fdm/printers/:id/send-next', params = { id: 'printer-a' };
+  const result = await f.call('POST', route, { params, body });
+  assert.equal(result.status, 200); assert.equal(result.data.dispatchMode, 'lan_start');
+  assert.equal(result.data.run.createdBy, 'Operator A'); assert.equal(result.data.run.recipe.routingSource, 'reported');
+  assert.deepEqual(result.data.run.recipe.filamentSlots, [{ amsId: 0, slotId: 3 }]);
+  assert.equal(result.data.run.recipe.filamentSlotVerified, undefined);
+  assert.equal(inspections, 1); assert.equal(refreshes, 1);
+  automaticStatus(f, { dispatchEnabled: false });
+  const replay = await f.call('POST', route, { params, body });
+  assert.equal(replay.status, 200); assert.equal(replay.data.replayed, true);
+  assert.equal(refreshes, 1); assert.equal(inspections, 1);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM fdm_commands').get().n, 1);
+});
+
+test('starting an uploaded file is an authenticated same-origin action that reuses the exact existing job', async t => {
+  let refreshes = 0;
+  const f = fixture(t, { refreshQueue: async () => { refreshes++; } });
+  const bridge = f.bridge(); f.printer(); const id = f.card();
+  const prepared = f.store.saveFdmRecipe({ shop, ...recipe() });
+  f.store.saveFdmRecipeInspection({ shop, recipeId: prepared.id, recipeRevision: prepared.revision,
+    sourceFileUrl: prepared.sourceFileUrl, plateIndex: prepared.plateIndex, ...inspectedFile() });
+  f.report('printer-a', 'idle', { uploadEnabled: true, dispatchEnabled: false });
+  const first = f.store.getFdmNextJobReview({ shop, printerId: 'printer-a' });
+  f.store.requestFdmSendNext({ shop, printerId: 'printer-a', expectedCycle: first.cycleId, idempotencyKey: 'upload-first' });
+  const command = f.store.claimFdmCommand({ shop, bridgeId: bridge.bridge.id, workerId: 'upload-worker' });
+  f.store.markFdmCommand({ shop, id: command.id, workerId: 'upload-worker', status: 'uploaded', jobKey: command.runId,
+    fileName: `airtac-TEST-A--${command.runId}.gcode.3mf` });
+  automaticStatus(f);
+  const preview = f.store.getFdmNextJobReview({ shop, printerId: 'printer-a' });
+  const body = { expectedCycle: preview.cycleId, expectedFingerprint: preview.startUploaded.fingerprint,
+    runId: command.runId, idempotencyKey: 'start-existing-once', userId: 'Forged' };
+  const route = '/api/fdm/printers/:id/start-uploaded', params = { id: 'printer-a' };
+  assert.equal((await f.call('POST', route, { params, body, auth: { shop } })).status, 401);
+  assert.equal((await f.call('POST', route, { params, body, headers: { origin: 'https://other.fixture' } })).status, 403);
+  assert.equal((await f.call('POST', route, { params, body, auth: { shop: otherShop, userId: 'Other' } })).status, 404);
+  const result = await f.call('POST', route, { params, body });
+  assert.equal(result.status, 200); assert.equal(result.data.command.id, command.id); assert.equal(result.data.run.id, command.runId);
+  assert.equal(result.data.command.startUploaded, true); assert.equal(result.data.run.recipe.startRequestedBy, 'Operator A');
+  assert.equal(f.store.getFdmProgress({ shop, id }).reserved, 2); assert.equal(f.store.getFdmProgress({ shop, id }).good, 0);
+  const beforeReplay = refreshes;
+  automaticStatus(f, { dispatchEnabled: false });
+  const replay = await f.call('POST', route, { params, body });
+  assert.equal(replay.status, 200); assert.equal(replay.data.replayed, true); assert.equal(refreshes, beforeReplay);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM fdm_runs').get().n, 1);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM fdm_commands').get().n, 1);
+});
+
 function failedPreparedPlate(f) {
   const connection = f.bridge(); f.printer(); const id = f.card(2);
   const prepared = f.store.saveFdmRecipe({ shop, ...recipe() });

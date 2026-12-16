@@ -108,6 +108,9 @@
 .fdm-send-next__ready { margin: 10px 0 16px; padding: 18px; border: 1px solid #3e9369; border-radius: 10px; background: #18372a66; color: #a9edce; }
 .fdm-send-next__ready > strong { display: block; font-size: 19px; }
 .fdm-send-next__source, .fdm-send-next__recipe { color: #a7b6c6; }
+.fdm-send-next__filament { padding: 10px 12px; border: 1px solid #496e58; border-radius: 7px; color: #a9edce; background: #18372a44; }
+.fdm-auto-mapping { margin: 14px 0; padding: 12px; border: 1px solid #536f8e; border-radius: 8px; background: #21324855; }
+.fdm-auto-mapping > p { margin-top: 0; font-weight: 700; }
 @keyframes fdm-send-spin { to { transform: rotate(360deg); } }
 html.theme-light .fdm-printer-card { background: #fff; border-color: #c7d2de; }
 html.theme-light .fdm-printer-model, html.theme-light .fdm-printer-card dt, html.theme-light .fdm-printer-progress-text, html.theme-light .fdm-printer-block, html.theme-light .fdm-printer-request, html.theme-light .fdm-recipes-heading p, html.theme-light .fdm-recipe-row p { color: #43596c; }
@@ -127,6 +130,8 @@ html.theme-light .fdm-send-progress__bar { background: #cbdff3; }
 html.theme-light .fdm-send-progress__bar::-webkit-progress-bar { background: #cbdff3; }
 html.theme-light .fdm-send-next__ready { background: #eaf6ee; color: #246744; }
 html.theme-light .fdm-send-next__source, html.theme-light .fdm-send-next__recipe { color: #43596c; }
+html.theme-light .fdm-send-next__filament { color: #246744; background: #eaf6ee; }
+html.theme-light .fdm-auto-mapping { background: #f0f6fd; border-color: #9ab1c9; }
 @media (prefers-reduced-motion: reduce) {
   .fdm-send-progress__spinner, .fdm-send-progress__bar { animation: none; }
   .fdm-send-progress__bar::-webkit-progress-value { animation: none; }

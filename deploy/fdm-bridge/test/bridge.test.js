@@ -445,6 +445,74 @@ test('the bridge refuses to resend an intent whose cloud acknowledgement was los
   assert.equal(f.starts, 0); assert.equal(f.prepares, 0); assert.equal(f.results[0].status, 'unknown');
 });
 
+function uploadedStartFixture(t, options = {}) {
+  const f = fixture(t, options), runId = f.command.runId;
+  f.driver.config.serial = 'UPLOADED-PRINTER';
+  f.bridge.controller = createPrinterController({ directory: path.join(f.stateDir, 'controller') });
+  const lease = f.bridge.controller.acquire({ printerId: f.driver.config.serial, appId: f.bridge.appId,
+    label: f.bridge.appName, commandId: f.command.id, runId });
+  f.bridge.controller.markUploadIntent(lease); f.bridge.controller.markUploaded(lease);
+  const directory = path.join(f.stateDir, runId); fs.mkdirSync(directory, { mode: 0o700 });
+  fs.writeFileSync(path.join(directory, 'source.3mf'), 'source archive');
+  fs.writeFileSync(path.join(directory, 'prepared.gcode.3mf'), 'verified archive');
+  const sha256 = value => crypto.createHash('sha256').update(value).digest('hex');
+  f.command.startUploaded = true; f.command.fileName = `airtac-${runId}.gcode.3mf`;
+  Object.assign(f.command.recipe, { dispatchMode: 'lan_start', startUploaded: true, mode: 'single_colour', routingSource: 'reported',
+    colourHex: '#000000', sourceSha256: sha256('source archive'),
+    filamentDefinitions: [{ filamentIndex: 1, material: 'PLA', colourHex: '#000000', used: true }] });
+  f.journal.record({ ...f.command, recipe: { ...f.command.recipe, dispatchMode: 'printer_screen' } }, 'uploaded',
+    { fileName: f.command.fileName, sha256: sha256('verified archive') });
+  const inspection = { hasGcode: true, platePath: 'Metadata/plate_1.gcode',
+    project: { filament_type: ['PLA'], filament_colour: ['#000000'] }, slice: {}, headers: {},
+    sliceMaterials: [{ id: '1', type: 'PLA', color: '#000000' }] };
+  f.bridge.inspect = async () => { f.events.push('inspect-saved'); return inspection; };
+  f.driver.verifyUploadedFile = async (file, name) => {
+    f.events.push('verify-remote');
+    assert.equal(file, path.join(directory, 'prepared.gcode.3mf')); assert.equal(name, f.command.fileName);
+    if (options.remoteChanged) throw Object.assign(new Error('Remote file changed'), { code: 'FDM_SOURCE_CHANGED' });
+    return true;
+  };
+  return { ...f, original: f, directory };
+}
+
+test('an explicit uploaded-file command starts the same reserved plate once without downloading, preparing or uploading again', async t => {
+  const f = uploadedStartFixture(t);
+  await f.bridge.execute(f.command);
+  assert.equal(f.original.starts, 1); assert.equal(f.original.prepares, 0);
+  assert.equal(f.journal.value.commands[f.command.id].phase, 'observed');
+  assert.equal(f.bridge.controller.getOwnership({ printerId: f.driver.config.serial }).phase, 'start_intent');
+  assert.ok(f.events.includes('verify-remote'));
+  assert.ok(!f.events.includes('download') && !f.events.includes('prepare') && !f.events.includes('upload'));
+  assert.ok(f.events.indexOf('verify-remote') < f.events.indexOf('validate'));
+  await f.bridge.execute(f.command);
+  assert.equal(f.original.starts, 1); assert.equal(f.results.at(-1).status, 'unknown');
+});
+
+test('uploaded-file starts stop before MQTT if remote bytes or saved local source changed', async t => {
+  for (const failure of ['remote', 'source', 'prepared', 'disabled']) {
+    const f = uploadedStartFixture(t, { remoteChanged: failure === 'remote' });
+    if (failure === 'source') fs.appendFileSync(path.join(f.directory, 'source.3mf'), 'changed');
+    if (failure === 'prepared') fs.appendFileSync(path.join(f.directory, 'prepared.gcode.3mf'), 'changed');
+    if (failure === 'disabled') f.config.printingEnabled = false;
+    await f.bridge.execute(f.command);
+    assert.equal(f.original.starts, 0); assert.equal(f.results.at(-1).status, 'failed');
+    assert.equal(f.bridge.controller.getOwnership({ printerId: f.driver.config.serial }).phase, 'uploaded');
+    assert.ok(!f.events.includes('upload') && !f.events.includes('download'));
+  }
+});
+
+test('an uncertain uploaded-file MQTT start is never repeated, including after bridge recovery', async t => {
+  const recoverCommands = [], f = uploadedStartFixture(t, { startError: true, recoverCommands });
+  await f.bridge.execute(f.command);
+  assert.equal(f.original.starts, 1); assert.equal(f.results.at(-1).status, 'unknown');
+  assert.equal(f.bridge.controller.getOwnership({ printerId: f.driver.config.serial }).phase, 'start_intent');
+  recoverCommands.push(f.command);
+  const restarted = new FdmBridge({ config: f.config, journal: new Journal(f.stateDir), cloud: f.cloud,
+    drivers: f.bridge.drivers, controller: f.bridge.controller, log() {} });
+  await restarted.recover(); await restarted.execute(f.command);
+  assert.equal(f.original.starts, 1); assert.equal(f.events.filter(event => event === 'verify-remote').length, 1);
+});
+
 test('cloud credentials are scoped to a trusted origin and redirects are never followed', async () => {
   const token = `fdmb_${'a'.repeat(43)}`, calls = [];
   const cloud = cloudClient({ appUrl: 'https://scan.example/', token }, async (url, options) => {

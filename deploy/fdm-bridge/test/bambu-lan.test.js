@@ -102,6 +102,22 @@ test('fresh generic or conflicting job identifiers cannot reuse an older cached 
   assert.equal((await stale).jobKey, null);
 });
 
+test('real X1C status identifies a LAN-started run UUID instead of the generic extracted plate path', async () => {
+  const runId = '7633bbb6-61d1-4370-9345-9d011b4f6dd6';
+  const raw = report({ command: 'push_status', gcode_state: 'RUNNING', subtask_name: runId,
+    gcode_file: '/data/Metadata/plate_1.gcode', task_id: '1638', subtask_id: '0', print_error: 0 });
+  assert.equal(normalizeStatus(raw, new Date().toISOString(), config()).jobKey, runId);
+  const f = connection(); await f.driver.connect();
+  const status = f.driver.freshStatus(100); f.send(raw);
+  assert.equal((await status).jobKey, runId);
+  const different = f.driver.freshStatus(100);
+  f.send({ gcode_state: 'RUNNING', subtask_name: 'Another USB print', task_name: 'Another job' });
+  assert.notEqual((await different).jobKey, runId, 'a new generic job name still invalidates cached UUID evidence');
+  const conflict = f.driver.freshStatus(100);
+  f.send({ ...raw, task_name: '22222222-2222-4222-8222-222222222222' });
+  assert.equal((await conflict).jobKey, null, 'conflicting exact UUIDs never establish an identity');
+});
+
 test('touchscreen file handoff checks model, nozzle, source and bed while leaving filament choice to the operator', () => {
   const f = connection(), command = { clearanceJobKey: 'prior-job', printer: { model: 'H2S' },
     recipe: { dispatchMode: 'printer_screen', nozzleMm: .4, sourceSha256: 'a'.repeat(64),
@@ -178,6 +194,23 @@ test('inspected whole-plate single-colour mode expands one chosen feed only afte
     runId: 'single-job', remoteName: 'airtac-single-job.gcode.3mf', platePath: 'Metadata/plate_1.gcode' };
   assert.deepEqual(buildStartCommand(input).print.ams_mapping, [1, 1]);
   assert.throws(() => buildStartCommand({ ...input, recipe: { ...recipe, singleColourPlateConfirmed: false } }), { code: 'FDM_MAPPING_REQUIRED' });
+});
+
+test('reported single-used-filament routing needs no fabricated confirmation and permits the exact uploaded filename', () => {
+  const recipe = { ...multicolourRecipe(), mode: 'single_colour', routingSource: 'reported', colourHex: '#000000',
+    filamentDefinitions: multicolourRecipe().filamentDefinitions.map((entry, i) => ({ ...entry, used: i === 0 })),
+    filamentSlots: [{ amsId: 0, slotId: 0 }] };
+  const runId = '11111111-1111-4111-8111-111111111111';
+  const remoteName = `airtac-PART--${runId}.gcode.3mf`;
+  const input = { printer: config(), recipe, sourceSha256: recipe.sourceSha256, filamentCount: 2,
+    runId, remoteName, platePath: 'Metadata/plate_1.gcode' };
+  const payload = buildStartCommand(input).print;
+  assert.deepEqual(payload.ams_mapping, [0, 0]); assert.equal(payload.url, `ftp:///${remoteName}`);
+  assert.equal(recipe.singleColourPlateConfirmed, undefined);
+  for (const used of [[true, true], [true, null]]) assert.throws(() => buildStartCommand({ ...input,
+    recipe: { ...recipe, filamentDefinitions: recipe.filamentDefinitions.map((entry, i) => ({ ...entry, used: used[i] })) } }),
+  { code: 'FDM_MAPPING_REQUIRED' });
+  assert.throws(() => buildStartCommand({ ...input, remoteName: 'airtac-PART--22222222-2222-4222-8222-222222222222.gcode.3mf' }), /Invalid printer start metadata/);
 });
 
 test('H2D uses explicit physical nozzle telemetry rather than an unrelated scalar diameter', () => {
@@ -392,4 +425,26 @@ test('FTPS checks the uploaded file size and always closes the pinned connection
   size--;
   await assert.rejects(driver.upload(file, 'airtac-run.gcode.3mf'), /not uploaded/); assert.equal(calls.at(-1), 'closed');
   await assert.rejects(driver.upload(file, '../escape'), /Invalid upload filename/);
+});
+
+test('starting an uploaded file verifies exact remote bytes rather than trusting its name and size', async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'fdm-verify-upload-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const file = path.join(directory, 'prepared.gcode.3mf'); fs.writeFileSync(file, 'verified bytes');
+  const calls = []; let remote = Buffer.from('verified bytes');
+  class Client {
+    async access(options) { calls.push(options); }
+    async size(name) { assert.equal(name, 'airtac-run.gcode.3mf'); return remote.length; }
+    async downloadTo(stream, name) { calls.push('readback'); stream.end(remote); await new Promise((resolve, reject) => { stream.once('finish', resolve); stream.once('error', reject); }); }
+    close() { calls.push('closed'); }
+  }
+  const driver = new BambuLanPrinter(config(), { ftp: { Client } });
+  assert.equal(await driver.verifyUploadedFile(file, 'airtac-run.gcode.3mf'), true);
+  assert.equal(calls[0].secureOptions.rejectUnauthorized, true); assert.equal(calls.at(-1), 'closed');
+  remote = Buffer.from('corrupt! bytes');
+  await assert.rejects(driver.verifyUploadedFile(file, 'airtac-run.gcode.3mf'), { code: 'FDM_SOURCE_CHANGED' });
+  assert.equal(calls.at(-1), 'closed');
+  remote = Buffer.from('short');
+  await assert.rejects(driver.verifyUploadedFile(file, 'airtac-run.gcode.3mf'), { code: 'FDM_SOURCE_CHANGED' });
+  assert.equal(calls.at(-1), 'closed');
 });

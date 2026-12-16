@@ -5,7 +5,7 @@ const crypto = require('node:crypto');
 const { pipeline } = require('node:stream/promises');
 const { Readable, Transform } = require('node:stream');
 const { BambuLanPrinter, buildStartCommand, printerFileName } = require('./bambuLan');
-const { prepareFdmFile, inspectFdmArchive } = require('../../backend/fdmSlicer');
+const { prepareFdmFile, inspectFdmArchive, getFdmFilamentDefinitions } = require('../../backend/fdmSlicer');
 const { resolveConnections } = require('./connections');
 const { createPrinterController } = require('./controller');
 
@@ -153,6 +153,7 @@ class FdmBridge {
       try {
         const { command } = await this.cloud.request(`/api/fdm/bridge/commands/${encodeURIComponent(uploaded.commandId)}?workerId=${encodeURIComponent(this.workerId)}`);
         if (command?.id === uploaded.commandId && command.printerId === printerId && command.run?.id === uploaded.runId
+          && command.recipe?.dispatchMode === 'printer_screen'
           && ['claimed', 'unknown'].includes(command.run.state)) {
           await this.result(command, 'uploaded', undefined, { fileName: uploaded.fileName });
         }
@@ -201,6 +202,14 @@ class FdmBridge {
     return operation;
   }
   async execute(command) {
+    if (command.startUploaded === true || command.recipe?.startUploaded === true) {
+      const saved = this.journal.value.commands[command.id];
+      if (saved?.phase !== 'uploaded') {
+        await this.result(command, 'unknown', 'This uploaded file has no unused local handoff receipt. Check the printer; no start was sent.');
+        return;
+      }
+      await this.startUploaded(command, saved); return;
+    }
     if (this.journal.value.commands[command.id]) {
       const saved = this.journal.value.commands[command.id];
       if (command.recipe?.dispatchMode === 'printer_screen' && saved.phase === 'uploaded') {
@@ -250,7 +259,8 @@ class FdmBridge {
         driver.assertUploadReady(latest, validation.command);
         if (this.config.uploadEnabled !== true) throw Object.assign(new Error('File uploads were disabled during preparation.'), { code: 'FDM_UPLOAD_BLOCKED' });
         if (lease) this.controller.markUploadIntent(lease);
-        this.journal.record(command, 'upload_intent', { fileName: remoteName, sha256: prepared.sha256, profileFingerprint: prepared.profileFingerprint });
+        this.journal.record(command, 'upload_intent', { fileName: remoteName, sha256: prepared.sha256, profileFingerprint: prepared.profileFingerprint,
+          sourceSha256: prepared.sourceSha256, platePath: prepared.platePath, filamentCount: prepared.filamentCount });
         uploadIntent = true;
         await driver.upload(prepared.filePath, remoteName);
         uploaded = true;
@@ -307,6 +317,82 @@ class FdmBridge {
       try { await this.result(command, state, message); } catch (_) { /* Persisted journal is recovered without resending. */ }
       this.log(`${command.printerId}: ${message}`);
       this.lastError = { printerId: command.printerId, message: error.message };
+    }
+  }
+  async startUploaded(command, saved) {
+    const driver = this.drivers.get(command.printerId);
+    let issued = false;
+    try {
+      if (!driver || this.config.printingEnabled !== true || driver.config.developerModeConfirmed !== true) {
+        throw Object.assign(new Error('Enable the paired local printer before starting its uploaded file.'), { code: 'FDM_START_BLOCKED' });
+      }
+      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(command.runId)
+        || saved.runId !== command.runId || saved.printerId !== command.printerId
+        || !command.fileName || command.fileName !== saved.fileName || !/^[a-f0-9]{64}$/i.test(saved.sha256 || '')) {
+        throw Object.assign(new Error('The uploaded file receipt does not match this print request.'), { code: 'FDM_SOURCE_CHANGED' });
+      }
+      const owner = this.controller?.getOwnership({ printerId: driver.config.serial });
+      if (!owner || owner.appId !== this.appId || owner.commandId !== command.id || owner.runId !== command.runId || owner.phase !== 'uploaded') {
+        throw Object.assign(new Error('This request no longer owns the uploaded file on this printer.'), { code: 'FDM_CONTROLLER_NOT_OWNER' });
+      }
+      const owned = (await this.cloud.request(`${this.endpoint(command)}?workerId=${encodeURIComponent(this.workerId)}`)).command;
+      if (owned.canStart === false || !(owned.startUploaded === true || owned.recipe?.startUploaded === true)
+        || owned.fileName !== command.fileName || owned.recipe?.dispatchMode !== 'lan_start') {
+        throw Object.assign(new Error(owned.blockReason || 'The uploaded-file start request changed.'), { code: 'FDM_START_BLOCKED' });
+      }
+      driver.assertReady(await this.report(command.printerId, driver), owned);
+      const directory = path.join(this.config.stateDir, command.runId);
+      const sourcePath = path.join(directory, 'source.3mf'), preparedPath = path.join(directory, 'prepared.gcode.3mf');
+      const hash = async file => {
+        const stat = fs.lstatSync(file);
+        if (!stat.isFile() || stat.isSymbolicLink()) throw Object.assign(new Error('A saved print file changed.'), { code: 'FDM_SOURCE_CHANGED' });
+        const value = crypto.createHash('sha256');
+        for await (const chunk of fs.createReadStream(file)) value.update(chunk);
+        return value.digest('hex');
+      };
+      const sourceSha256 = await hash(sourcePath);
+      if (sourceSha256 !== owned.recipe.sourceSha256?.toLowerCase() || await hash(preparedPath) !== saved.sha256.toLowerCase()) {
+        throw Object.assign(new Error('The saved source or prepared file changed after upload.'), { code: 'FDM_SOURCE_CHANGED' });
+      }
+      const inspectionOptions = { plateIndex: owned.recipe.plateIndex,
+        pythonExecutable: this.config.slicer?.pythonExecutable || 'python3' };
+      const [source, prepared] = await Promise.all([this.inspect(sourcePath, inspectionOptions), this.inspect(preparedPath, inspectionOptions)]);
+      const definitions = getFdmFilamentDefinitions(source), declared = owned.recipe.filamentDefinitions;
+      if (!Array.isArray(declared) || definitions.length !== declared.length || definitions.some((actual, index) => {
+        const expected = declared[index];
+        return !expected || actual.filamentIndex !== expected.filamentIndex || actual.material !== expected.material
+          || actual.used !== expected.used || (actual.colourHex || null) !== (expected.colourHex || null)
+          || (actual.extruder ?? null) !== (expected.extruder ?? null);
+      })) throw Object.assign(new Error('The uploaded source filament definitions changed.'), { code: 'FDM_SOURCE_CHANGED' });
+      const preparedDefinitions = getFdmFilamentDefinitions(prepared);
+      if (!prepared.hasGcode || preparedDefinitions.length !== definitions.length || preparedDefinitions.some(entry => entry.material !== 'PLA')) {
+        throw Object.assign(new Error('The saved uploaded file is not the expected sliced PLA plate.'), { code: 'FDM_SOURCE_CHANGED' });
+      }
+      await driver.verifyUploadedFile(preparedPath, command.fileName);
+      const payload = buildStartCommand({ printer: driver.config, recipe: owned.recipe, runId: command.runId,
+        platePath: prepared.platePath, remoteName: command.fileName, filamentCount: preparedDefinitions.length, sourceSha256 });
+      const latest = await this.report(command.printerId, driver);
+      const validation = await this.cloud.request(this.endpoint(command, '/validate'), { workerId: this.workerId });
+      driver.assertReady(latest, validation.command);
+      if (this.config.printingEnabled !== true || driver.config.developerModeConfirmed !== true) {
+        throw Object.assign(new Error('Local printing was disabled before the uploaded-file start.'), { code: 'FDM_START_BLOCKED' });
+      }
+      this.controller.markStartIntent(owner);
+      this.journal.record(command, 'start_intent', { fileName: command.fileName });
+      issued = true;
+      await driver.start(payload);
+      this.journal.record(command, 'sent'); await this.result(command, 'sent');
+      const after = await this.report(command.printerId, driver);
+      if (after.jobKey === command.runId && ['printing', 'paused', 'finished', 'failed'].includes(after.state)) this.journal.record(command, 'observed');
+      else { this.journal.record(command, 'unknown'); await this.result(command, 'unknown', 'The printer has not confirmed this start. Check it before continuing.'); }
+    } catch (error) {
+      const state = issued ? 'unknown' : 'failed';
+      const message = issued ? 'Print start could not be confirmed. Check the printer; this command will not be resent.'
+        : /^FDM_[A-Z_]+$/.test(error.code || '') ? String(error.message).slice(0, 500)
+          : 'The saved uploaded file could not be verified. No start was sent.';
+      this.journal.record(command, state, { error: message });
+      try { await this.result(command, state, message); } catch (_) {}
+      this.log(`${command.printerId}: ${message}`); this.lastError = { printerId: command.printerId, message: error.message };
     }
   }
   async tick() {

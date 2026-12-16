@@ -133,6 +133,11 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
       db.exec(`ALTER TABLE fdm_runs ADD COLUMN ${name} ${type}`);
     }
   }
+  db.exec(`CREATE TABLE IF NOT EXISTS fdm_start_requests (
+    shop TEXT NOT NULL, idempotencyKey TEXT NOT NULL, printerId TEXT NOT NULL,
+    runId TEXT NOT NULL, cycleId TEXT NOT NULL, resultJson TEXT NOT NULL, createdAt TEXT NOT NULL,
+    PRIMARY KEY(shop,idempotencyKey), UNIQUE(shop,runId)
+  )`);
   const time = () => new Date(now()).toISOString();
   const clock = () => new Date(now()).getTime();
   const normalizeShop = shop => required(shop, 'shop');
@@ -159,7 +164,8 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
     jobKey: runRow(row.shop, row.runId)?.jobKey, clearanceJobKey: runRow(row.shop, row.runId)?.clearanceJobKey,
     recipe: decode(runRow(row.shop, row.runId)?.recipeJson),
     dispatchMode: decode(runRow(row.shop, row.runId)?.recipeJson)?.dispatchMode || 'lan_start',
-    fileName: runRow(row.shop, row.runId)?.uploadedFileName || null } : null;
+    fileName: runRow(row.shop, row.runId)?.uploadedFileName || null,
+    startUploaded: decode(runRow(row.shop, row.runId)?.recipeJson)?.startUploaded === true } : null;
   function fresh(status) {
     const age = clock() - Date.parse(status?.observedAt);
     return Number.isFinite(age) && age >= -5000 && age <= telemetryMaxAgeMs && status.state !== 'offline';
@@ -273,6 +279,85 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
   function uploadCompatible(recipe, printer) {
     return recipe.compatibleModels.includes(printer.model) && recipe.nozzleMm === printer.nozzleMm
       && recipe.material === printer.material && Boolean(recipe.enabled && recipe.processProfile && recipe.filamentProfile);
+  }
+  function automaticStartBlock(printer, heldRun = null) {
+    const status = decode(printer.statusJson);
+    if (!heldRun) return status.dispatchEnabled !== true
+      ? 'Automatic printing is disabled on the workshop Mac.' : printerBlock(printer);
+    if (!printer.enabled || bridgeRow(printer.shop, printer.bridgeId)?.revokedAt) return 'This printer is disabled or its bridge connection was revoked.';
+    if (!fresh(status)) return 'Waiting for fresh printer status.';
+    const controllerError = controllerBlock(status); if (controllerError) return controllerError;
+    if (status.dispatchEnabled !== true) return 'Automatic printing is disabled on the workshop Mac.';
+    if (!['idle', 'finished', 'failed'].includes(status.state)) return 'Printer is busy.';
+    if ((status.jobKey || null) !== heldRun.clearanceJobKey) return 'Another job has used this printer since the file was sent. Check the printer before continuing.';
+    if (!positive(status.nozzleMm) || Math.abs(status.nozzleMm - printer.nozzleMm) > 1e-6
+      || status.material !== printer.material) return 'The fitted nozzle or loaded material does not match this printer configuration.';
+    return null;
+  }
+  function startFilamentOptions(recipe, variant, status) {
+    const definitions = recipe.inspection?.filamentDefinitions || recipe.filamentDefinitions;
+    if (!Array.isArray(definitions) || !definitions.length) return { recipeId: recipe.id,
+      ...(variant ? { variantKey: variant.key } : {}), requiresInspection: true, requiresMapping: false, requiredFilaments: [] };
+    const used = definitions.filter(definition => definition.used !== false);
+    const required = used.length ? used : definitions;
+    const single = required.length === 1 && required[0].used === true && definitions.every(definition => typeof definition.used === 'boolean');
+    const feeds = availableFeeds(status, clock()).filter(feed => feed.verified && feed.material === recipe.material);
+    const requiredFilaments = required.map(definition => {
+      const desiredName = single ? variant?.variantTitle || recipe.colour || '' : '';
+      const desiredHex = desiredName ? null : single ? recipe.colourHex || definition.colourHex : definition.colourHex;
+      const suggestions = suggestSlots({ name: desiredName, colourHex: desiredHex }, feeds).suggestedSlots;
+      return { filamentIndex: definition.filamentIndex,
+        label: single ? variant?.variantTitle || recipe.colour || (definition.colourHex === '#000000' ? 'Black' : definition.colourHex) || 'Print filament'
+          : `File filament ${definition.filamentIndex}${definition.colourHex ? ` · ${definition.colourHex}` : ''}`,
+        ...(suggestions.length === 1 ? { automaticSlot: suggestions[0] } : {}), choices: feeds.map(feed => ({
+          amsId: feed.amsId, slotId: feed.slotId, slotLabel: feed.slotLabel, name: feed.name,
+          material: feed.material, colourHex: feed.colourHex })) };
+    });
+    return { recipeId: recipe.id, ...(variant ? { variantKey: variant.key } : {}),
+      mode: single ? 'single_colour' : 'multi_colour', requiresInspection: false,
+      requiresMapping: !single || requiredFilaments.some(entry => !entry.automaticSlot), requiredFilaments,
+      ...(feeds.length ? {} : { blockReason: 'Load PLA in the required AMS slots and wait for fresh filament information.' }) };
+  }
+  function withStartRouting(recipe, variant, status, routing, printerModel) {
+    const definitions = recipe.inspection?.filamentDefinitions || recipe.filamentDefinitions;
+    if (!definitions?.length || !recipe.inspection?.sourceSha256 && !recipe.sourceSha256) {
+      throw Object.assign(error('Read this recipe’s source file before starting it.', 'FDM_INSPECTION_REQUIRED'), {
+        recipeId: recipe.id, recipeRevision: recipe.revision,
+      });
+    }
+    const options = startFilamentOptions(recipe, variant, status);
+    const supplied = routing != null;
+    if (supplied && (!Array.isArray(routing) || routing.length !== options.requiredFilaments.length
+      || new Set(routing.map(entry => entry?.filamentIndex)).size !== routing.length)) {
+      throw error('Choose one AMS slot for each required file filament.', 'FDM_MAPPING_REQUIRED', 400);
+    }
+    if (!supplied && options.requiresMapping) throw error('Choose the filament slots for this print.', 'FDM_MAPPING_REQUIRED', 400);
+    const selected = new Map();
+    for (const required of options.requiredFilaments) {
+      const slot = supplied ? routing.find(entry => entry?.filamentIndex === required.filamentIndex) : required.automaticSlot;
+      const feed = required.choices.find(entry => entry.amsId === slot?.amsId && entry.slotId === slot?.slotId);
+      if (!feed) throw error('A selected filament slot is empty, stale or has changed. Refresh its reported filament information.', 'FDM_FILAMENT_CHANGED');
+      selected.set(required.filamentIndex, { filamentIndex: required.filamentIndex, amsId: feed.amsId,
+        slotId: feed.slotId, material: feed.material, colourHex: feed.colourHex });
+    }
+    const first = selected.values().next().value;
+    const filamentRouting = definitions.map(definition => selected.get(definition.filamentIndex)
+      || { ...first, filamentIndex: definition.filamentIndex });
+    const result = { ...recipe, dispatchMode: 'lan_start', routingSource: supplied ? 'operator' : 'reported',
+      mode: options.mode, sourceSha256: recipe.inspection?.sourceSha256 || recipe.sourceSha256,
+      filamentDefinitions: definitions, filamentRouting,
+      filamentSlots: filamentRouting.map(({ amsId, slotId }) => ({ amsId, slotId })),
+      ...(options.mode === 'single_colour' ? { colour: options.requiredFilaments[0].label, colourHex: first.colourHex } : {}) };
+    if (options.mode !== 'single_colour') delete result.colourHex;
+    if (printerModel === 'H2D') {
+      const extruders = recipe.extruderMapping || definitions.map(definition => definition.extruder);
+      if (!Array.isArray(extruders) || extruders.length !== definitions.length || extruders.some(id => ![0, 1].includes(id))) {
+        throw error('Save the H2D physical extruder mapping in this recipe.', 'FDM_MAPPING_REQUIRED', 400);
+      }
+      result.extruderMapping = extruders;
+    }
+    for (const field of ['inspection', 'reviewId', 'filamentSlotVerified', 'singleColourPlateConfirmed']) delete result[field];
+    return result;
   }
   function loadedColourMatches(recipe, status) {
     if (recipe.mode === 'single_colour' || recipe.mode === 'multi_colour') {
@@ -489,14 +574,36 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
     const sendReason = uploadBlock(printer) || (!targetInfo && !clearable ? 'No FDM request is waiting.' : targetInfo?.variantBlockReason)
       || (targetInfo && !sendRecipes.length ? 'Set up a prepared 3MF recipe with a plate quantity that fits this request.' : null);
     const sendVariants = targetInfo?.variantChoices.filter(variant => variant.remaining > 0) || [];
+    const feedSnapshot = filamentFeeds.filter(feed => feed.verified).map(feed => [feed.amsId, feed.slotId, feed.material, feed.colourHex])
+      .sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const startFingerprint = crypto.createHash('sha256').update(encode({ selection: sendFingerprint, feeds: feedSnapshot })).digest('hex');
+    const startReason = automaticStartBlock(printer) || (!targetInfo && !clearable ? 'No FDM request is waiting.' : targetInfo?.variantBlockReason)
+      || (targetInfo && !sendRecipes.length ? 'Set up a prepared 3MF recipe with a plate quantity that fits this request.' : null);
+    const startOptions = sendRecipes.flatMap(recipe => sendVariants.length
+      ? sendVariants.filter(variant => variant.remaining >= recipe.quantityPerPlate).map(variant => startFilamentOptions(recipe, variant, status))
+      : [startFilamentOptions(recipe, null, status)]);
+    let startUploaded = null;
+    if (currentRun?.state === 'awaiting_start' && currentRun.uploadedFileName) {
+      const heldRecipe = decode(currentRun.recipeJson);
+      const heldReason = automaticStartBlock(printer, currentRun);
+      startUploaded = { runId: currentRun.id, fileName: currentRun.uploadedFileName,
+        canStart: !heldReason, blockReason: heldReason,
+        fingerprint: crypto.createHash('sha256').update(encode({ printerId: printer.id, cycleId: printer.cycleId,
+          runId: currentRun.id, fileName: currentRun.uploadedFileName, recipe: heldRecipe, feeds: feedSnapshot })).digest('hex'),
+        filamentOptions: [startFilamentOptions(heldRecipe, heldRecipe.selectedVariant, status)] };
+    }
     return { printerId: printer.id, cycleId: printer.cycleId, fingerprint, target: targetInfo, recipes,
       activeRun: readRun(currentRun), canClearOnly: Boolean(currentRun && ['finished', 'failed'].includes(currentRun.state)),
       sendNext: { canSend: !sendReason, blockReason: sendReason, fingerprint: sendFingerprint, recipes: sendRecipes, variantChoices: sendVariants,
         requiresRecipeChoice: sendRecipes.length > 1, requiresVariantChoice: sendVariants.length > 1 },
+      startNext: { canStart: !startReason, blockReason: startReason, fingerprint: startFingerprint,
+        recipes: sendRecipes, variantChoices: sendVariants, filamentOptions: startOptions,
+        requiresRecipeChoice: sendRecipes.length > 1, requiresVariantChoice: sendVariants.length > 1 }, startUploaded,
       colours: [...colours.values()], filamentFeeds, colourMatch, printerBlockReason: printerBlock(printer) };
   }
   function uploadCandidate(shop, printer, selection = {}) {
-    const preview = nextReview(shop, printer), target = preview.target, options = preview.sendNext;
+    const preview = nextReview(shop, printer), target = preview.target,
+      options = selection.startAutomatically ? preview.startNext : preview.sendNext;
     if (!target) return null;
     if (target.variantBlockReason) throw error(target.variantBlockReason, 'FDM_SEND_VARIANT');
     if (selection.expectedFingerprint && options.fingerprint !== selection.expectedFingerprint) {
@@ -518,7 +625,9 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
         sourcesSignature: sourceSignature(target.requestSources) }, ...(variant ? { selectedVariant: { ...variant, sku: target.sku } } : {}) };
     for (const field of ['colour', 'colourHex', 'mode', 'filamentSlots', 'filamentRouting', 'extruderMapping',
       'filamentSlotVerified', 'singleColourPlateConfirmed', 'inspection', 'reviewId']) delete selected[field];
-    return { recipe: selected, allocations: [{ queueItemId: target.queueItemId, componentKey: target.componentKey,
+    return { recipe: selection.startAutomatically ? withStartRouting({ ...recipe, ...selected }, variant,
+      decode(printer.statusJson), selection.filamentRouting, printer.model) : selected,
+      allocations: [{ queueItemId: target.queueItemId, componentKey: target.componentKey,
       sku: target.sku, quantity: recipe.quantityPerPlate }] };
   }
   function reviewedCandidate(shop, printer, reviewId, cycle) {
@@ -573,7 +682,7 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
   }
   function allocationBlock(run) {
     const recipe = decode(run.recipeJson), reviewed = recipe?.reviewedRequest;
-    const snapshotRequired = recipe?.reviewId || recipe?.dispatchMode === 'printer_screen';
+    const snapshotRequired = recipe?.reviewId || recipe?.reviewedRequest || recipe?.dispatchMode === 'printer_screen';
     const sources = snapshotRequired ? getPrintRequestSources?.({ shop: run.shop }) || {} : null;
     if (snapshotRequired && !reviewed) return 'This request has no valid source snapshot. Refresh the next job before sending it.';
     for (const allocation of allocations(run.shop, run.id)) {
@@ -952,10 +1061,10 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
           if (['printing', 'paused', 'finished', 'failed'].includes(normalized.state)) {
             const state = normalized.state === 'printing' ? 'running' : normalized.state;
             const terminal = state === 'finished' || state === 'failed';
-            db.prepare('UPDATE fdm_runs SET state = ?, startedAt = COALESCE(startedAt,?), finishedAt = ? WHERE shop = ? AND id = ?')
-              .run(state, timestamp, terminal ? timestamp : null, tenant, run.id);
-            db.prepare("UPDATE fdm_commands SET status = ?,updatedAt = ? WHERE shop = ? AND runId = ? AND status != 'finished'")
-              .run(terminal ? state : 'running', timestamp, tenant, run.id);
+            db.prepare("UPDATE fdm_runs SET state = ?, startedAt = COALESCE(startedAt,?), finishedAt = ?, error = CASE WHEN ? = 'failed' THEN error ELSE NULL END WHERE shop = ? AND id = ?")
+              .run(state, timestamp, terminal ? timestamp : null, state, tenant, run.id);
+            db.prepare("UPDATE fdm_commands SET status = ?,updatedAt = ?,error = CASE WHEN ? = 'failed' THEN error ELSE NULL END WHERE shop = ? AND runId = ? AND status != 'finished'")
+              .run(terminal ? state : 'running', timestamp, state, tenant, run.id);
             if (terminal) cycleId = createId();
           }
         } else if (controlsPrinter && run && !TERMINAL_RUNS.has(run.state) && (['printing', 'paused'].includes(normalized.state)
@@ -974,7 +1083,47 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
       }).immediate();
     },
     requestFdmSendNext(args) {
-      return api.requestFdmClearAndNext({ ...args, dispatchMode: 'printer_screen', reviewId: null, clearOnly: false });
+      return api.requestFdmClearAndNext({ ...args, dispatchMode: args.startAutomatically === true ? 'auto_start' : 'printer_screen', reviewId: null, clearOnly: false });
+    },
+    requestFdmStartUploaded({ shop, printerId, runId, expectedCycle, idempotencyKey, expectedFingerprint, filamentRouting, userId }) {
+      const tenant = normalizeShop(shop), id = required(printerId, 'printer ID'), key = required(runId, 'run ID');
+      const cycle = required(expectedCycle, 'printer cycle'), requestKey = required(idempotencyKey, 'request ID');
+      return db.transaction(() => {
+        const prior = db.prepare('SELECT * FROM fdm_start_requests WHERE shop=? AND idempotencyKey=?').get(tenant, requestKey)
+          || db.prepare('SELECT * FROM fdm_start_requests WHERE shop=? AND runId=?').get(tenant, key);
+        if (prior) {
+          if (prior.printerId !== id || prior.runId !== key || prior.cycleId !== cycle) throw error('This start request belongs to another printer run.');
+          return { ...decode(prior.resultJson), replayed: true };
+        }
+        const printer = printerRow(tenant, id), run = runRow(tenant, key);
+        if (!printer || !run || run.printerId !== id || activeRun(tenant, id)?.id !== key) throw error('Uploaded printer job not found.', 'FDM_NOT_FOUND', 404);
+        if (printer.cycleId !== cycle || run.state !== 'awaiting_start' || !run.uploadedFileName) throw error('This uploaded job changed. Refresh before starting it.', 'FDM_SEND_STALE');
+        const preview = nextReview(tenant, printer).startUploaded;
+        if (!expectedFingerprint || preview?.fingerprint !== expectedFingerprint) throw error('The job or reported filament changed. Refresh before starting it.', 'FDM_SEND_STALE');
+        if (!preview.canStart) throw error(preview.blockReason, 'FDM_PRINTER_UNAVAILABLE');
+        const allocationError = allocationBlock(run); if (allocationError) throw error(allocationError, 'FDM_START_BLOCKED');
+        const original = decode(run.recipeJson), at = time();
+        const recipe = { ...withStartRouting(original, original.selectedVariant, decode(printer.statusJson), filamentRouting, printer.model),
+          startUploaded: true, startRequestedBy: text(userId), startRequestedAt: at };
+        db.prepare("UPDATE fdm_runs SET recipeJson=?,state='queued',error=NULL WHERE shop=? AND id=?").run(encode(recipe), tenant, key);
+        db.prepare("UPDATE fdm_commands SET status='pending',createdAt=?,claimedAt=NULL,updatedAt=?,error=NULL WHERE shop=? AND runId=?")
+          .run(at, at, tenant, key);
+        const command = readCommand(db.prepare('SELECT * FROM fdm_commands WHERE shop=? AND runId=?').get(tenant, key));
+        const result = { requestId: createId(), dispatchMode: 'lan_start', run: readRun(runRow(tenant, key)), command,
+          printer: readPrinter(printerRow(tenant, id)), replayed: false, message: 'Starting the uploaded job. Waiting for the printer to confirm printing.' };
+        db.prepare('INSERT INTO fdm_start_requests(shop,idempotencyKey,printerId,runId,cycleId,resultJson,createdAt) VALUES(?,?,?,?,?,?,?)')
+          .run(tenant, requestKey, id, key, cycle, encode(result), at);
+        return result;
+      }).immediate();
+    },
+    getFdmStartUploadedReceipt({ shop, printerId, runId, expectedCycle, idempotencyKey }) {
+      const tenant = normalizeShop(shop), id = required(printerId, 'printer ID'), key = required(runId, 'run ID');
+      const cycle = required(expectedCycle, 'printer cycle'), requestKey = required(idempotencyKey, 'request ID');
+      const prior = db.prepare('SELECT * FROM fdm_start_requests WHERE shop=? AND idempotencyKey=?').get(tenant, requestKey)
+        || db.prepare('SELECT * FROM fdm_start_requests WHERE shop=? AND runId=?').get(tenant, key);
+      if (!prior) return null;
+      if (prior.printerId !== id || prior.runId !== key || prior.cycleId !== cycle) throw error('This start request belongs to another printer run.');
+      return { ...decode(prior.resultJson), replayed: true };
     },
     getFdmClearanceReceipt({ shop, printerId, expectedCycle, idempotencyKey }) {
       const tenant = normalizeShop(shop), id = required(printerId, 'printer ID'), cycle = required(expectedCycle, 'bed-clearance cycle');
@@ -985,10 +1134,11 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
       return record ? { ...decode(record.resultJson), replayed: true } : null;
     },
     requestFdmClearAndNext({ shop, printerId, expectedCycle, idempotencyKey, userId, goodQuantity, reviewId, bedClear, clearOnly = false,
-      dispatchMode, recipeId, variantKey, expectedFingerprint, expectedUploadFingerprint }) {
+      dispatchMode, recipeId, variantKey, expectedFingerprint, expectedUploadFingerprint, filamentRouting }) {
       const tenant = normalizeShop(shop), id = required(printerId, 'printer ID'), requestKey = required(idempotencyKey, 'request ID');
       const cycle = required(expectedCycle, 'bed-clearance cycle');
       const uploadOnly = dispatchMode === 'printer_screen';
+      const automatic = dispatchMode === 'auto_start', compact = uploadOnly || automatic;
       return db.transaction(() => {
         const previous = db.prepare('SELECT * FROM fdm_clearance_requests WHERE shop = ? AND idempotencyKey = ?').get(tenant, requestKey);
         if (previous) {
@@ -1000,13 +1150,13 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
         const printer = printerRow(tenant, id);
         if (!printer) throw error('Printer not found.', 'FDM_NOT_FOUND', 404);
         if (printer.cycleId !== cycle) throw error('The printer bed cycle changed. Refresh before confirming it is clear.', 'FDM_STALE_CYCLE');
-        const blockReason = uploadOnly ? uploadBlock(printer) : printerBlock(printer);
+        const blockReason = uploadOnly ? uploadBlock(printer) : automatic ? automaticStartBlock(printer) : printerBlock(printer);
         if (blockReason) throw error(blockReason, 'FDM_PRINTER_UNAVAILABLE');
         const timestamp = time(), current = activeRun(tenant, id);
         let reviewed = null;
-        if (uploadOnly) {
+        if (compact) {
           const snapshot = nextReview(tenant, printer);
-          if (expectedFingerprint && snapshot.sendNext.fingerprint !== expectedFingerprint) {
+          if (expectedFingerprint && (automatic ? snapshot.startNext : snapshot.sendNext).fingerprint !== expectedFingerprint) {
             throw error('The next request changed. Refresh before sending its file.', 'FDM_SEND_STALE');
           }
         } else if (clearOnly === true) {
@@ -1036,7 +1186,7 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
             .run(timestamp, count, remaining, stockId, tenant, current.id);
           finishCardProgress(tenant, assigned.map(entry => entry.queueItemId), timestamp);
         }
-        const proposed = uploadOnly ? uploadCandidate(tenant, printer, { recipeId, variantKey,
+        const proposed = compact ? uploadCandidate(tenant, printer, { recipeId, variantKey, startAutomatically: automatic, filamentRouting,
           expectedFingerprint: expectedUploadFingerprint || (current?.state === 'failed' ? undefined : expectedFingerprint) })
           : clearOnly === true ? null : reviewed || candidates(tenant, printer);
         let run = null, command = null;
@@ -1060,10 +1210,11 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
         // another operator action, never an automatic start from an old click.
         if (!proposed) db.prepare('UPDATE fdm_printers SET cycleId = ?,updatedAt = ? WHERE shop = ? AND id = ?').run(createId(), timestamp, tenant, id);
         const result = { requestId: createId(), cycleId: cycle, run, command,
-          ...(uploadOnly ? { dispatchMode: 'printer_screen' } : {}),
+          ...(compact ? { dispatchMode: uploadOnly ? 'printer_screen' : 'lan_start' } : {}),
           ...(clearOnly === true ? { clearedOnly: true } : {}),
           printer: readPrinter(printerRow(tenant, id)), replayed: false,
-          message: uploadOnly ? proposed ? 'File queued for sending. Choose the filament and start it on the printer screen.'
+          message: automatic ? proposed ? 'Job queued. The workshop Mac will send the file and start printing.' : 'Previous plate cleared. No next prepared job is waiting.'
+            : uploadOnly ? proposed ? 'File queued for sending. Choose the filament and start it on the printer screen.'
             : 'Previous plate cleared. No next prepared file is waiting.'
             : proposed ? 'Bed clearance confirmed. One compatible print has been queued.' : 'Bed clearance confirmed. No compatible full plate is waiting.' };
         db.prepare('INSERT INTO fdm_clearance_requests (shop,id,printerId,cycleId,idempotencyKey,resultJson,createdAt) VALUES (?,?,?,?,?,?,?)')

@@ -89,6 +89,16 @@ test('an uploaded file stays reserved until its own explicit cleared proof and f
   assert.equal(f.controller.acquire(development).acquired, true);
 });
 
+test('an explicitly requested start can promote its own uploaded lease exactly once', t => {
+  const f = fixture(t), lease = f.controller.acquire(production);
+  f.controller.markUploadIntent(lease); f.controller.markUploaded(lease);
+  assert.throws(() => f.controller.markStartIntent({ ...lease, appId: 'other' }), { code: 'FDM_CONTROLLER_NOT_OWNER' });
+  assert.equal(f.controller.markStartIntent(lease).phase, 'start_intent');
+  assert.equal(createPrinterController(f.options).getOwnership(production).phase, 'start_intent');
+  assert.throws(() => f.controller.markStartIntent(lease), { code: 'FDM_CONTROLLER_START_RECORDED' });
+  assert.throws(() => f.controller.markUploaded(lease), { code: 'FDM_CONTROLLER_INVALID' });
+});
+
 test('a preparation failure can release only its exact lease and permits the other app to acquire afterwards', t => {
   const f = fixture(t), lease = f.controller.acquire(production);
   assert.throws(() => f.controller.releaseBeforeStart({ ...lease, appId: development.appId }), { code: 'FDM_CONTROLLER_NOT_OWNER' });
