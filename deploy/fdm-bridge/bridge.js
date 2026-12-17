@@ -5,7 +5,7 @@ const crypto = require('node:crypto');
 const { pipeline } = require('node:stream/promises');
 const { Readable, Transform } = require('node:stream');
 const { BambuLanPrinter, buildStartCommand, printerFileName } = require('./bambuLan');
-const { prepareFdmFile, inspectFdmArchive, getFdmFilamentDefinitions } = require('../../backend/fdmSlicer');
+const { prepareFdmFile, inspectFdmArchive, getFdmFilamentDefinitions, isFdmFilamentUsageCompatible } = require('../../backend/fdmSlicer');
 const { resolveConnections } = require('./connections');
 const { createPrinterController } = require('./controller');
 
@@ -429,7 +429,7 @@ class FdmBridge {
       if (!Array.isArray(declared) || definitions.length !== declared.length || definitions.some((actual, index) => {
         const expected = declared[index];
         return !expected || actual.filamentIndex !== expected.filamentIndex || actual.material !== expected.material
-          || actual.used !== expected.used || (actual.colourHex || null) !== (expected.colourHex || null)
+          || !isFdmFilamentUsageCompatible(expected.used, actual.used) || (actual.colourHex || null) !== (expected.colourHex || null)
           || (actual.extruder ?? null) !== (expected.extruder ?? null);
       })) throw Object.assign(new Error('The uploaded source filament definitions changed.'), { code: 'FDM_SOURCE_CHANGED' });
       const preparedDefinitions = getFdmFilamentDefinitions(prepared);

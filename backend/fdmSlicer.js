@@ -6,7 +6,8 @@ const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { layoutOrientedFdmPlate } = require('./fdmPlateLayout');
 
-const VERSION = 2;
+const VERSION = 3;
+const FDM_FILAMENT_USAGE_VERSION = 2;
 const DEFAULT_FDM_POLICY = Object.freeze({ normalPartSpacingMm: 1, partSpacingMultiplier: 1.25,
   process: Object.freeze({ layer_height: 0.2, wall_loops: 4, enable_support: true, support_on_build_plate_only: true,
     support_critical_regions_only: true, support_threshold_angle: 45 }),
@@ -134,7 +135,7 @@ def inspect_file(c):
   if n.endswith('.rels'):
    rel=xml(names[n].filename)
    if any(v.attrib.get('TargetMode','').lower()=='external' for v in rel.iter()): raise ValueError('External archive relationships are not supported')
- project={}; b=read('Metadata/project_settings.config',4*1024*1024)
+ project={}; raw={}; b=read('Metadata/project_settings.config',4*1024*1024)
  if b:
   raw=json.loads(b.decode('utf-8-sig'))
   for key in ('printer_model','printer_settings_id','nozzle_diameter','filament_type','filament_settings_id','filament_colour'):
@@ -171,6 +172,9 @@ def inspect_file(c):
     for f in v.iter():
      if local(f.tag)=='filament' and f.attrib.get('type'): slice_materials.append({'id':f.attrib.get('id'), 'type':f.attrib['type'],'color':f.attrib.get('color')})
  models={}; vertex_count=0; expanded_vertices=0; current_bounds=None; filament_assignments=[]
+ usage_instances=[]; current_usage_meshes=[]; usage_uncertain=False
+ def material_attrs(el):
+  return any(local(k) in ('pid','pindex','p1','p2','p3') or any(word in local(k).lower() for word in ('paint','filament','extruder','mmu_')) for k in el.attrib)
  if model_config is not None:
   for ob in model_config:
    if local(ob.tag)!='object': continue
@@ -206,16 +210,20 @@ def inspect_file(c):
   return a
  def apply(v,t): return (v[0]*t[0]+v[1]*t[3]+v[2]*t[6]+t[9],v[0]*t[1]+v[1]*t[4]+v[2]*t[7]+t[10],v[0]*t[2]+v[1]*t[5]+v[2]*t[8]+t[11])
  def geom(n,oid,chain,visiting):
-  nonlocal expanded_vertices,current_bounds,current_meshes,current_linears
+  nonlocal expanded_vertices,current_bounds,current_meshes,current_linears,current_usage_meshes,usage_uncertain
   key=(n,oid)
   if key in visiting or len(visiting)>64: raise ValueError('Cyclic model components')
   _,obs=get_model(n); ob=obs.get(oid)
   if ob is None: raise ValueError('Missing component geometry')
+  if material_attrs(ob): usage_uncertain=True
   result=[]
   for mesh in children(ob,'mesh'):
+   current_usage_meshes.append({'id':oid,'model':n,'type':ob.attrib.get('type','model')})
+   if material_attrs(mesh): usage_uncertain=True
    h=hashlib.sha256(); verts=[]
    for vs in children(mesh,'vertices'):
     for v in children(vs,'vertex'):
+     if material_attrs(v): usage_uncertain=True
      expanded_vertices+=1
      if expanded_vertices>lim['maxExpandedVertices']: raise ValueError('Expanded component geometry limit exceeded')
      p=tuple(float(v.attrib[a]) for a in ('x','y','z'))
@@ -229,6 +237,7 @@ def inspect_file(c):
    triangle_count=0; topology=hashlib.sha256(); painted=[]
    for ts in children(mesh,'triangles'):
     for tr in children(ts,'triangle'):
+     if material_attrs(tr): usage_uncertain=True
      ids=[int(tr.attrib[k]) for k in ('v1','v2','v3')]
      if any(i<0 or i>=len(verts) for i in ids): raise ValueError('Invalid mesh triangle')
      encoded=json.dumps(ids,separators=(',',':')).encode(); h.update(encoded); topology.update(encoded); triangle_count+=1
@@ -249,6 +258,7 @@ def inspect_file(c):
    result.append(h.hexdigest())
   for cs in children(ob,'components'):
    for co in children(cs,'component'):
+    if material_attrs(co): usage_uncertain=True
     target=n
     for k,v in co.attrib.items():
      if local(k)=='path':
@@ -266,13 +276,79 @@ def inspect_file(c):
    if chosen is not None and pair not in chosen: continue
    found.add(pair)
    if item.attrib.get('printable','1')=='0': continue
-   current_bounds=None; current_meshes=[]; current_linears=[]
+   if material_attrs(item): usage_uncertain=True
+   current_bounds=None; current_meshes=[]; current_linears=[]; current_usage_meshes=[]
    poses.append(geom('3D/3dmodel.model',oid,[transform(item.attrib.get('transform'))],set()))
+   usage_instances.append((oid,current_usage_meshes))
    bounds.append(current_bounds)
    pose_linears.append(sorted(current_linears))
    if audit: audit_instances.append({'linear':transform(item.attrib.get('transform'))[:9],'meshes':current_meshes})
  if root is not None and chosen is not None and found!=chosen: raise ValueError('Plate instances do not match model geometry')
  if not poses and not info: raise ValueError('Selected plate contains no printable geometry')
+ def infer_unsliced_usage():
+  # Infer only an explicit, ordinary Bambu object assignment. A palette is
+  # never evidence of use, and unsupported material mechanisms stay unknown.
+  if info or chosen is None or plate is None or not usage_instances or usage_uncertain: return None
+  count=max([len(raw[k]) if isinstance(raw.get(k),list) else 1 if raw.get(k) is not None else 0 for k in ('filament_type','filament_colour','filament_settings_id')])
+  if count<1 or count>16: return None
+  selectors=('wall_filament','sparse_infill_filament','solid_infill_filament','support_filament','support_interface_filament')
+  if any(str(raw.get(k,''))!='0' for k in selectors): return None
+  for k in ('support_material_extruder','support_material_interface_extruder'):
+   if k in raw and str(raw[k])!='0': return None
+  if raw.get('colorprint_heights') or raw.get('template_custom_gcode'): return None
+  if any('custom_gcode' in n or 'layer_config' in n for n in names): return None
+  sequence=read('Metadata/filament_sequence.json',4*1024*1024)
+  if sequence is not None:
+   try: seq=json.loads(sequence.decode('utf-8-sig')).get('plate_'+str(selected))
+   except Exception: return None
+   if not isinstance(seq,dict) or any(seq.values()): return None
+  def routing_key(k): return any(word in k.lower() for word in ('filament','extruder','material','paint'))
+  # Bambu can save the unused palette's physical nozzle map on the plate.
+  # These explicit default maps do not assign any object to those filaments.
+  palette_maps={}; map_nodes=set()
+  for el in plate:
+   if local(el.tag) not in ('metadata','header_item'): continue
+   k=el.attrib.get('key',el.attrib.get('name',''))
+   if k not in ('filament_map_mode','filament_maps','filament_volume_maps'): continue
+   if k in palette_maps: return None
+   palette_maps[k]=el.attrib.get('value',el.text or ''); map_nodes.add(el)
+  if 'filament_map_mode' in palette_maps and palette_maps['filament_map_mode']!='Auto For Flush': return None
+  for k,default in (('filament_maps','1'),('filament_volume_maps','0')):
+   if k in palette_maps:
+    mapped=re.split(r'[;,\s]+',palette_maps[k].strip())
+    if len(mapped)!=count or any(v!=default for v in mapped): return None
+  for el in plate.iter():
+   if el not in map_nodes and local(el.tag) in ('metadata','header_item') and routing_key(el.attrib.get('key',el.attrib.get('name',''))): return None
+  configs={}
+  for el in model_config:
+   if local(el.tag)=='object': configs.setdefault(el.attrib.get('id'),[]).append(el)
+  used=set()
+  for oid,meshes in usage_instances:
+   candidates=configs.get(oid,[])
+   if len(candidates)!=1: return None
+   ob=candidates[0]
+   assignments=[el for el in ob if local(el.tag) in ('metadata','header_item') and el.attrib.get('key',el.attrib.get('name'))=='extruder']
+   if len(assignments)!=1: return None
+   setting=assignments[0]; value=setting.attrib.get('value',setting.text or '')
+   if not re.fullmatch(r'[1-9][0-9]*',str(value)) or int(value)>count: return None
+   for el in ob.iter():
+    if el is not setting and local(el.tag) in ('metadata','header_item') and routing_key(el.attrib.get('key',el.attrib.get('name',''))): return None
+   parts=children(ob,'part'); ids=[mesh['id'] for mesh in meshes]
+   if len(set(ids))!=len(ids): return None
+   mesh_by_id={mesh['id']:mesh for mesh in meshes}
+   if parts:
+    part_ids=[el.attrib.get('id') for el in parts]
+    if len(set(part_ids))!=len(part_ids) or set(part_ids)!=set(ids): return None
+    normal=0
+    for part in parts:
+     mesh=mesh_by_id[part.attrib.get('id')]
+     if part.attrib.get('subtype')=='normal_part' and mesh['type']=='model': normal+=1
+     elif part.attrib.get('subtype')!='support_blocker' or mesh['type']!='other': return None
+    if not normal: return None
+   elif len(meshes)!=1 or meshes[0]['id']!=oid or meshes[0]['type']!='model': return None
+   used.add(int(value))
+  return sorted(used) if used else None
+ unsliced_used=infer_unsliced_usage()
  pose_hash=hashlib.sha256(json.dumps(sorted(poses),separators=(',',':')).encode()).hexdigest() if poses else None
  linear_hash=hashlib.sha256(json.dumps(sorted(pose_linears),separators=(',',':')).encode()).hexdigest() if poses else None
  assignment_hash=hashlib.sha256(json.dumps(sorted(filament_assignments,key=lambda item:json.dumps(item,sort_keys=True)),sort_keys=True,separators=(',',':')).encode()).hexdigest() if filament_assignments else None
@@ -294,7 +370,7 @@ def inspect_file(c):
   for key in ('printer_model','nozzle_diameter','filament_type','filament_colour'):
    match=re.search(r'^;\s*'+key+r'\s*=\s*(.+)$',prefix.decode('utf-8','replace'),re.M)
    if match: headers[key]=match.group(1).strip()
- return {'platePath':gcode_path,'hasGcode':bool(info),'gcodeMd5':md5,'project':project,'slice':slice_data,
+ return {'platePath':gcode_path,'hasGcode':bool(info),'gcodeMd5':md5,'project':project,'slice':slice_data,'unslicedUsedFilamentIndices':unsliced_used,
   'sliceMaterials':slice_materials,'headers':headers,'poseFingerprint':pose_hash,'poseLinearFingerprint':linear_hash,'filamentAssignmentFingerprint':assignment_hash,'instanceCount':len(poses),'instanceBounds':bounds,
   '_audit':{'spool':spool,'instances':audit_instances}}
 def compare_audits(first,second):
@@ -596,7 +672,11 @@ function filamentMetadata(inspection) {
   const allFilamentsSingleColourPla = colours.length === filamentCount && Boolean(colours[0]) && colours.every(colour => colour === colours[0])
     && declaredMaterials.length === filamentCount && declaredMaterials.every(material => material === 'PLA');
   const allFilamentsBlackPla = allFilamentsSingleColourPla && colours[0] === '#000000';
-  return { filamentCount, usedFilamentIndices: provenIds ? [...new Set(ids)].sort((a, b) => a - b) : null,
+  const nativeIds = inspection.unslicedUsedFilamentIndices;
+  const provenNative = !inspection.hasGcode && Array.isArray(nativeIds) && nativeIds.length > 0
+    && nativeIds.every(id => Number.isSafeInteger(id) && id >= 1 && id <= filamentCount);
+  return { filamentCount, usedFilamentIndices: inspection.hasGcode && provenIds ? [...new Set(ids)].sort((a, b) => a - b)
+    : provenNative ? [...new Set(nativeIds)].sort((a, b) => a - b) : null,
     filamentColours: colours.length === filamentCount ? colours : null, allFilamentsSingleColourPla, allFilamentsBlackPla };
 }
 function getFdmFilamentDefinitions(inspection) {
@@ -613,6 +693,9 @@ function getFdmFilamentDefinitions(inspection) {
       ...(extruder != null ? { extruder } : {}) };
   });
 }
+function isFdmFilamentUsageCompatible(expectedUsed, actualUsed) {
+  return expectedUsed === actualUsed || expectedUsed === null && typeof actualUsed === 'boolean';
+}
 function validateFileRouting(recipe, inspection, inputSha256) {
   const printerScreen = recipe.dispatchMode === 'printer_screen';
   if (recipe.sourceSha256 != null && String(recipe.sourceSha256).toLowerCase() !== inputSha256) {
@@ -627,7 +710,7 @@ function validateFileRouting(recipe, inspection, inputSha256) {
   if (!Array.isArray(declared) || declared.length !== definitions.length || definitions.some((actual, index) => {
     const expected = declared[index];
     return !expected || expected.filamentIndex !== actual.filamentIndex || expected.material !== actual.material
-      || (expected.colourHex || null) !== actual.colourHex || expected.used !== actual.used
+      || (expected.colourHex || null) !== actual.colourHex || !isFdmFilamentUsageCompatible(expected.used, actual.used)
       || (expected.extruder ?? null) !== (actual.extruder ?? null);
   })) throw fail('The inspected file filament definitions changed. Review every file filament again.', 'FDM_SOURCE_CHANGED');
   if (definitions.some(entry => entry.material !== 'PLA')) throw fail('Every declared file filament must be verified PLA for this workflow.', 'FDM_MAPPING_REQUIRED');
@@ -640,7 +723,7 @@ function validateFileRouting(recipe, inspection, inputSha256) {
     throw fail('Map every declared file filament to an explicit feed.', 'FDM_MAPPING_REQUIRED');
   }
   if (recipe.mode === 'single_colour') {
-    if (!singleColourApproved(recipe, definitions) || slots.some(slot => slot.amsId !== slots[0].amsId || slot.slotId !== slots[0].slotId)) {
+    if (!singleColourApproved(recipe, declared) || slots.some(slot => slot.amsId !== slots[0].amsId || slot.slotId !== slots[0].slotId)) {
       throw fail('Confirm the whole plate uses one selected feed, or map each filament separately.', 'FDM_MAPPING_REQUIRED');
     }
     if (!(trustedFeedRouting(recipe) ? colourHex(recipe.colourHex) : selectedColour(recipe))) throw fail('Choose the verified whole-plate filament colour.', 'FDM_COLOUR_REQUIRED');
@@ -656,8 +739,12 @@ function validateFileRouting(recipe, inspection, inputSha256) {
 }
 function validatePreparedRouting(recipe, before, after) {
   const printerScreen = recipe.dispatchMode === 'printer_screen';
-  if (recipe.mode == null && !printerScreen) return;
   const original = getFdmFilamentDefinitions(before), prepared = getFdmFilamentDefinitions(after);
+  const knownUsage = original.every(entry => typeof entry.used === 'boolean') && original.some(entry => entry.used);
+  if (knownUsage && (prepared.length !== original.length || prepared.some((entry, index) => entry.used !== original[index].used))) {
+    throw fail('The sliced plate does not confirm the reviewed used filament IDs. Review its material assignments in Bambu Studio.', 'FDM_MAPPING_CHANGED');
+  }
+  if (recipe.mode == null && !printerScreen) return;
   if (prepared.length !== original.length || prepared.some(entry => entry.material !== 'PLA')) {
     throw fail('The slicer changed the declared file filament IDs or materials. Review the prepared file.', 'FDM_MAPPING_CHANGED');
   }
@@ -842,4 +929,5 @@ async function prepareFdmFile({ inputPath, outputPath, recipe = {}, printer = {}
 }
 
 module.exports = { buildSlicerArgs, prepareFdmFile, resolveSlicerProfiles, inspectFdmArchive, getFdmFilamentDefinitions,
-  compareFdmPoses, validateFdmPreparedArchive, DEFAULT_FDM_POLICY, WORKSHOP_PROFILES };
+  compareFdmPoses, validateFdmPreparedArchive, DEFAULT_FDM_POLICY, WORKSHOP_PROFILES,
+  FDM_FILAMENT_USAGE_VERSION, isFdmFilamentUsageCompatible };

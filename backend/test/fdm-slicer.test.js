@@ -5,7 +5,8 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
-const { buildSlicerArgs, resolveSlicerProfiles, inspectFdmArchive, getFdmFilamentDefinitions, prepareFdmFile } = require('../fdmSlicer');
+const { buildSlicerArgs, resolveSlicerProfiles, inspectFdmArchive, getFdmFilamentDefinitions, prepareFdmFile,
+  isFdmFilamentUsageCompatible, FDM_FILAMENT_USAGE_VERSION } = require('../fdmSlicer');
 
 const ZIP = String.raw`
 import sys,json,zipfile,stat
@@ -48,6 +49,14 @@ function projectSettings({ modelName = 'Bambu Lab H2S', nozzles = ['0.4'], mater
 function sliceInfo({ plateIndex = 1, modelName = 'H2S', nozzles = '0.4', materials = ['PLA'], extruders = [1] } = {}) {
   return `<config><plate><metadata key="index" value="${plateIndex}"/><metadata key="printer_model_id" value="${modelName}"/>
     <metadata key="nozzle_diameters" value="${nozzles}"/><metadata key="filament_maps" value="${extruders.join(',')}"/>${materials.map((type, i) => `<filament id="${i + 1}" type="${type}"/>`).join('')}</plate></config>`;
+}
+function explicitUsageProject(extra = {}) {
+  return JSON.stringify({ ...JSON.parse(projectSettings({ materials: ['PLA', 'PLA', 'PLA', 'PLA'] })),
+    filament_colour: ['#000000', '#F4EE2A', '#FF9016', '#A03CF7'], wall_filament: '0', sparse_infill_filament: '0',
+    solid_infill_filament: '0', support_filament: '0', support_interface_filament: '0', ...extra });
+}
+function explicitUsageSettings({ extruder = '1', copies = 1 } = {}) {
+  return modelConfig({ copies }).replace('<config>', `<config><object id="1"><metadata key="extruder" value="${extruder}"/></object>`);
 }
 function fixture(t, options = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'fdm-slicer-'));
@@ -501,6 +510,87 @@ test('filament inspection retains all declared IDs, proven used IDs and explicit
   assert.ok(getFdmFilamentDefinitions(await inspectFdmArchive(f.inputPath)).every(entry => entry.used === null && entry.extruder === undefined));
 });
 
+test('an explicit ordinary unsliced plate proves its used object filament while retaining unused palette IDs', async t => {
+  const f = fixture(t);
+  f.writeInput({ '3D/3dmodel.model': model({ copies: 2 }),
+    'Metadata/model_settings.config': explicitUsageSettings({ copies: 2 }).replace('<plate>', '<plate><metadata key="filament_map_mode" value="Auto For Flush"/><metadata key="filament_maps" value="1 1 1 1"/><metadata key="filament_volume_maps" value="0 0 0 0"/>'),
+    'Metadata/project_settings.config': explicitUsageProject() }, [
+    { name: 'Metadata/filament_sequence.json', text: JSON.stringify({ plate_1: { sequence: [], nozzle_sequence: [], optimal_assignment: [] } }) },
+  ]);
+  const inspected = await inspectFdmArchive(f.inputPath);
+  assert.equal(inspected.hasGcode, false); assert.equal(inspected.instanceCount, 2);
+  assert.deepEqual(inspected.unslicedUsedFilamentIndices, [1]);
+  assert.deepEqual(getFdmFilamentDefinitions(inspected).map(entry => [entry.filamentIndex, entry.used]), [[1, true], [2, false], [3, false], [4, false]]);
+  assert.equal(FDM_FILAMENT_USAGE_VERSION, 2); assert.equal(f.calls.length, 0);
+});
+
+test('native inference follows only the explicitly selected plate and validates inherited normal/support-blocker part identities', async t => {
+  const f = fixture(t), part = model().match(/<resources>([\s\S]*?)<\/resources>/)[1];
+  const blocker = model({ objectId: 2 }).match(/<resources>([\s\S]*?)<\/resources>/)[1].replace('type="model"', 'type="other"');
+  const assembly = `<model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" unit="millimeter"><resources>
+    <object id="3" type="model"><components><component objectid="1" path="Objects/unit.model"/><component objectid="2" path="Objects/unit.model"/></components></object>
+    <object id="4" type="model"><components><component objectid="1" path="Objects/unit.model"/><component objectid="2" path="Objects/unit.model"/></components></object>
+    </resources><build><item objectid="3"/><item objectid="4"/></build></model>`;
+  const object = (id, extruder) => `<object id="${id}"><metadata key="extruder" value="${extruder}"/><part id="1" subtype="normal_part"/><part id="2" subtype="support_blocker"/></object>`;
+  const plate = (index, id) => `<plate><metadata key="plater_id" value="${index}"/><model_instance><metadata key="object_id" value="${id}"/><metadata key="instance_id" value="0"/></model_instance></plate>`;
+  const settings = `<config>${object(3, 1)}${object(4, 3)}${plate(1, 3)}${plate(2, 4)}</config>`;
+  f.writeInput({ '3D/3dmodel.model': assembly, 'Metadata/model_settings.config': settings,
+    'Metadata/project_settings.config': explicitUsageProject() }, [{ name: '3D/Objects/unit.model',
+    text: `<model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" unit="millimeter"><resources>${part}${blocker}</resources></model>` }]);
+  assert.deepEqual((await inspectFdmArchive(f.inputPath)).unslicedUsedFilamentIndices, [1]);
+  assert.deepEqual((await inspectFdmArchive(f.inputPath, { plateIndex: 2 })).unslicedUsedFilamentIndices, [3]);
+  f.writeInput({ '3D/3dmodel.model': assembly, 'Metadata/model_settings.config': settings.replace('subtype="support_blocker"', 'subtype="unknown_modifier"'),
+    'Metadata/project_settings.config': explicitUsageProject() }, [{ name: '3D/Objects/unit.model',
+    text: `<model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" unit="millimeter"><resources>${part}${blocker}</resources></model>` }]);
+  assert.equal((await inspectFdmArchive(f.inputPath)).unslicedUsedFilamentIndices, null);
+});
+
+test('painting, unresolved defaults or overrides, supports and custom layer changes keep unsliced usage unknown', async t => {
+  const f = fixture(t), settings = explicitUsageSettings(), project = explicitUsageProject();
+  const cases = [
+    { settings: modelConfig() }, { settings: explicitUsageSettings({ extruder: '0' }) },
+    { settings: explicitUsageSettings({ extruder: '5' }) },
+    { settings: settings.replace('</object>', '<metadata key="extruder" value="2"/></object>') },
+    { settings: settings.replace('</object>', '<part id="1" subtype="normal_part"><metadata key="extruder" value="0"/></part></object>') },
+    { settings: settings.replace('<metadata key="instance_id"', '<metadata key="extruder" value="2"/><metadata key="instance_id"') },
+    { settings: settings.replace('<plate>', '<plate><metadata key="filament_maps" value="1 2 1 1"/>') },
+    { settings: settings.replace('<plate>', '<plate><metadata key="filament_maps" value="1 2 1 2"/>'),
+      project: explicitUsageProject({ printer_model: 'Bambu Lab H2D', printer_settings_id: 'Bambu Lab H2D 0.4 nozzle' }) },
+    { settings: settings.replace('<plate>', '<plate><metadata key="filament_maps" value="1"/>') },
+    { settings: settings.replace('<plate>', '<plate><metadata key="filament_volume_maps" value="0 1 0 0"/>') },
+    { settings: settings.replace('</object>', '<metadata key="support_filament" value="2"/></object>') },
+    { model: model().replace('<triangle ', '<triangle paint_color="1" ') },
+    { model: model().replace('<object ', '<object pid="1" pindex="0" ') },
+    { project: explicitUsageProject({ support_filament: '2', enable_support: '0' }) },
+    { project: explicitUsageProject({ support_interface_filament: '2' }) },
+    { project: explicitUsageProject({ wall_filament: '2' }) },
+    { project: projectSettings({ materials: ['PLA', 'PLA'] }) },
+    { project: explicitUsageProject({ colorprint_heights: [1.2] }) },
+    { project: explicitUsageProject({ template_custom_gcode: 'T1' }) },
+    { extra: [{ name: 'Metadata/custom_gcode_per_layer.xml', text: '<custom_gcodes><code value="T1"/></custom_gcodes>' }] },
+    { extra: [{ name: 'Metadata/filament_sequence.json', text: JSON.stringify({ plate_1: { sequence: [1, 2] } }) }] },
+  ];
+  for (const value of cases) {
+    f.writeInput({ '3D/3dmodel.model': value.model || model(), 'Metadata/model_settings.config': value.settings || settings,
+      'Metadata/project_settings.config': value.project || project }, value.extra || []);
+    const inspected = await inspectFdmArchive(f.inputPath);
+    assert.equal(inspected.unslicedUsedFilamentIndices, null, JSON.stringify(value));
+    assert.ok(getFdmFilamentDefinitions(inspected).every(entry => entry.used === null));
+  }
+});
+
+test('selected sliced metadata remains authoritative and stale unsliced slice metadata cannot invent used filaments', async t => {
+  const f = fixture(t), base = { 'Metadata/model_settings.config': explicitUsageSettings(),
+    'Metadata/project_settings.config': explicitUsageProject() };
+  const sliced = { name: 'Metadata/slice_info.config', text: sliceInfo().replace('filament id="1"', 'filament id="3"') };
+  f.writeInput(base, [sliced]);
+  assert.deepEqual(getFdmFilamentDefinitions(await inspectFdmArchive(f.inputPath)).map(entry => entry.used), [true, false, false, false]);
+  f.writeInput({ ...base, 'Metadata/model_settings.config': modelConfig() }, [sliced]);
+  assert.ok(getFdmFilamentDefinitions(await inspectFdmArchive(f.inputPath)).every(entry => entry.used === null));
+  f.writeInput(base, [sliced, { name: 'Metadata/plate_1.gcode', text: '; printer_model = Bambu Lab H2S\n; filament_type = PLA;PLA;PLA;PLA\nG28\n' }]);
+  assert.deepEqual(getFdmFilamentDefinitions(await inspectFdmArchive(f.inputPath)).map(entry => entry.used), [false, false, true, false]);
+});
+
 test('explicit routing is bound to the inspected file digest and definitions before copying or slicing', async t => {
   const f = fixture(t), recipe = await routedRecipe(f);
   for (const changed of [
@@ -565,6 +655,47 @@ test('unknown native filament usage cannot be automatically flattened to one rep
   assert.equal(recipe.filamentDefinitions[0].used, null);
   await assert.rejects(f.prepare({ recipe }), error => error.code === 'FDM_MAPPING_REQUIRED');
   assert.equal(f.calls.length, 0);
+});
+
+test('legacy unknown usage may refine without changing explicit routes, while old single-feed approval stays conservative', async t => {
+  const f = fixture(t);
+  f.writeInput({ 'Metadata/model_settings.config': explicitUsageSettings(), 'Metadata/project_settings.config': explicitUsageProject() });
+  const fresh = await routedRecipe(f), legacy = { ...fresh, routingSource: 'operator', dispatchMode: 'lan_start',
+    filamentDefinitions: fresh.filamentDefinitions.map(entry => ({ ...entry, used: null })) };
+  const before = JSON.parse(JSON.stringify(legacy));
+  const result = await f.prepare({ recipe: legacy });
+  assert.deepEqual(result.usedFilamentIndices, [1]); assert.deepEqual(legacy, before);
+  const unchangedLegacy = await f.prepare({ recipe: { ...fresh, mode: undefined }, outputPath: path.join(f.directory, 'legacy-mode.gcode.3mf') });
+  assert.deepEqual(unchangedLegacy.usedFilamentIndices, [1], 'matching verified usage remains compatible without a mode');
+  for (const [expected, actual, compatible] of [[null, true, true], [null, false, true], [true, null, false],
+    [false, null, false], [true, false, false], [false, true, false]]) {
+    assert.equal(isFdmFilamentUsageCompatible(expected, actual), compatible);
+  }
+  const unapproved = { ...await routedRecipe(f, 'single_colour'), routingSource: 'reported', dispatchMode: 'lan_start' };
+  delete unapproved.singleColourPlateConfirmed;
+  const legacySingle = { ...unapproved, filamentDefinitions: unapproved.filamentDefinitions.map(entry => ({ ...entry, used: null })) };
+  await assert.rejects(f.prepare({ recipe: legacySingle, outputPath: path.join(f.directory, 'unapproved.gcode.3mf') }), { code: 'FDM_MAPPING_REQUIRED' });
+  assert.equal((await f.prepare({ recipe: unapproved, outputPath: path.join(f.directory, 'fresh.gcode.3mf') })).usedFilamentIndices.length, 1);
+  await assert.rejects(f.prepare({ recipe: { ...fresh, filamentDefinitions: fresh.filamentDefinitions.map(entry => ({ ...entry, used: !entry.used })) },
+    outputPath: path.join(f.directory, 'changed.gcode.3mf') }), { code: 'FDM_SOURCE_CHANGED' });
+});
+
+test('native slicing cannot introduce another used filament or lose reviewed usage proof, including legacy recipes without a mode', async t => {
+  for (const mode of ['multi_colour', undefined]) {
+    for (const evidence of ['different-feed', 'unknown']) {
+      const f = fixture(t);
+      f.writeInput({ 'Metadata/model_settings.config': explicitUsageSettings(), 'Metadata/project_settings.config': explicitUsageProject() });
+      const recipe = { ...await routedRecipe(f), mode };
+      const run = async (command, args, options) => {
+        await f.run(command, args, options); const output = args[args.indexOf('--export-3mf') + 1];
+        python(PATCH_ZIP, { input: output, output: `${output}.changed`, changes: {
+          'Metadata/slice_info.config': evidence === 'unknown' ? null : sliceInfo().replace('filament id="1"', 'filament id="2"'),
+        } }); fs.renameSync(`${output}.changed`, output); return { code: 0 };
+      };
+      await assert.rejects(f.prepare({ recipe, run }), { code: 'FDM_MAPPING_CHANGED' });
+      assert.equal(fs.existsSync(f.outputPath), false, 'unverified feed use must never become a prepared print file');
+    }
+  }
 });
 
 test('operator feed routing keeps native file palette and painted assignments rather than rewriting them to loaded spool colours', async t => {

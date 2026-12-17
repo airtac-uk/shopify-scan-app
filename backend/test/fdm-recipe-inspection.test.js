@@ -46,6 +46,7 @@ test('actual oriented 3MF inspection returns exact SHA and all declared filament
   const f = fixture(t), result = await f.inspect();
   assert.equal(result.sourceSha256, crypto.createHash('sha256').update(f.bytes).digest('hex'));
   assert.equal(result.hasGcode, false);
+  assert.equal(result.filamentUsageVersion, 2);
   assert.equal(result.filamentCount, 2);
   assert.deepEqual(result.filamentDefinitions, [
     { filamentIndex: 1, material: 'PLA', colourHex: '#000000', used: null },

@@ -6,7 +6,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { Transform } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
-const { inspectFdmArchive, getFdmFilamentDefinitions, validateFdmPreparedArchive } = require('./fdmSlicer');
+const { inspectFdmArchive, getFdmFilamentDefinitions, validateFdmPreparedArchive, FDM_FILAMENT_USAGE_VERSION } = require('./fdmSlicer');
 
 // File inspection never connects to a printer or runs a slicer.
 async function inspectFdmRecipeSource({ recipe, fileId, openFile, timeoutMs = 120000, tempRoot = os.tmpdir(), signal, requirePrepared = false }) {
@@ -61,7 +61,7 @@ async function inspectFdmRecipeSource({ recipe, fileId, openFile, timeoutMs = 12
           { status: 422, code: 'FDM_LAYOUT_FILAMENT_UNSUPPORTED' });
       }
     }
-    return { sourceSha256: hash.digest('hex'), hasGcode: archive.hasGcode,
+    return { sourceSha256: hash.digest('hex'), hasGcode: archive.hasGcode, filamentUsageVersion: FDM_FILAMENT_USAGE_VERSION,
       filamentCount: filamentDefinitions.length, filamentDefinitions };
   } finally {
     clearTimeout(timeout); signal?.removeEventListener('abort', abort); controller.signal.removeEventListener('abort', rejectAbort); source?.body?.destroy?.();

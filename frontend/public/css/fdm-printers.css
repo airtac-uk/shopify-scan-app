@@ -176,7 +176,36 @@ html.theme-light .fdm-send-next .fdm-send-next__primary:disabled { background: #
 .fdm-send-next__source, .fdm-send-next__recipe { color: #a7b6c6; }
 .fdm-send-next__filament { padding: 10px 12px; border: 1px solid #496e58; border-radius: 7px; color: #a9edce; background: #18372a44; }
 .fdm-auto-mapping { margin: 14px 0; padding: 12px; border: 1px solid #536f8e; border-radius: 8px; background: #21324855; }
-.fdm-auto-mapping > p { margin-top: 0; font-weight: 700; }
+.fdm-auto-mapping > p { margin-top: 0; font-weight: 400; }
+.fdm-auto-mapping h4 { margin: 0 0 8px; font-size: 16px; }
+.fdm-auto-mapping .fdm-filament-note { color: #dfc49a; font-size: 13px; }
+.fdm-filament-order { padding: 7px 10px; background: #152c4355; border-radius: 6px; }
+.fdm-filament-map { min-width: 0; margin: 16px 0 0; padding: 10px; border: 1px solid #4d647c; border-radius: 9px; }
+.fdm-filament-map legend { display: flex; align-items: center; gap: 8px; max-width: 100%; padding: 0 5px; font-size: 14px; font-weight: 750; }
+.fdm-filament-map legend small, .fdm-filament-destination small { display: block; font-size: 12px; font-weight: 400; color: #b3c2d1; }
+.fdm-filament-swatch { display: inline-block; flex: 0 0 auto; width: 25px; height: 25px; box-sizing: border-box; border: 1px solid #93a1ae; border-radius: 50%; background: var(--fdm-filament-colour, #697583); box-shadow: inset 0 0 0 2px #ffffff22; }
+.fdm-filament-swatch[data-unknown="true"] { background: repeating-linear-gradient(45deg, #79848f 0 5px, #b3bec8 5px 10px); }
+.fdm-filament-destination { display: flex; align-items: center; gap: 8px; margin: 3px 0 12px; min-height: 36px; }
+.fdm-filament-destination > span:first-child { color: #91b3d7; font-size: 24px; }
+.fdm-spool-groups { display: grid; gap: 10px; }
+.fdm-spool-group { min-width: 0; }
+.fdm-spool-group h5 { margin: 0 0 6px; font-size: 12px; letter-spacing: .04em; color: #b3c2d1; }
+.fdm-spool-slots { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; align-items: stretch; }
+.fdm-auto-mapping .fdm-spool-tile { position: relative; display: block; min-width: 0; margin: 0; cursor: pointer; }
+.fdm-spool-tile input[type="radio"] { position: absolute; width: 1px; height: 1px; min-height: 0; margin: 0; padding: 0; border: 0; clip-path: inset(50%); overflow: hidden; }
+.fdm-spool-tile__surface { position: relative; display: flex; flex-direction: column; align-items: center; gap: 4px; box-sizing: border-box; min-height: 106px; height: 100%; padding: 9px 4px 7px; border: 1px solid #64768b; border-radius: 9px; background: #152232; text-align: center; }
+.fdm-spool-tile__surface .fdm-filament-swatch { width: 32px; height: 32px; border-width: 2px; }
+.fdm-spool-tile__slot { font-size: 12px; font-weight: 800; }
+.fdm-spool-tile__name { font-size: 11px; font-weight: 500; line-height: 1.2; overflow-wrap: anywhere; }
+.fdm-spool-tile__surface small { margin-top: auto; font-size: 10px; font-weight: 400; color: #a6b9cc; }
+.fdm-spool-tile__check { display: none; position: absolute; top: -5px; right: -4px; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: #2a7dff; color: white; font-size: 13px; }
+.fdm-spool-tile input:checked + .fdm-spool-tile__surface { border: 2px solid #72b3ff; padding: 8px 3px 6px; background: #173556; }
+.fdm-spool-tile input:checked + .fdm-spool-tile__surface .fdm-spool-tile__check { display: grid; }
+.fdm-spool-tile input:focus-visible + .fdm-spool-tile__surface { outline: 3px solid #b4d7ff; outline-offset: 3px; }
+.fdm-spool-tile input:disabled + .fdm-spool-tile__surface { opacity: .55; cursor: not-allowed; }
+.fdm-one-spool { margin: 12px 0 4px; padding: 10px; border: 1px dashed #6d8ca8; border-radius: 8px; }
+.fdm-one-spool summary { min-height: 32px; cursor: pointer; font-size: 14px; font-weight: 700; }
+.fdm-one-spool p { margin: 0 0 12px; }
 @keyframes fdm-send-spin { to { transform: rotate(360deg); } }
 html.theme-light .fdm-printer-card { background: #fff; border-color: #c7d2de; }
 html.theme-light .fdm-printer-model, html.theme-light .fdm-printer-card dt, html.theme-light .fdm-printer-progress-text, html.theme-light .fdm-printer-block, html.theme-light .fdm-printer-request, html.theme-light .fdm-recipes-heading p, html.theme-light .fdm-recipe-row p { color: #43596c; }
@@ -199,6 +228,14 @@ html.theme-light .fdm-send-next__ready { background: #eaf6ee; color: #246744; }
 html.theme-light .fdm-send-next__source, html.theme-light .fdm-send-next__recipe { color: #43596c; }
 html.theme-light .fdm-send-next__filament { color: #246744; background: #eaf6ee; }
 html.theme-light .fdm-auto-mapping { background: #f0f6fd; border-color: #9ab1c9; }
+html.theme-light .fdm-filament-map { border-color: #adbfce; }
+html.theme-light .fdm-filament-map legend small, html.theme-light .fdm-filament-destination small, html.theme-light .fdm-spool-group h5 { color: #425970; }
+html.theme-light .fdm-filament-order { background: #dfeaf6; }
+html.theme-light .fdm-auto-mapping .fdm-filament-note { color: #785217; }
+html.theme-light .fdm-spool-tile__surface { background: #fff; border-color: #9cb0c1; }
+html.theme-light .fdm-spool-tile__surface small { color: #52697c; }
+html.theme-light .fdm-spool-tile input:checked + .fdm-spool-tile__surface { background: #d9eaff; border-color: #246ac2; }
+html.theme-light .fdm-spool-tile input:focus-visible + .fdm-spool-tile__surface { outline-color: #235f9e; }
 @media (prefers-reduced-motion: reduce) {
   .fdm-send-progress__spinner, .fdm-send-progress__bar { animation: none; }
   .fdm-send-progress__bar::-webkit-progress-value { animation: none; }

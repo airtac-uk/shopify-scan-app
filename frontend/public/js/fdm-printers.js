@@ -227,6 +227,11 @@ function fdmPrinterNeedsAttention(printer) {
 }
 
 function fdmRememberPrinterPanel(event) {
+  const filamentPrinter = event.target.dataset?.fdmOneSpool;
+  if (filamentPrinter && fdmPrinterUi.reviews.has(String(filamentPrinter))) {
+    fdmPrinterUi.reviews.get(String(filamentPrinter)).singleSpoolOpen = event.target.open === true;
+    return;
+  }
   if (fdmPrinterUi.debug) return;
   const panel = event.target;
   if (String(panel?.tagName || '').toUpperCase() !== 'DETAILS' || !panel.dataset?.fdmPrinterPanel) return;
@@ -641,6 +646,39 @@ function fdmAutomaticControl(printer) {
     reason: uploaded ? 'Clear the bed, then start this uploaded job directly from here.' : 'Clear the bed before pressing. The selected job will be sent and started automatically.' };
 }
 
+function fdmFilamentSwatch(colour) {
+  const hex = /^#[0-9a-f]{6}$/i.test(String(colour || '')) ? String(colour) : '';
+  return `<span class="fdm-filament-swatch"${hex ? ` style="--fdm-filament-colour:${hex}"` : ' data-unknown="true"'} aria-hidden="true"></span>`;
+}
+
+function fdmCommonFilamentChoices(rows) {
+  if (!rows.length) return [];
+  return rows[0].choices.filter(feed => rows.every(row => row.choices.some(choice => fdmFeedKey(choice) === fdmFeedKey(feed))));
+}
+
+function fdmRenderSpoolTiles({ choices, selectedKey, printerId, field, label }) {
+  const groups = new Map();
+  for (const feed of choices) {
+    if (!Number.isSafeInteger(feed.amsId) || feed.amsId < 0 || feed.amsId > 255
+      || !Number.isSafeInteger(feed.slotId) || feed.slotId < 0 || feed.slotId > 255) continue;
+    if (!groups.has(feed.amsId)) groups.set(feed.amsId, []);
+    groups.get(feed.amsId).push(feed);
+  }
+  const printer = fdmPrinterUi.printers.find(entry => String(entry.id) === String(printerId));
+  const locked = fdmPrinterUi.busyPrinters.has(String(printerId))
+    || printer && ['pending', 'accepted'].includes(fdmAutomaticReceipt(printer)?.phase);
+  return `<div class="fdm-spool-groups" role="radiogroup" aria-label="${fdmEscape(label)}">${[...groups].sort((a, b) => a[0] - b[0]).map(([amsId, feeds]) => {
+    const groupName = amsId === 255 ? 'External spool' : amsId < 16 ? `AMS ${amsId + 1}` : `AMS ID ${amsId}`;
+    return `<div class="fdm-spool-group"><h5>${groupName}</h5><div class="fdm-spool-slots">${feeds.sort((a, b) => a.slotId - b.slotId).map(feed => {
+      const key = fdmFeedKey(feed), selected = key === selectedKey;
+      const name = feed.name || feed.colourHex || 'Loaded spool';
+      return `<label class="fdm-spool-tile"${amsId !== 255 && feed.slotId < 4 ? ` style="grid-column:${feed.slotId + 1}"` : ''}><input type="radio" name="fdm-spool-${fdmEscape(printerId)}-${fdmEscape(field)}" value="${fdmEscape(key)}" data-fdm-review-field="${fdmEscape(field)}" data-fdm-review-printer="${fdmEscape(printerId)}" aria-label="${fdmEscape(`${fdmFeedLabel(feed)} · ${name} · ${feed.material || ''}`)}"${selected ? ' checked' : ''}${locked ? ' disabled' : ''} />
+        <span class="fdm-spool-tile__surface">${fdmFilamentSwatch(feed.colourHex)}<span class="fdm-spool-tile__slot">${amsId === 255 ? 'External' : `Slot ${feed.slotId + 1}`}</span><span class="fdm-spool-tile__name">${fdmEscape(name)}</span><small>${fdmEscape(feed.material || '')}</small><span class="fdm-spool-tile__check" aria-hidden="true">✓</span></span>
+      </label>`;
+    }).join('')}</div></div>`;
+  }).join('')}</div>`;
+}
+
 function fdmRenderAutomaticMapping(plan, printerId) {
   if (!plan.option || plan.option.requiresInspection) return '';
   if (!plan.option.requiresMapping) {
@@ -648,7 +686,24 @@ function fdmRenderAutomaticMapping(plan, printerId) {
       .map(slot => slot.slotLabel || `AMS ${Number(slot.amsId) + 1} · Slot ${Number(slot.slotId) + 1}`))];
     return slots.length ? `<p class="fdm-send-next__filament">Filament: ${slots.map(fdmEscape).join(' · ')} · selected automatically</p>` : '';
   }
-  return `<div class="fdm-auto-mapping"><p>Check the filament slots for this plate.</p>${plan.rows.map(row => `<label>${fdmEscape(row.label || `File filament ${row.filamentIndex}`)}<select data-fdm-review-field="autoFilamentRoute:${fdmEscape(row.filamentIndex)}" data-fdm-review-printer="${fdmEscape(printerId)}"><option value="">Choose an AMS slot…</option>${row.choices.map(feed => `<option value="${fdmEscape(fdmFeedKey(feed))}" ${fdmFeedKey(feed) === row.selectedKey ? 'selected' : ''}>${fdmEscape(feed.slotLabel || `AMS ${Number(feed.amsId) + 1} · Slot ${Number(feed.slotId) + 1}`)} · ${fdmEscape(feed.name || feed.colourHex || '')} · ${fdmEscape(feed.material || '')}</option>`).join('')}</select></label>`).join('')}</div>`;
+  const variant = plan.uploaded ? plan.recipe?.selectedVariant : fdmSelectedReviewVariant(plan.review);
+  const orderColour = variant?.variantTitle || plan.option.requestedColour || '';
+  const common = plan.rows.length > 1 ? fdmCommonFilamentChoices(plan.rows) : [];
+  const commonSelected = common.find(feed => plan.rows.every(row => row.selectedKey === fdmFeedKey(feed)));
+  return `<section class="fdm-auto-mapping" aria-label="Choose print filaments"><h4>Check the filament slots</h4>
+    <p>The file lists colours; the AMS holds your loaded spools. Choose which spool prints each file colour.</p>
+    ${plan.option.usageKnown === false ? '<p class="fdm-filament-note">The saved palette could not be narrowed down to the colours used on this plate. Check each listed filament.</p>'
+      : plan.option.usageKnown === true && plan.rows.length > 1 ? '<p class="fdm-filament-note">This plate uses multiple file filaments. Match each one to a loaded spool.</p>' : ''}
+    ${orderColour ? `<p class="fdm-filament-order">Ordered colour: <strong>${fdmEscape(orderColour)}</strong></p>` : ''}
+    ${common.length ? `<details class="fdm-one-spool" data-fdm-one-spool="${fdmEscape(printerId)}"${plan.review?.singleSpoolOpen ? ' open' : ''}><summary>Use one spool for the whole print</summary><p>All file colours will print with the spool you choose here.</p>${fdmRenderSpoolTiles({ choices: common, selectedKey: commonSelected ? fdmFeedKey(commonSelected) : '', printerId, field: 'autoFilamentAll', label: 'One spool for the whole print' })}</details>` : ''}
+    ${plan.rows.map(row => {
+      const fileColour = row.colourHex || String(row.label || '').match(/#[0-9a-f]{6}\b/i)?.[0];
+      return `<fieldset class="fdm-filament-map"><legend>${fdmFilamentSwatch(fileColour)}<span>${fdmEscape(row.label || `File filament ${row.filamentIndex}`)}${row.material ? `<small>${fdmEscape(row.material)}</small>` : ''}</span></legend>
+        <p class="fdm-filament-destination" aria-live="polite"><span aria-hidden="true">→</span>${row.selected ? `${fdmFilamentSwatch(row.selected.colourHex)}<span><strong>${fdmEscape(fdmFeedLabel(row.selected))}</strong><small>${fdmEscape(row.selected.name || row.selected.colourHex || 'Loaded spool')}</small></span>` : '<span>Choose an AMS slot below</span>'}</p>
+        ${fdmRenderSpoolTiles({ choices: row.choices, selectedKey: row.selectedKey, printerId, field: `autoFilamentRoute:${row.filamentIndex}`, label: `${row.label || `File filament ${row.filamentIndex}`}: choose a loaded spool` })}
+      </fieldset>`;
+    }).join('')}
+  </section>`;
 }
 
 function fdmRenderAutomaticNext(printer, partial) {
@@ -1009,6 +1064,16 @@ async function fdmLoadNextReview(printerId, { preserve = false, background = fal
 function fdmChangeReview(printerId, field, value) {
   const id = String(printerId), review = fdmPrinterUi.reviews.get(id) || {};
   if (fdmPrinterUi.reviewSaves.has(id) || fdmPrinterUi.reviewInspections.has(id)) return;
+  if (fdmAutomaticStart() && field === 'autoFilamentAll') {
+    const printer = fdmPrinterUi.printers.find(entry => String(entry.id) === id);
+    if (!printer || fdmPrinterUi.busyPrinters.has(id)) return;
+    const plan = fdmAutomaticPlan(printer);
+    if (plan.rows.length < 2 || !fdmCommonFilamentChoices(plan.rows).some(feed => fdmFeedKey(feed) === String(value))) return;
+    review.automaticRouting = { ...review.automaticRouting,
+      ...Object.fromEntries(plan.rows.map(row => [row.filamentIndex, String(value)])) };
+    review.singleSpoolOpen = true;
+    review.error = ''; fdmPrinterUi.reviews.set(id, review); fdmRenderPrinters(); return;
+  }
   const automaticRoute = /^autoFilamentRoute:(\d+)$/.exec(field)?.[1];
   if (fdmAutomaticStart() && automaticRoute) {
     const printer = fdmPrinterUi.printers.find(entry => String(entry.id) === id);
@@ -1154,6 +1219,12 @@ function fdmRenderPrinters({ background = false } = {}) {
     </article>`;
   }).join('');
   fdmUpdateDebugView();
+  if (editing?.type === 'radio' && /^autoFilament/.test(editing.dataset?.fdmReviewField || '')) {
+    const replacement = [...document.querySelectorAll('[data-fdm-review-field]')].find(input => input.type === 'radio'
+      && input.dataset.fdmReviewPrinter === editing.dataset.fdmReviewPrinter
+      && input.dataset.fdmReviewField === editing.dataset.fdmReviewField && input.value === editing.value);
+    replacement?.focus?.({ preventScroll: true });
+  }
 }
 
 function fdmItemIdentity(item) {

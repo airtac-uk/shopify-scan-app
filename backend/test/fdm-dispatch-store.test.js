@@ -328,6 +328,9 @@ test('compact automatic printing defaults the sole fresh black feed without oper
   assert.equal(preview.startNext.canStart, true);
   const option = preview.startNext.filamentOptions[0];
   assert.equal(option.requiresMapping, false); assert.equal(option.requiredFilaments.length, 1);
+  assert.equal(option.usageKnown, true);
+  assert.equal(option.requiredFilaments[0].material, 'PLA');
+  assert.equal(option.requiredFilaments[0].colourHex, '#000000');
   assert.deepEqual(option.requiredFilaments[0].automaticSlot, { amsId: 0, slotId: 3 });
   const sent = sendNext(f, { startAutomatically: true, expectedFingerprint: preview.startNext.fingerprint });
   assert.equal(sent.dispatchMode, 'lan_start'); assert.equal(sent.run.recipe.routingSource, 'reported');
@@ -411,6 +414,8 @@ test('multicolour automatic jobs preserve file colours and require only their us
   ] });
   const preview = f.store.getFdmNextJobReview({ shop, printerId: 'p1' });
   assert.equal(preview.startNext.filamentOptions[0].requiredFilaments.length, 2);
+  assert.equal(preview.startNext.filamentOptions[0].usageKnown, true);
+  assert.deepEqual(preview.startNext.filamentOptions[0].requiredFilaments.map(row => row.colourHex), ['#000000', '#00AE42']);
   assert.throws(() => sendNext(f, { startAutomatically: true }), { code: 'FDM_MAPPING_REQUIRED' });
   const result = sendNext(f, { startAutomatically: true, filamentRouting: [
     { filamentIndex: 1, amsId: 0, slotId: 3 }, { filamentIndex: 2, amsId: 0, slotId: 2 },
@@ -418,6 +423,26 @@ test('multicolour automatic jobs preserve file colours and require only their us
   assert.equal(result.run.recipe.mode, 'multi_colour'); assert.equal(result.run.recipe.routingSource, 'operator');
   assert.deepEqual(result.run.recipe.filamentRouting.map(route => route.slotId), [3, 2, 3]);
   assert.deepEqual(result.run.recipe.filamentDefinitions.map(definition => definition.colourHex), ['#000000', '#00AE42', '#800080']);
+});
+
+test('unknown file palette usage stays explicit and exposes colours separately from compatible spool choices', t => {
+  const f = automaticFixture(t, { definitions: [
+    { filamentIndex: 1, material: 'PLA', colourHex: '#000000', used: null },
+    { filamentIndex: 2, material: 'PLA', colourHex: '#F4EE2A', used: null },
+  ] });
+  const option = f.store.getFdmNextJobReview({ shop, printerId: 'p1' }).startNext.filamentOptions[0];
+  assert.equal(option.usageKnown, false);
+  assert.equal(option.requiresMapping, true);
+  assert.deepEqual(option.requiredFilaments.map(row => [row.material, row.colourHex]),
+    [['PLA', '#000000'], ['PLA', '#F4EE2A']]);
+  assert.ok(option.requiredFilaments.every(row => row.choices.length === 1 && row.choices[0].colourHex === '#000000'));
+  assert.throws(() => sendNext(f, { startAutomatically: true }), { code: 'FDM_MAPPING_REQUIRED' });
+  const sent = sendNext(f, { startAutomatically: true, filamentRouting: [
+    { filamentIndex: 1, amsId: 0, slotId: 3 }, { filamentIndex: 2, amsId: 0, slotId: 3 },
+  ] });
+  assert.equal(sent.run.recipe.routingSource, 'operator');
+  assert.deepEqual(sent.run.recipe.filamentDefinitions.map(row => row.colourHex), ['#000000', '#F4EE2A']);
+  assert.deepEqual(sent.run.recipe.filamentRouting.map(row => row.colourHex), ['#000000', '#000000']);
 });
 
 test('an explicitly started existing upload keeps the same command, reservation and file and is idempotent after hours', t => {
@@ -1796,6 +1821,47 @@ test('recipe inspection retains verified sliced-file state and leaves older insp
     assert.equal(f.dashboard().recipes.find(entry => entry.id === recipe.id).inspection.id, legacy.id,
       'malformed metadata cannot replace an earlier inspection');
   }
+});
+
+test('older unknown palette inspections refresh for future jobs without changing a running recipe', t => {
+  const f = automaticFixture(t, { definitions: [
+    { filamentIndex: 1, material: 'PLA', colourHex: '#000000', used: null },
+    { filamentIndex: 2, material: 'PLA', colourHex: '#F4EE2A', used: null },
+  ] });
+  const sent = sendNext(f, { startAutomatically: true, filamentRouting: [
+    { filamentIndex: 1, amsId: 0, slotId: 3 }, { filamentIndex: 2, amsId: 0, slotId: 3 },
+  ] });
+  const command = f.claim(); f.complete(command);
+  f.reportAuto({ state: 'printing', jobKey: sent.run.jobKey });
+  const before = f.db.prepare('SELECT recipeJson FROM fdm_runs WHERE id=?').get(sent.run.id).recipeJson;
+  const cached = f.db.prepare('SELECT inspectionJson FROM fdm_recipe_inspections WHERE recipeId=?').get('recipe-a');
+  const legacy = JSON.parse(cached.inspectionJson); delete legacy.filamentUsageVersion;
+  f.db.prepare('UPDATE fdm_recipe_inspections SET inspectionJson=? WHERE recipeId=?').run(JSON.stringify(legacy), 'recipe-a');
+  const futureRecipe = f.dashboard().recipes.find(recipe => recipe.id === 'recipe-a');
+  assert.equal(futureRecipe.inspection, undefined);
+  assert.equal(futureRecipe.inspectionNeedsRefresh, true);
+  assert.equal(f.db.prepare('SELECT recipeJson FROM fdm_runs WHERE id=?').get(sent.run.id).recipeJson, before);
+  const refreshed = f.store.saveFdmRecipeInspection({ shop, recipeId: futureRecipe.id, recipeRevision: futureRecipe.revision,
+    sourceFileUrl: futureRecipe.sourceFileUrl, plateIndex: futureRecipe.plateIndex, ...legacy });
+  assert.equal(refreshed.filamentUsageVersion, 2);
+  assert.equal(f.dashboard().recipes.find(recipe => recipe.id === 'recipe-a').inspection.id, refreshed.id);
+  assert.equal(f.dashboard().recipes.find(recipe => recipe.id === 'recipe-a').inspectionNeedsRefresh, undefined);
+  assert.equal(f.db.prepare('SELECT recipeJson FROM fdm_runs WHERE id=?').get(sent.run.id).recipeJson, before);
+});
+
+test('older proven filament usage stays valid while invalid inspection versions cannot overwrite it', t => {
+  const f = automaticFixture(t);
+  const row = f.db.prepare('SELECT inspectionJson FROM fdm_recipe_inspections WHERE recipeId=?').get('recipe-a');
+  const legacy = JSON.parse(row.inspectionJson); delete legacy.filamentUsageVersion;
+  f.db.prepare('UPDATE fdm_recipe_inspections SET inspectionJson=? WHERE recipeId=?').run(JSON.stringify(legacy), 'recipe-a');
+  const recipe = f.dashboard().recipes.find(entry => entry.id === 'recipe-a');
+  assert.ok(recipe.inspection);
+  for (const filamentUsageVersion of [0, 1, 3, null, '2']) {
+    assert.throws(() => f.store.saveFdmRecipeInspection({ shop, recipeId: recipe.id, recipeRevision: recipe.revision,
+      sourceFileUrl: recipe.sourceFileUrl, plateIndex: recipe.plateIndex, ...legacy, filamentUsageVersion }),
+    { code: 'FDM_INSPECTION_INVALID', status: 422 });
+  }
+  assert.equal(f.store.getFdmNextJobReview({ shop, printerId: 'p1' }).startNext.filamentOptions[0].requiresMapping, false);
 });
 
 test('inspected prepared references require verified G-code and the exact recipe plate quantity', t => {

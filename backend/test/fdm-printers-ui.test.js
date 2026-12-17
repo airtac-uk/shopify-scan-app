@@ -32,7 +32,7 @@ function fixture({ mode = 'dashboard', storage = new Map(), printers = [printer(
   const models = ['H2S', 'H2D', 'X1C'].map(value => ({ value, checked: false }));
   const state = { data: { success: true, printers: clone(printers), recipes: [], runs: [], unconfiguredItems: [] },
     postHandler: null, getError: null, storageFails: false, uuids: 0, confirmed: true, prompts: [], preview: preview(), previewError: null,
-    diagnosticNodes: [], printerPanels: [] };
+    diagnosticNodes: [], printerPanels: [], reviewFields: [] };
   const element = id => {
     if (mode === 'summary' && /^fdmRecipe|^fdmUnconfigured/.test(id)) return null;
     if (mode === 'setup' && (id === 'fdmPrinterCards' || /^fdmRecipe|^fdmUnconfigured/.test(id))) return null;
@@ -47,7 +47,8 @@ function fixture({ mode = 'dashboard', storage = new Map(), printers = [printer(
   const context = vm.createContext({ console, Date: FakeDate, URL, Map, Set,
     document: { body: { dataset: { fdmPrintersMode: mode, fdmDispatchFlow: dispatchFlow } }, hidden: false, getElementById: element,
       querySelector: () => null, querySelectorAll: selector => selector === '[name="fdmRecipeModel"]' ? models
-        : selector === '[data-fdm-debug-only]' ? state.diagnosticNodes : selector === '[data-fdm-printer-panel]' ? state.printerPanels : [],
+        : selector === '[data-fdm-debug-only]' ? state.diagnosticNodes : selector === '[data-fdm-printer-panel]' ? state.printerPanels
+          : selector === '[data-fdm-review-field]' ? state.reviewFields : [],
       addEventListener: (name, callback) => documentEvents.set(name, callback) },
     window: { location: { href: locationHref }, confirm: text => { state.prompts.push(text); return state.confirmed; },
       crypto: { randomUUID: () => `00000000-0000-4000-8000-${String(++state.uuids).padStart(12, '0')}` },
@@ -1664,6 +1665,8 @@ test('automatic printing keeps the sole recipe and black feed selected and reque
   const html = f.element('fdmPrinterCards').innerHTML;
   assert.match(html, /PRINT NEXT/); assert.match(html, /selected automatically/);
   assert.doesNotMatch(html, /Confirm recipe and colour|data-fdm-review-field="(?:mode|bedClear|materialConfirmed|filamentSlotVerified)"/);
+  assert.doesNotMatch(html, /class="fdm-auto-mapping"|autoFilamentAll|type="radio"/,
+    'an automatic single-filament match adds no picker or question');
   assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").recipeId'), 'recipe-1');
   assert.ok(f.calls.every(call => call.method === 'GET'));
   let finish;
@@ -1750,6 +1753,96 @@ test('multicolour automatic prints display each backend-suggested feed for revie
   await f.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
   assert.deepEqual(f.calls.find(call => call.method === 'POST').body.filamentRouting,
     [{ filamentIndex: 1, amsId: 0, slotId: 0 }, { filamentIndex: 2, amsId: 0, slotId: 2 }]);
+});
+
+test('automatic filament mapping shows native colour tiles grouped by AMS and external spool', async () => {
+  const red = feed({ slotId: 3, name: 'Red', colourHex: '#E32636' });
+  const external = feed({ amsId: 255, slotId: 0, name: 'External black' });
+  const f = fixture({ dispatchFlow: 'automatic', reviewReady: false });
+  f.state.preview = automaticPreview({ target: { ...preview().target,
+    variantChoices: [{ key: 'red-order', variantTitle: 'Red', remaining: 10 }] },
+  startNext: { filamentOptions: [{ recipeId: 'recipe-1', variantKey: 'red-order', requiresMapping: true, usageKnown: true,
+    requiredFilaments: [{ filamentIndex: 1, label: 'File filament 1', colourHex: '#E32636', material: 'PLA',
+      automaticSlot: red, choices: [feed(), red, external] }] }] } });
+  await f.refresh();
+  const html = visiblePrinterMarkup(f.element('fdmPrinterCards').innerHTML);
+  assert.match(html, /role="radiogroup"/);
+  assert.match(html, /type="radio"[^>]*value="0:3"[^>]*checked/);
+  assert.match(html, /AMS 1<\/h5>/); assert.match(html, /External spool<\/h5>/);
+  assert.match(html, /Slot 1/); assert.match(html, /Slot 4/);
+  assert.match(html, /--fdm-filament-colour:#E32636/);
+  assert.match(html, /Ordered colour: <strong>Red<\/strong>/);
+  assert.match(html, /file lists colours; the AMS holds your loaded spools/);
+  assert.doesNotMatch(html, /<select[^>]*autoFilamentRoute|value="0:1"|value="0:2"/,
+    'only choices supplied by the server become selectable tiles');
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+  const css = fs.readFileSync(path.join(__dirname, '../../frontend/public/css/fdm-printers.css'), 'utf8');
+  assert.match(css, /input:focus-visible \+ \.fdm-spool-tile__surface/);
+  assert.match(css, /input:checked \+ \.fdm-spool-tile__surface/);
+});
+
+test('one-spool selection explicitly maps every used filament only to a shared compatible slot', async () => {
+  const purple = feed({ slotId: 2, name: 'Purple', colourHex: '#800080' });
+  const exclusive = feed({ amsId: 1, slotId: 0, name: 'Other AMS' });
+  const f = fixture({ dispatchFlow: 'automatic', reviewReady: false });
+  f.state.preview = automaticPreview({ startNext: { filamentOptions: [{ recipeId: 'recipe-1', requiresMapping: true, usageKnown: true,
+    requiredFilaments: [{ filamentIndex: 1, label: 'Black', colourHex: '#000000', automaticSlot: feed(), choices: [feed(), purple] },
+      { filamentIndex: 3, label: 'Purple', colourHex: '#800080', automaticSlot: purple, choices: [feed(), purple, exclusive] }] }] } });
+  await f.refresh();
+  assert.match(f.element('fdmPrinterCards').innerHTML, /Use one spool for the whole print/);
+  assert.match(f.element('fdmPrinterCards').innerHTML, /This plate uses multiple file filaments/);
+  assert.deepEqual(clone(f.run('fdmAutomaticPlan(fdmPrinterUi.printers[0]).filamentRouting')),
+    [{ filamentIndex: 1, amsId: 0, slotId: 0 }, { filamentIndex: 3, amsId: 0, slotId: 2 }],
+    'opening the picker never collapses a multicolour file to one spool');
+  f.run('fdmChangeReview("test-h2s","autoFilamentAll","1:0")');
+  assert.deepEqual(clone(f.run('fdmPrinterUi.reviews.get("test-h2s").automaticRouting')), {});
+  f.run('fdmChangeReview("test-h2s","autoFilamentAll","0:0")');
+  assert.deepEqual(clone(f.run('fdmAutomaticPlan(fdmPrinterUi.printers[0]).filamentRouting')),
+    [{ filamentIndex: 1, amsId: 0, slotId: 0 }, { filamentIndex: 3, amsId: 0, slotId: 0 }]);
+  assert.match(f.element('fdmPrinterCards').innerHTML, /data-fdm-one-spool="test-h2s" open/);
+  await f.refresh();
+  assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").singleSpoolOpen'), true);
+  assert.ok(f.calls.every(call => call.method === 'GET'), 'spool selection never requests a print');
+  await f.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
+  assert.deepEqual(f.calls.find(call => call.method === 'POST').body.filamentRouting,
+    [{ filamentIndex: 1, amsId: 0, slotId: 0 }, { filamentIndex: 3, amsId: 0, slotId: 0 }]);
+});
+
+test('unshared slots cannot override all filaments, and unknown palette usage is explained', async () => {
+  const purple = feed({ slotId: 2, name: 'Purple', colourHex: '#800080' });
+  const f = fixture({ dispatchFlow: 'automatic', reviewReady: false });
+  f.state.preview = automaticPreview({ startNext: { filamentOptions: [{ recipeId: 'recipe-1', requiresMapping: true, usageKnown: false,
+    requiredFilaments: [{ filamentIndex: 1, label: 'Black', choices: [feed()] },
+      { filamentIndex: 2, label: 'Purple', choices: [purple] }] }] } });
+  await f.refresh();
+  const html = f.element('fdmPrinterCards').innerHTML;
+  assert.match(html, /saved palette could not be narrowed down/);
+  assert.doesNotMatch(html, /Use one spool for the whole print/);
+  f.run('fdmChangeReview("test-h2s","autoFilamentAll","0:0")');
+  assert.deepEqual(clone(f.run('fdmPrinterUi.reviews.get("test-h2s").automaticRouting')), {});
+  assert.equal(f.run('fdmAutomaticPlan(fdmPrinterUi.printers[0]).complete'), false);
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+});
+
+test('filament tile selections and keyboard focus survive unchanged polling and names and colours are escaped', async () => {
+  const f = fixture({ dispatchFlow: 'automatic', reviewReady: false });
+  f.state.preview = automaticPreview({ startNext: { filamentOptions: [{ recipeId: 'recipe-1', requiresMapping: true,
+    requiredFilaments: [{ filamentIndex: 1, label: '<File colour>', colourHex: 'red; background:url(bad)',
+      choices: [feed(), feed({ slotId: 3, name: '<Black spool>', colourHex: '#111111' })] }] }] } });
+  await f.refresh();
+  f.run('fdmChangeReview("test-h2s","autoFilamentRoute:1","0:3")');
+  const dataset = { fdmReviewPrinter: 'test-h2s', fdmReviewField: 'autoFilamentRoute:1' };
+  f.context.document.activeElement = { type: 'radio', dataset, value: '0:3' };
+  let focusCalls = 0;
+  f.state.reviewFields = [{ type: 'radio', dataset, value: '0:3', focus: () => { focusCalls += 1; } }];
+  await f.refresh();
+  assert.ok(focusCalls > 0, 'native arrow-key focus is restored after the card is refreshed');
+  assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").automaticRouting[1]'), '0:3');
+  const html = f.element('fdmPrinterCards').innerHTML;
+  assert.match(html, /&lt;File colour&gt;/); assert.match(html, /&lt;Black spool&gt;/);
+  assert.match(html, /data-unknown="true"/);
+  assert.doesNotMatch(html, /style="[^"]*url\(|<Black spool>|<File colour>/);
+  assert.ok(f.calls.every(call => call.method === 'GET'));
 });
 
 function uploadedAutomaticFixture({ storage = new Map() } = {}) {

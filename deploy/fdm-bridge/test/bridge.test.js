@@ -766,6 +766,55 @@ test('an explicit uploaded-file command starts the same reserved plate once with
   assert.equal(f.original.starts, 1); assert.equal(f.results.at(-1).status, 'unknown');
 });
 
+function legacyUploadedUsage(f, { declared = [null, null], actual = [2] } = {}) {
+  f.command.recipe.mode = 'multi_colour'; f.command.recipe.routingSource = 'operator';
+  f.command.recipe.filamentDefinitions = declared.map((used, index) => ({ filamentIndex: index + 1,
+    material: 'PLA', colourHex: index ? '#FF0000' : '#000000', used }));
+  f.command.recipe.filamentSlots = declared.map((_, index) => ({ amsId: 0, slotId: index }));
+  f.command.recipe.filamentRouting = f.command.recipe.filamentDefinitions.map((definition, index) => ({
+    filamentIndex: definition.filamentIndex, material: definition.material, colourHex: definition.colourHex,
+    amsId: 0, slotId: index }));
+  const source = { hasGcode: false, platePath: 'Metadata/plate_1.gcode',
+    project: { filament_type: ['PLA', 'PLA'], filament_colour: ['#000000', '#FF0000'] },
+    slice: {}, headers: {}, sliceMaterials: [], unslicedUsedFilamentIndices: actual };
+  const prepared = { ...source, hasGcode: true, sliceMaterials: [{ id: '2', type: 'PLA', color: '#FF0000' }] };
+  f.bridge.inspect = async file => { f.events.push('inspect-saved'); return file.endsWith('source.3mf') ? source : prepared; };
+  return { source, prepared };
+}
+
+test('legacy uploaded palettes can gain proven usage without changing their frozen explicit feed assignments', async t => {
+  const f = uploadedStartFixture(t); legacyUploadedUsage(f);
+  const frozenRecipe = JSON.parse(JSON.stringify(f.command.recipe));
+  let startPayload;
+  const start = f.driver.start.bind(f.driver);
+  f.driver.start = async payload => { startPayload = payload; return start(payload); };
+  await f.bridge.execute(f.command);
+  assert.equal(f.original.starts, 1); assert.equal(f.journal.value.commands[f.command.id].phase, 'observed');
+  assert.deepEqual(f.command.recipe, frozenRecipe, 'inference never edits the already-uploaded immutable recipe');
+  assert.deepEqual(startPayload.print.ams_mapping, [0, 1], 'every old palette ID keeps its explicitly reviewed physical slot');
+  assert.ok(!f.events.some(event => ['upload', 'download', 'prepare'].includes(event)));
+});
+
+test('uploaded usage compatibility never relaxes known usage or the rest of the inspected palette identity', async t => {
+  const cases = {
+    'known usage cannot become unknown': f => legacyUploadedUsage(f, { declared: [false, true], actual: null }),
+    'known true cannot become false': f => legacyUploadedUsage(f, { declared: [true, false], actual: [2] }),
+    'known false cannot become true': f => legacyUploadedUsage(f, { declared: [false, true], actual: [1] }),
+    'palette colour remains exact': f => { const data = legacyUploadedUsage(f); data.source.project.filament_colour[0] = '#00FF00'; },
+    'palette material remains exact': f => { const data = legacyUploadedUsage(f); data.source.project.filament_type[0] = 'PETG'; },
+    'palette extruder remains exact': f => { const data = legacyUploadedUsage(f); data.source.slice.filament_maps = '1;2'; },
+    'palette size remains exact': f => { const data = legacyUploadedUsage(f); data.source.project = { filament_type: ['PLA'], filament_colour: ['#000000'] }; data.source.unslicedUsedFilamentIndices = [1]; },
+    'all old palette slots remain mapped': f => { legacyUploadedUsage(f); f.command.recipe.filamentSlots.pop(); f.command.recipe.filamentRouting.pop(); },
+  };
+  for (const [name, change] of Object.entries(cases)) {
+    const f = uploadedStartFixture(t); change(f);
+    await f.bridge.execute(f.command);
+    assert.equal(f.original.starts, 0, name); assert.equal(f.results.at(-1).status, 'failed', name);
+    assert.equal(f.bridge.controller.getOwnership({ printerId: f.driver.config.serial }).phase, 'uploaded', name);
+    assert.ok(!f.events.some(event => ['upload', 'download', 'prepare'].includes(event)), name);
+  }
+});
+
 test('uploaded-file starts wait through preparation reports without another file transfer or start attempt', async t => {
   let afterStart = 0;
   const f = uploadedStartFixture(t, { onStart() {}, onStatus({ driver, starts }) {

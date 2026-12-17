@@ -1,6 +1,7 @@
 const crypto = require('node:crypto');
 const { canReworkSheetRow } = require('./printQueueService');
 const { availableFeeds, suggestSlots } = require('./fdmFilamentRouting');
+const { FDM_FILAMENT_USAGE_VERSION } = require('./fdmSlicer');
 
 const MODELS = new Set(['H2S', 'H2D', 'X1C']);
 const TELEMETRY_STATES = new Set(['idle', 'printing', 'paused', 'finished', 'failed', 'offline']);
@@ -329,7 +330,15 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
       const recipe = { ...decode(row.recipeJson), revision: row.revision, createdAt: row.createdAt, updatedAt: row.updatedAt };
       const inspected = db.prepare('SELECT * FROM fdm_recipe_inspections WHERE shop=? AND recipeId=?').get(shop, row.id);
       if (inspected && inspected.recipeRevision === row.revision && inspected.sourceFileUrl === recipe.sourceFileUrl
-        && inspected.plateIndex === recipe.plateIndex) recipe.inspection = { ...decode(inspected.inspectionJson), id: inspected.id, createdAt: inspected.createdAt };
+        && inspected.plateIndex === recipe.plateIndex) {
+        const inspection = decode(inspected.inspectionJson);
+        // Old unknown palette usage must be read again before a future dispatch.
+        // Existing runs retain their frozen recipe and physical spool mapping.
+        const needsRefresh = inspection.filamentDefinitions?.some(entry => entry.used == null)
+          && inspection.filamentUsageVersion !== FDM_FILAMENT_USAGE_VERSION;
+        if (needsRefresh) recipe.inspectionNeedsRefresh = true;
+        else recipe.inspection = { ...inspection, id: inspected.id, createdAt: inspected.createdAt };
+      }
       return recipe;
     });
   function withPreparedSource(recipe) {
@@ -374,13 +383,15 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
       ...(variant ? { variantKey: variant.key } : {}), requiresInspection: true, requiresMapping: false, requiredFilaments: [] };
     const used = definitions.filter(definition => definition.used !== false);
     const required = used.length ? used : definitions;
-    const single = required.length === 1 && required[0].used === true && definitions.every(definition => typeof definition.used === 'boolean');
+    const usageKnown = definitions.every(definition => typeof definition.used === 'boolean');
+    const single = required.length === 1 && required[0].used === true && usageKnown;
     const feeds = availableFeeds(status, clock()).filter(feed => feed.verified && feed.material === recipe.material);
     const requiredFilaments = required.map(definition => {
       const desiredName = single ? variant?.variantTitle || recipe.colour || '' : '';
       const desiredHex = desiredName ? null : single ? recipe.colourHex || definition.colourHex : definition.colourHex;
       const suggestions = suggestSlots({ name: desiredName, colourHex: desiredHex }, feeds).suggestedSlots;
       return { filamentIndex: definition.filamentIndex,
+        material: definition.material, colourHex: definition.colourHex,
         label: single ? variant?.variantTitle || recipe.colour || (definition.colourHex === '#000000' ? 'Black' : definition.colourHex) || 'Print filament'
           : `File filament ${definition.filamentIndex}${definition.colourHex ? ` · ${definition.colourHex}` : ''}`,
         ...(suggestions.length === 1 ? { automaticSlot: suggestions[0] } : {}), choices: feeds.map(feed => ({
@@ -388,7 +399,7 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
           material: feed.material, colourHex: feed.colourHex })) };
     });
     return { recipeId: recipe.id, ...(variant ? { variantKey: variant.key } : {}),
-      mode: single ? 'single_colour' : 'multi_colour', requiresInspection: false,
+      mode: single ? 'single_colour' : 'multi_colour', usageKnown, requiresInspection: false,
       requiresMapping: !single || requiredFilaments.some(entry => !entry.automaticSlot), requiredFilaments,
       ...(feeds.length ? {} : { blockReason: 'Load PLA in the required AMS slots and wait for fresh filament information.' }) };
   }
@@ -1061,10 +1072,14 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
         return readRecipes(tenant).find(entry => entry.id === id);
       }).immediate();
     },
-    saveFdmRecipeInspection({ shop, recipeId, recipeRevision, sourceFileUrl, plateIndex, sourceSha256, hasGcode, preparedFile, filamentDefinitions }) {
+    saveFdmRecipeInspection({ shop, recipeId, recipeRevision, sourceFileUrl, plateIndex, sourceSha256, hasGcode, preparedFile, filamentDefinitions,
+      filamentUsageVersion = FDM_FILAMENT_USAGE_VERSION }) {
       const tenant = normalizeShop(shop), id = required(recipeId, 'recipe ID');
       if (hasGcode !== undefined && typeof hasGcode !== 'boolean') {
         throw error('The file does not provide valid sliced-file metadata.', 'FDM_INSPECTION_INVALID', 422);
+      }
+      if (filamentUsageVersion !== FDM_FILAMENT_USAGE_VERSION) {
+        throw error('Read this file again to refresh its filament usage.', 'FDM_INSPECTION_INVALID', 422);
       }
       if (!/^[a-f0-9]{64}$/.test(sourceSha256 || '') || !Array.isArray(filamentDefinitions)
         || filamentDefinitions.length < 1 || filamentDefinitions.length > 16
@@ -1082,7 +1097,7 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
           throw error('The recipe changed while its file was being read. Inspect it again.', 'FDM_INSPECTION_STALE');
         }
         const selectedFile = preparedFileReference(preparedFile, recipe, hasGcode);
-        const inspection = { sourceSha256, ...(hasGcode === undefined ? {} : { hasGcode }),
+        const inspection = { sourceSha256, filamentUsageVersion, ...(hasGcode === undefined ? {} : { hasGcode }),
           ...(selectedFile ? { preparedFile: selectedFile } : {}), filamentCount: filamentDefinitions.length,
           filamentDefinitions: filamentDefinitions.map(entry => ({ filamentIndex: entry.filamentIndex,
             material: entry.material == null ? null : material(entry.material),
