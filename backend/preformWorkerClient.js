@@ -152,12 +152,28 @@ function createPreformWorkerClient({ fetchImpl = fetch, env = process.env, sleep
         .some(items => Array.isArray(items) && items.some(item => Array.isArray(item?.childItems)
           && item.childItems.some(child => child && Object.prototype.hasOwnProperty.call(child, 'preformBuildQuantity')
             && Number(child.preformBuildQuantity) !== Number(child.quantity))));
-      async function requireComponentSelectionSupport() {
-        if (!hasComponentExclusions && !hasComponentQuantityReductions) return;
+      // Saved scenes and update/overstock payloads can retain a custom source
+      // even without an items array. Check the exact submitted JSON snapshot,
+      // including its manifest, before any job can reach an older worker.
+      const pending = [snapshot];
+      let hasCustomFile = false;
+      while (pending.length && !hasCustomFile) {
+        const value = pending.pop();
+        if (!value || typeof value !== 'object') continue;
+        if (String(value.sourceType || '').toLowerCase() === 'custom'
+          || typeof value.customFileUrl === 'string' && value.customFileUrl.trim()
+          || typeof value.customFileName === 'string' && value.customFileName.trim()) hasCustomFile = true;
+        else for (const entry of Object.values(value)) if (entry && typeof entry === 'object') pending.push(entry);
+      }
+      async function requireWorkerCapabilities() {
+        if (!hasComponentExclusions && !hasComponentQuantityReductions && !hasCustomFile) return;
         const requiredVersion = hasComponentQuantityReductions ? 2 : 1;
-        const unsupported = () => {
-          const error = workerError('Update the PreForm worker before preparing builds with selected sub-SKU quantities. No build job was submitted.',
-            409, 'PREFORM_COMPONENT_WORKER_UPDATE_REQUIRED');
+        const unsupported = (custom = hasCustomFile) => {
+          const error = custom
+            ? workerError('Update the PreForm worker before preparing uploaded custom files. The worker must keep each upload separate from catalogue parts. No build job was submitted.',
+              409, 'PREFORM_CUSTOM_FILE_WORKER_UPDATE_REQUIRED')
+            : workerError('Update the PreForm worker before preparing builds with selected sub-SKU quantities. No build job was submitted.',
+              409, 'PREFORM_COMPONENT_WORKER_UPDATE_REQUIRED');
           error.mayStillBeRunning = false;
           return error;
         };
@@ -168,7 +184,11 @@ function createPreformWorkerClient({ fetchImpl = fetch, env = process.env, sleep
           error.mayStillBeRunning = false;
           throw error;
         }
-        if (!Number.isSafeInteger(data?.capabilities?.componentSelection) || data.capabilities.componentSelection < requiredVersion) throw unsupported();
+        if (hasCustomFile && (!Number.isSafeInteger(data?.capabilities?.customFileIsolation)
+          || data.capabilities.customFileIsolation < 1)) throw unsupported(true);
+        if ((hasComponentExclusions || hasComponentQuantityReductions)
+          && (!Number.isSafeInteger(data?.capabilities?.componentSelection)
+            || data.capabilities.componentSelection < requiredVersion)) throw unsupported(false);
       }
       const statusPath = `/v1/jobs/${encodeURIComponent(id)}?${new URLSearchParams({ shop: key })}`;
       async function readStatus() {
@@ -196,7 +216,7 @@ function createPreformWorkerClient({ fetchImpl = fetch, env = process.env, sleep
           catch (error) { if (error.status !== 404) throw error; }
         }
         if (!data) {
-          await requireComponentSelectionSupport();
+          await requireWorkerCapabilities();
           try {
             data = await request('/v1/jobs', { method: 'POST', body: { id, shop: key, operation, payload: snapshot }, config, deadline });
           } catch (error) {

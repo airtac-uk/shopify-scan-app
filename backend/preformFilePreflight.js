@@ -11,19 +11,28 @@ function stable(value) {
   return value;
 }
 
+function isCustomPreformFile(part = {}) {
+  const type = String(part.sourceType || '').trim().toLowerCase();
+  return type === 'custom' || !type && Boolean(part.customFileUrl);
+}
+
+function getCustomPreformFileKey(part = {}) {
+  const url = String(part.customFileUrl || '').trim();
+  const match = /\/file\/d\/([^/?#]+)|[?&]id=([^&#]+)/i.exec(url);
+  let id = match?.[1] || match?.[2] || '';
+  try { id = decodeURIComponent(id); } catch (_) { id = ''; }
+  if (!url && !id) id = String(part.driveFileId || part.driveFile?.id || '').trim();
+  if (id) return `DRIVEFILE:${Buffer.from(id).toString('hex').toUpperCase()}`;
+  if (!url && /^DRIVEFILE:(?:[0-9A-F]{2})+$/i.test(part.orientationKey || '')) return String(part.orientationKey).toUpperCase();
+  // Missing uploads stay separate by their source cards; a basename or SKU
+  // must never substitute for the exact file selected by an operator.
+  return `CUSTOM:${sha256(JSON.stringify([url, part.queueItemIds || [], part.title || '']))}`;
+}
+
 function filePartKey(part = {}) {
-  const sourceType = part.sourceType === 'custom' ? 'custom' : 'catalog';
+  const sourceType = isCustomPreformFile(part) ? 'custom' : 'catalog';
   const sku = String(part.sku || '').trim().toUpperCase();
-  let identity = String(part.orientationKey || sku).trim();
-  if (!identity && sourceType === 'custom') {
-    const url = String(part.customFileUrl || '');
-    const match = /\/file\/d\/([^/?#]+)|[?&]id=([^&#]+)/i.exec(url);
-    if (match) {
-      let id = match[1] || match[2];
-      try { id = decodeURIComponent(id); } catch (_) {}
-      identity = `DRIVEFILE:${Buffer.from(id).toString('hex').toUpperCase()}`;
-    } else identity = `CUSTOM:${sha256(url || String(part.title || ''))}`;
-  }
+  const identity = sourceType === 'custom' ? getCustomPreformFileKey(part) : String(part.orientationKey || sku).trim();
   return JSON.stringify([sourceType, identity, part.purpose === 'overstock' ? 'overstock' : 'queued']);
 }
 
@@ -45,11 +54,12 @@ function publicEntry(value, { redact } = {}) {
     ? { id: publicText(value.driveFile.id, 1024, redact), name: publicText(value.driveFile.name, 1024, redact),
       modifiedTime: publicText(value.driveFile.modifiedTime, 100, redact), size: publicText(value.driveFile.size, 100, redact) } : null;
   const status = STATUSES.has(value.status) ? value.status : 'missing';
-  return { key, sku: publicText(value.sku, 2048, redact), title: publicText(value.title || value.sku, 2048, redact),
+  const custom = isCustomPreformFile(value), customKey = custom ? getCustomPreformFileKey(value) : '';
+  return { key, sku: custom ? '' : publicText(value.sku, 2048, redact), title: publicText(value.title || value.sku, 2048, redact),
     quantity: Number.isSafeInteger(quantity) && quantity > 0 ? quantity : 1,
-    sourceType: value.sourceType === 'custom' ? 'custom' : 'catalog',
+    sourceType: custom ? 'custom' : 'catalog',
     purpose: value.purpose === 'overstock' ? 'overstock' : 'queued',
-    orientationKey: publicText(value.orientationKey || value.sku, 2048, redact), status,
+    orientationKey: publicText(custom ? customKey.startsWith('DRIVEFILE:') ? customKey : '' : value.orientationKey || value.sku, 2048, redact), status,
     ...(value.reason ? { reason: publicText(value.reason, 1000, redact) } : {}),
     ...(value.orientationStatus ? { orientationStatus: value.orientationStatus === 'stale' ? 'stale'
       : value.orientationStatus === 'current' ? 'current' : 'missing' } : {}),
@@ -90,4 +100,4 @@ function normalizePreformFileCheck(value, options = {}) {
   return summarize(value.fingerprint.toLowerCase(), entries);
 }
 
-module.exports = { filePartKey, createPreformFileCheck, normalizePreformFileCheck };
+module.exports = { filePartKey, createPreformFileCheck, normalizePreformFileCheck, isCustomPreformFile, getCustomPreformFileKey };

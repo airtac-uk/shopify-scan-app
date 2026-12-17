@@ -5816,13 +5816,16 @@ router.get('/api/print-queue', async (req, res) => {
 
     const queueKey = getPrintQueueKeyFromRequest(req);
     const queueConfig = getPrintQueueConfig(queueKey);
-    const storedItems = sessionsStore.getPrintQueueItems({
+    let storedItems = sessionsStore.getPrintQueueItems({
       shop: auth.shop,
       queueKey,
       completeLimit: 80,
     });
     const sheet = await fetchPickListSheet();
     if (queueKey === 'fdm') sessionsStore.syncFdmReworkFlags({ shop: auth.shop, skuMap: sheet.skuMap });
+    if (queueKey === 'sls' && sessionsStore.syncPreformQueueRequirements?.({
+      shop: auth.shop, skuMap: sheet.skuMap, notesLoaded: sheet.notesLoaded,
+    }).updatedCount) storedItems = sessionsStore.getPrintQueueItems({ shop: auth.shop, queueKey, completeLimit: 80 });
     const componentSelections = queueKey === 'sls' ? sessionsStore.getPreformQueueItemComponentSelections?.({ shop: auth.shop }) || {} : {};
     const items = applySheetReworkFlags({ items: storedItems, skuMap: sheet.skuMap })
       .map(item => attachPreformQueueComponentSelection(item, componentSelections[item.id]));
@@ -6463,11 +6466,12 @@ router.post('/api/print-queue/preform-build', async function preparePrintQueueBu
         error: 'A build operation is already running. Follow its progress before starting another.' });
     }
 
+    const sheet = await fetchPickListSheetWithSecondaryLocations(auth.shop);
+    sessionsStore.syncPreformQueueRequirements?.({ shop: auth.shop, skuMap: sheet.skuMap, notesLoaded: sheet.notesLoaded });
     const storedQueueItems = sessionsStore.getActivePrintQueueItems({
       shop: auth.shop,
       queueKey,
     });
-    const sheet = await fetchPickListSheetWithSecondaryLocations(auth.shop);
     const queueItems = applySheetReworkFlags({ items: storedQueueItems, skuMap: sheet.skuMap });
     const reservations = sessionsStore.getPrintBuildReservations({ shop: auth.shop });
     const eligibleItems = queueItems.filter((item) => isPreformQueueItemEligible(item) && item.stageKey === DEFAULT_PRINT_QUEUE_STAGE && !reservations[item.id]);

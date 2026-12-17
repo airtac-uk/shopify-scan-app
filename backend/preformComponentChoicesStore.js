@@ -9,13 +9,14 @@ function createPreformComponentChoicesStore(db, { now = () => new Date() } = {})
     confirmedBy TEXT,confirmedAt TEXT NOT NULL,PRIMARY KEY(shop,queueItemId)
   )`);
   const rowItem = row => ({ id: row.id, sku: row.sku, rootSku: row.rootSku, parentSku: row.parentSku,
+    sourceType: row.sourceType, customFileName: row.customFileName, customFileUrl: row.customFileUrl,
     quantity: row.quantity, childItems: JSON.parse(row.childItemsJson || '[]') });
   const readCard = (shop, id) => db.prepare('SELECT * FROM print_queue_items WHERE shop=? AND id=? AND removedAt IS NULL').get(shop, id);
   return {
     getPreformComponentChoices({ shop, items = [] }) {
       const wanted = new Map(items.map(item => [Number(item.id), item])), result = {};
       if (!wanted.size) return result;
-      const saved = db.prepare(`SELECT c.*,q.id,q.sku,q.rootSku,q.parentSku,q.quantity,q.childItemsJson
+      const saved = db.prepare(`SELECT c.*,q.*
         FROM preform_component_choices c JOIN print_queue_items q ON q.shop=c.shop AND q.id=c.queueItemId
         WHERE c.shop=? AND q.removedAt IS NULL`).all(shop);
       for (const row of saved) {

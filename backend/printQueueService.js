@@ -154,6 +154,7 @@ function getComponentItems(row) {
       .map((component) => ({
         sku: normalizeSku(component?.sku),
         quantityMultiplier: parsePositiveInteger(component?.quantityMultiplier, 1),
+        note: String(component?.note || '').trim(),
       }))
       .filter((component) => component.sku);
   }
@@ -162,6 +163,7 @@ function getComponentItems(row) {
     .map((componentSku) => ({
       sku: normalizeSku(componentSku),
       quantityMultiplier: 1,
+      note: '',
     }))
     .filter((component) => component.sku);
 }
@@ -231,10 +233,13 @@ function collectPrintableSkuWithChildren({
   seen = new Set(),
   includeCurrent = false,
   rootQuantity = null,
+  explicitMultiplier = 1,
+  componentNote = '',
 }) {
   const normalizedSku = normalizeSku(sku);
   if (!normalizedSku || seen.has(normalizedSku)) return [];
 
+  seen = new Set(seen);
   seen.add(normalizedSku);
   const sheetRow = skuMap.get(normalizedSku);
   const row = serializeSheetRow({
@@ -246,11 +251,17 @@ function collectPrintableSkuWithChildren({
   });
   const baseQuantity = rootQuantity == null ? row.defaultQuantity : rootQuantity;
   const isRootRow = !normalizeSku(parentSku);
-  const noteMultiplier = isRootRow ? 1 : row.noteQuantityMultiplier;
+  // Quantity notes belong to this occurrence's PL cell on its immediate
+  // parent row. Never borrow the component SKU's own handling note.
+  const note = isRootRow ? row.note : componentNote;
+  const noteMultiplier = isRootRow ? 1 : getNoteQuantityMultiplier(note);
+  const quantityMultiplier = parsePositiveInteger(explicitMultiplier, 1) * noteMultiplier;
   const rowWithQuantity = {
     ...row,
-    printQuantity: parsePositiveInteger(baseQuantity * noteMultiplier, 1),
-    quantityMultiplier: noteMultiplier,
+    note,
+    noteQuantityMultiplier: noteMultiplier,
+    printQuantity: parsePositiveInteger(baseQuantity * quantityMultiplier, 1),
+    quantityMultiplier,
   };
 
   const childRows = row.componentItems.flatMap((component) => collectPrintableSkuWithChildren({
@@ -261,6 +272,10 @@ function collectPrintableSkuWithChildren({
     parentSku: normalizedSku,
     seen,
     rootQuantity: baseQuantity,
+    // Explicit BOM quantities carry down the path; a note describes only
+    // its own picked component, matching the order pick-list expansion.
+    explicitMultiplier: explicitMultiplier * component.quantityMultiplier,
+    componentNote: component.note,
   }));
 
   return includeCurrent || isPrintableSheetRow(sheetRow, queueKey)
@@ -366,13 +381,41 @@ function isManualCadQueueItem(item) {
   return item?.sourceType === 'custom' && /\.(step|stp)$/i.test(String(item.customFileName || ''));
 }
 
-function applySheetReworkFlags({ items, skuMap }) {
+function refreshQueuedComponentQuantities({ item, skuMap }) {
+  const [current] = buildPrintQueueItemsForCatalogSku({ skuMap, sku: item.rootSku || item.sku,
+    quantity: item.quantity, queueKey: item.queueKey });
+  if (!current) return item;
+  const key = part => JSON.stringify([normalizeSku(part.parentSku || item.rootSku || item.sku), normalizeSku(part.sku)]);
+  const occurrences = new Map();
+  for (const child of current.childItems) {
+    const id = key(child), matches = occurrences.get(id) || [];
+    matches.push(child); occurrences.set(id, matches);
+  }
+  // Keep queue child indices stable: saved choices and build reservations use
+  // them as identities. A sheet refresh updates matching occurrences only.
+  return { ...item, childItems: (item.childItems || []).map(child => {
+    const currentChild = occurrences.get(key(child))?.shift();
+    return currentChild ? { ...child, quantity: currentChild.quantity,
+      quantityMultiplier: currentChild.quantityMultiplier, notes: currentChild.notes } : child;
+  }) };
+}
+
+function applySheetReworkFlags({ items, skuMap, refreshComponentQuantities = false }) {
   const flagPart = (part) => {
     const row = skuMap.get(normalizeSku(part.sku));
     return { ...part, isRework: row ? canReworkSheetRow(row) : Boolean(part.isRework),
       requiresCage: row ? canCageSheetRow(row) : part.requiresCage === true };
   };
-  return items.map((item) => ({ ...flagPart(item), childItems: (item.childItems || []).map(flagPart) }));
+  return items.map((item) => {
+    if (String(item.sourceType || '').toLowerCase() === 'custom') {
+      // Raw upload metadata is retained for source validation. Catalogue BOM
+      // children are ignored by the custom-file build/review paths.
+      return { ...item, isRework: false, requiresCage: item.requiresCage === true, childItems: item.childItems || [] };
+    }
+    const current = refreshComponentQuantities && item.stageKey === DEFAULT_PRINT_QUEUE_STAGE && !item.savedBuild
+      ? refreshQueuedComponentQuantities({ item, skuMap }) : item;
+    return { ...flagPart(current), childItems: (current.childItems || []).map(flagPart) };
+  });
 }
 
 module.exports = {

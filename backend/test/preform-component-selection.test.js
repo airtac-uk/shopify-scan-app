@@ -80,6 +80,23 @@ test('root-only files and prototypes remain automatic while rework-only and manu
   assert.deepEqual(applyPreformComponentSelection({ items: rootOnly, review: empty }).map(card => card.id), [1, 2]);
 });
 
+test('a custom upload sharing a catalogue SKU never asks for that SKU’s component quantities', () => {
+  const upload = item(1, 'ADAPTER', [child('LIPS', 200)], { sourceType: 'custom', quantity: 3,
+    customFileName: 'ADAPTER.stl', customFileUrl: 'https://drive.google.com/file/d/exact-upload/view' });
+  const catalogue = item(2, 'ADAPTER', [child('LIPS', 8)]);
+  const review = reviewFor([upload, catalogue]);
+  assert.equal(review.groups.length, 1);
+  assert.deepEqual(review.groups[0].queueItemIds, [2]);
+  assert.equal(review.componentQuantity, 8);
+  const chosen = select([upload, catalogue], review, []);
+  assert.equal(chosen[0].sourceType, 'custom');
+  assert.equal(chosen[0].quantity, 3);
+  assert.deepEqual(chosen[0].childItems, upload.childItems, 'custom source data is retained without becoming selectable catalogue work');
+  const { getPreformComponentSourceSignature: signature } = require('../preformComponentSelection');
+  assert.notEqual(signature(upload), signature({ ...upload, customFileUrl: 'https://drive.google.com/file/d/different-upload/view' }));
+  assert.notEqual(signature(upload), signature({ ...upload, sourceType: 'catalog' }));
+});
+
 test('scope, source changes and current stock locations invalidate the component selection receipt', () => {
   const items = [item(1, 'A', [child('B')])];
   const base = reviewFor(items, sheet([['A', { location: 'A-1-A' }], ['B', { secondaryLocation: 'B-1-A' }]]));

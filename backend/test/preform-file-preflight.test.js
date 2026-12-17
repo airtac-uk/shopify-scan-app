@@ -50,6 +50,20 @@ test('part keys distinguish overstock and custom files without exposing URL cred
   assert.doesNotMatch(filePartKey({ sourceType: 'custom', customFileUrl: 'https://example.com?token=private' }), /private|https/);
 });
 
+test('an uploaded file identity overrides matching catalogue SKU, basename and stale orientation labels', () => {
+  const uploaded = { sourceType: 'custom', sku: 'A', title: 'A.stl', orientationKey: 'A',
+    driveFileId: 'catalogue-file-A', customFileUrl: 'https://drive.google.com/file/d/Upload_Case_1/view' };
+  const expected = `DRIVEFILE:${Buffer.from('Upload_Case_1').toString('hex').toUpperCase()}`;
+  assert.equal(JSON.parse(filePartKey(uploaded))[1], expected);
+  assert.notEqual(filePartKey(uploaded), filePartKey({ sku: 'A' }));
+  assert.notEqual(filePartKey(uploaded), filePartKey({ ...uploaded, customFileUrl: 'https://drive.google.com/file/d/Upload_Case_2/view' }));
+  assert.equal(filePartKey(uploaded), filePartKey({ ...uploaded, sourceType: ' CUSTOM ', customFileUrl: 'https://drive.google.com/open?id=Upload_Case_1' }));
+  const entry = createPreformFileCheck({ entries: [{ ...uploaded, quantity: 3, status: 'ready', driveFile: { id: 'Upload_Case_1', name: 'A.stl' } }] }).entries[0];
+  assert.equal(entry.sku, ''); assert.equal(entry.orientationKey, expected); assert.equal(entry.quantity, 3);
+  assert.notEqual(filePartKey({ sourceType: 'custom', title: 'A.stl', queueItemIds: [1] }),
+    filePartKey({ sourceType: 'custom', title: 'A.stl', queueItemIds: [2] }));
+});
+
 test('worker normalization bounds data, rebuilds summaries and strips paths, tokens and unknown fields', () => {
   const original = createPreformFileCheck({ entries: [part('A', { status: 'missing', reason: 'Download denied' })] });
   const result = normalizePreformFileCheck({ ...original, entries: [{ ...original.entries[0],

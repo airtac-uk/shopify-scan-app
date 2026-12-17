@@ -121,7 +121,11 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, fetchCompo
   const router = express.Router();
   const updating = new Set();
   const recoveryChecks = new Map();
-  const componentSheet = shop => fetchComponentSheet ? fetchComponentSheet({ shop }) : fetchSheet();
+  const componentSheet = async shop => {
+    const sheet = await (fetchComponentSheet ? fetchComponentSheet({ shop }) : fetchSheet());
+    store.syncPreformQueueRequirements?.({ shop, skuMap: sheet.skuMap, notesLoaded: sheet.notesLoaded });
+    return sheet;
+  };
   function queueComponentReview(auth, operation, project, items, sheet) {
     return createPreformComponentReview({ items, skuMap: sheet.skuMap,
       choices: store.getPreformComponentChoices?.({ shop: auth.shop, items }) || {},

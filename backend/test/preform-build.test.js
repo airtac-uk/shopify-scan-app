@@ -42,7 +42,7 @@ test('Default never falls back to Legacy when the current profile is unavailable
   assert.equal(f.calls.some((call) => call.path === '/v1/scene/create/'), false);
 });
 
-function fixture(t, { files = [file('A'), file('B')], capacity = 2, partMassKg = .012, mutatePack, failPath, failDownload, failDriveLookup = false, rejectOrientation = null, rejectExport = null, materialSettings = null, modelBuffer = triangleStl, formModels = [{ name: 'A', orientation: { x: -64, y: 180, z: -63 }, scale: 1.25, texture: { pattern: 'rough', strength: .2 } }], onOpenScene = () => {}, env = {} } = {}) {
+function fixture(t, { files = [file('A'), file('B')], capacity = 2, partMassKg = .012, mutatePack, failPath, failDownload, failDriveLookup = false, rejectOrientation = null, rejectExport = null, materialSettings = null, modelBuffer = triangleStl, fileBuffers = {}, formModels = [{ name: 'A', orientation: { x: -64, y: 180, z: -63 }, scale: 1.25, texture: { pattern: 'rough', strength: .2 } }], onOpenScene = () => {}, env = {} } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'preform-build-test-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const calls = [];
@@ -50,13 +50,13 @@ function fixture(t, { files = [file('A'), file('B')], capacity = 2, partMassKg =
   const forms = [];
   let sceneSequence = 0;
   let modelSequence = 0;
-  const response = (data = {}, status = 200) => ({
+  const response = (data = {}, status = 200, bytes = modelBuffer) => ({
     ok: status < 400, status,
     json: async () => data,
-    buffer: async () => modelBuffer,
+    buffer: async () => bytes,
     text: async () => JSON.stringify(data),
-    headers: new Map([['content-type', 'application/octet-stream'], ['content-length', String(modelBuffer.length)]]),
-    body: require('node:stream').Readable.from(modelBuffer),
+    headers: new Map([['content-type', 'application/octet-stream'], ['content-length', String(bytes.length)]]),
+    body: require('node:stream').Readable.from(bytes),
   });
   const fetch = async (url, options = {}) => {
     const target = new URL(url);
@@ -66,7 +66,7 @@ function fixture(t, { files = [file('A'), file('B')], capacity = 2, partMassKg =
     if (target.hostname === 'www.googleapis.com') {
       if (failDriveLookup) return response({ error: { message: 'Drive unavailable' } }, 503);
       const id = target.pathname.split('/').pop();
-      if (target.searchParams.get('alt') === 'media') return response({}, id === failDownload ? 500 : 200);
+      if (target.searchParams.get('alt') === 'media') return response({}, id === failDownload ? 500 : 200, fileBuffers[id] || modelBuffer);
       if (target.pathname.endsWith('/files')) return response({ files });
       return response(files.find((entry) => entry.id === id));
     }
@@ -750,6 +750,86 @@ test('uploaded custom STLs preserve their job name, quantity and special instruc
   assert.equal(result.preform.importedCount, 3);
   assert.ok(result.preform.builds.flatMap((build) => build.jobs).every((job) => job.title === custom.title && job.notes === custom.notes && job.driveFileId === uploaded.id));
   assert.ok(result.preform.builds.flatMap((build) => build.parts).every((part) => part.notes === custom.notes));
+});
+
+test('custom uploads matching catalogue names use only their exact file, requested quantity and file orientation despite stale SKU or BOM metadata', async t => {
+  const uploaded = file('A', { id: 'Uploaded_A_Exact', name: 'A.stl', appProperties: { printQueueUpload: 'true' } });
+  const f = fixture(t, { files: [file('A'), file('B'), uploaded] });
+  const custom = item('A', 3, { id: 90, sourceType: 'custom', rootSku: 'A', parentSku: 'A', title: 'A', customFileName: 'A.stl',
+    customFileUrl: `https://drive.google.com/file/d/${uploaded.id}/view`, notes: '4PCS; prototype', rsq: 60,
+    childItems: [{ sku: 'B', quantity: 240, notes: '4PCS', quantityMultiplier: 4 }] });
+  const key = `DRIVEFILE:${Buffer.from(uploaded.id).toString('hex').toUpperCase()}`;
+  assert.deepEqual(clean(f.service.getPrintQueueOrientationKeys([custom])), [key]);
+  await assert.rejects(f.prepare([custom]), error => error.code === 'PRINT_ORIENTATION_REQUIRED'
+    && error.orientationRequired.length === 1 && error.orientationRequired[0].sku === key);
+  assert.equal(f.mediaCalls().length, 0); assert.equal(f.preformCalls().length, 0);
+  const settings = { partOrientations: { [key]: saved(uploaded) } };
+  const check = await f.service.getPreformBuildPreflight({ items: [custom], settings });
+  assert.equal(check.entries.length, 1); assert.equal(check.entries[0].sourceType, 'custom');
+  assert.equal(check.entries[0].sku, ''); assert.equal(check.entries[0].quantity, 3);
+  assert.equal(check.entries[0].driveFile.id, uploaded.id);
+  assert.equal(f.calls.filter(call => call.path === '/drive/v3/files').length, 0, 'custom uploads never search by catalogue basename');
+  const result = await f.prepare([custom], settings);
+  assert.equal(result.manifest.modelInstanceCount, 3);
+  assert.ok(result.manifest.preformBuilds.flatMap(build => build.jobs).every(job => job.sourceType === 'custom'
+    && job.sku === '' && job.driveFileId === uploaded.id && job.customFileUrl === custom.customFileUrl));
+  assert.ok(result.manifest.preformBuilds.flatMap(build => build.parts).every(part => part.customFileUrl === custom.customFileUrl));
+  assert.equal(custom.childItems[0].quantity, 240, 'raw source snapshot remains unchanged for reservation validation');
+});
+
+test('same-named custom and catalogue requests never merge geometry, BOM quantities or orientation identity', async t => {
+  const uploaded = file('A', { id: 'Uploaded_A_Exact', name: 'A.stl', modifiedTime: '2030-01-01', appProperties: { printQueueUpload: 'true' } });
+  const customBytes = Buffer.from(triangleStl.toString().replace('vertex 1 0 0', 'vertex 2 0 0'));
+  const f = fixture(t, { files: [uploaded, file('A'), file('B')], capacity: 2, fileBuffers: { [uploaded.id]: customBytes } });
+  const custom = item('A', 3, { id: 90, sourceType: 'custom', title: 'A', customFileName: 'A.stl',
+    customFileUrl: `https://drive.google.com/file/d/${uploaded.id}/view`, childItems: [{ sku: 'B', quantity: 100 }] });
+  const key = `DRIVEFILE:${Buffer.from(uploaded.id).toString('hex').toUpperCase()}`;
+  const result = await f.prepare([item('A', 2, { childItems: [{ sku: 'B', quantity: 4 }] }), custom],
+    { partOrientations: { A: saved(file('A')), B: saved(file('B')), [key]: saved(uploaded) } });
+  const jobs = result.manifest.preformBuilds.flatMap(build => build.jobs);
+  assert.equal(jobs.length, 9);
+  assert.equal(jobs.filter(job => job.sourceType === 'custom' && job.driveFileId === uploaded.id).length, 3);
+  assert.equal(jobs.filter(job => job.sourceType === 'catalog' && job.sku === 'A' && job.driveFileId === 'file-A').length, 2);
+  assert.equal(jobs.filter(job => job.sourceType === 'catalog' && job.sku === 'B').length, 4);
+  const customFile = result.manifest.parts.find(part => part.sourceType === 'custom');
+  const catalogueFile = result.manifest.parts.find(part => part.sourceType === 'catalog' && part.sku === 'A');
+  assert.notEqual(customFile.localPath, catalogueFile.localPath, 'same basenames must never overwrite another Drive file during download');
+  assert.deepEqual(fs.readFileSync(customFile.localPath), customBytes);
+  assert.deepEqual(fs.readFileSync(catalogueFile.localPath), triangleStl);
+});
+
+test('custom recovery and flat preflight keep separate uploaded IDs when their SKU and filenames are identical', async t => {
+  const first = file('A', { id: 'Upload_A_First', name: 'A.stl', appProperties: { printQueueUpload: 'true' } });
+  const second = file('A', { id: 'Upload_A_Second', name: 'A.stl', appProperties: { printQueueUpload: 'true' } });
+  const f = fixture(t, { files: [first, second, file('A')] });
+  const upload = (file, id, quantity) => item('A', quantity, { id, sourceType: 'custom', title: 'A',
+    customFileName: 'A.stl', customFileUrl: `https://drive.google.com/file/d/${file.id}/view` });
+  const items = [upload(first, 11, 2), upload(second, 12, 3)];
+  const keys = [first, second].map(file => `DRIVEFILE:${Buffer.from(file.id).toString('hex').toUpperCase()}`);
+  const settings = { partOrientations: { [keys[0]]: saved(first), [keys[1]]: saved(second) } };
+  const check = await f.service.getPreformBuildPreflight({ parts: items, settings });
+  assert.deepEqual(clean(check.entries.map(entry => [entry.sku, entry.quantity, entry.driveFile.id])), [['', 2, first.id], ['', 3, second.id]]);
+  const manifest = { sourceQueueItems: items, preformBuilds: [{ jobs: [{ sourceType: 'custom', sku: 'A',
+    title: 'A', customFileUrl: items[0].customFileUrl, queueItemIds: [11] }] }] };
+  const pending = f.service.getPendingPreformProjectParts(manifest);
+  assert.deepEqual(clean(pending.map(part => [part.sourceType, part.sku, part.quantity])), [['custom', '', 1], ['custom', '', 3]]);
+  const recovery = await f.service.getPreformProjectRecoveryStatus({ manifest, settings });
+  assert.deepEqual(clean(recovery.entries.map(entry => [entry.orientationKey, entry.quantity, entry.driveFile.id])),
+    [[keys[0], 1, first.id], [keys[1], 3, second.id]]);
+  assert.equal(f.calls.filter(call => call.path === '/drive/v3/files').length, 0);
+});
+
+test('a missing uploaded file never falls back to an available catalogue file with the same name', async t => {
+  const f = fixture(t), custom = item('A', 3, { id: 90, sourceType: 'custom', title: 'A', customFileName: 'A.stl',
+    customFileUrl: 'https://drive.google.com/file/d/Missing_Uploaded_A/view' });
+  const check = await f.service.getPreformBuildPreflight({ items: [custom], settings: f.settings });
+  assert.equal(check.missingCount, 1); assert.equal(check.orientationRequiredCount, 0);
+  assert.equal(check.entries[0].sourceType, 'custom'); assert.equal(check.entries[0].quantity, 3);
+  assert.equal(f.calls.filter(call => call.path === '/drive/v3/files').length, 0);
+  assert.equal(f.mediaCalls().length, 0); assert.equal(f.preformCalls().length, 0);
+  const cached = await f.service.getPreformBuildPreflight({ parts: [{ ...custom, _preflightSaved: true,
+    driveFileId: 'file-A', driveFileName: 'A.stl', localPath: '/tmp/legacy-cached-upload.stl', orientation: zero }], settings: f.settings });
+  assert.equal(cached.missingCount, 1); assert.match(cached.entries[0].reason, /uploaded model file could not be verified/);
 });
 
 test('uploaded prototypes precede awaited catalogue copies and stock across native capacity overflow', async t => {

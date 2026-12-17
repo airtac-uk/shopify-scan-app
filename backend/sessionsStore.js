@@ -8,6 +8,7 @@ const { createPrintOrientationRequestStore } = require('./printOrientationReques
 const { getPrintOrientationDemand } = require('./printOrientationDemand');
 const { createPreformProjectStore } = require('./preformProjects');
 const { createPreformComponentChoicesStore } = require('./preformComponentChoicesStore');
+const { createPreformQueueRequirementsStore } = require('./preformQueueRequirementsStore');
 const { createPreformTaskStore } = require('./preformTasks');
 const { createPrintQueueUploadStore } = require('./printQueueUploads');
 const { createSecondaryLocationStore } = require('./secondaryLocations');
@@ -41,6 +42,7 @@ const printOrientationRequestStore = createPrintOrientationRequestStore(db, {
 });
 const preformProjectStore = createPreformProjectStore(db);
 const preformComponentChoicesStore = createPreformComponentChoicesStore(db);
+const preformQueueRequirementsStore = createPreformQueueRequirementsStore(db);
 const preformTaskStore = createPreformTaskStore(db);
 const printQueueUploadStore = createPrintQueueUploadStore(db);
 const secondaryLocationStore = createSecondaryLocationStore(db);
@@ -1304,6 +1306,7 @@ module.exports = {
   ...printOrientationRequestStore,
   ...preformProjectStore,
   ...preformComponentChoicesStore,
+  ...preformQueueRequirementsStore,
   ...preformTaskStore,
   ...printQueueUploadStore,
   /**

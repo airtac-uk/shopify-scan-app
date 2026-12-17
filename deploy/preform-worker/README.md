@@ -10,6 +10,10 @@ The worker downloads the model files it needs from Google Drive into its own sto
 
 Original child requirements stay recorded in the source snapshot, alongside the chosen `preformBuildQuantity` and `preformBuildExcluded` flag. Geometry, packing plans, repacks, missing-part recovery and put-away use the chosen print quantity. Zero-quantity children are omitted from file/orientation requirements and put-away choices, and the print queue labels them **Not in build**. Returning a project keeps its original requirements and saved per-entry print choices for another review. Deploy the matching worker update before using reduced quantities remotely; the client requires component-selection capability version 2 before submitting those jobs.
 
+Component quantities use the note on the component's PL cell in its immediate parent's sheet row. For example, `2PCS` requests two lips per parent, combined with any explicit PL quantity. The app refreshes matching outstanding, unreserved queue requirements before review when sheet notes were loaded successfully. Saved builds and running tasks retain their source quantities.
+
+Custom uploads use their exact Google Drive file ID throughout file checks, orientation, downloads and build summaries. They never expand a matching catalogue SKU's components or inherit its quantities, even when names match. Download filenames include the Drive ID hash to keep different same-name models separate. Remote custom jobs require worker capability `customFileIsolation: 1`; update the worker before enabling those jobs. A saved build affected by an older same-name download collision must be returned to the queue and prepared again: repacking retains the existing downloaded geometry.
+
 ## Image and process startup
 
 Build from the repository root with `deploy/preform-worker/Dockerfile`. The Dockerfile pins the official Formlabs Linux/amd64 image and the same Node 20.19.6 runtime currently used by the repository:

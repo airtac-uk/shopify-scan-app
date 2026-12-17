@@ -14,7 +14,8 @@ const { CAGE_FRAME_CLEARANCE_CHECK } = require('./preformPackingValidation');
 const { createPreformModelImporter } = require('./preformModelImporter');
 const { createPreformPartMetricsCache, readNativePartMetrics, estimatePlanningCost } = require('./preformPartMetrics');
 const { createPreformCandidatePlanner, assignPlanningPriorities } = require('./preformCandidatePlanner');
-const { filePartKey, createPreformFileCheck, normalizePreformFileCheck } = require('./preformFilePreflight');
+const { filePartKey, createPreformFileCheck, normalizePreformFileCheck,
+  isCustomPreformFile, getCustomPreformFileKey } = require('./preformFilePreflight');
 const { preformBuildName } = require('./preformBuildNames');
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
@@ -744,7 +745,8 @@ async function downloadDriveFile({ file, targetDir, label }) {
   if (!file?.id) throw new Error('Missing Google Drive file id');
 
   fs.mkdirSync(targetDir, { recursive: true });
-  const localFileName = `${sanitizeFilePart(label)}__${sanitizeFilePart(file.name, 'model.stl')}`;
+  const fileIdentity = crypto.createHash('sha256').update(String(file.id)).digest('hex').slice(0, 16);
+  const localFileName = `${sanitizeFilePart(label)}__${fileIdentity}__${sanitizeFilePart(file.name, 'model.stl')}`;
   const localPath = path.join(targetDir, localFileName);
   const url = new URL(`${DRIVE_API_BASE}/files/${encodeURIComponent(file.id)}`);
   url.searchParams.set('alt', 'media');
@@ -817,6 +819,15 @@ function expandQueueItemToBuildParts(item) {
   const queueItemId = Number(item?.id);
   const sourceType = String(item?.sourceType || '').trim().toLowerCase();
 
+  if (isCustomPreformFile(item)) {
+    return [{ sourceType: 'custom', sku: '', title: String(item.title || item.customFileName || `Custom ${queueItemId || ''}`).trim(),
+      typeRaw: 'CUSTOM', requiresCage: item.requiresCage === true, notes: String(item.notes || '').trim(),
+      quantity: Math.max(1, Number(item.quantity) || 1), customFileUrl: String(item.customFileUrl || '').trim(),
+      queueItemIds: Number.isFinite(queueItemId) ? [queueItemId] : [],
+      planningSources: [{ queueItemId, quantity: Math.max(1, Number(item.quantity) || 1),
+        familyKey: `CUSTOM:${getCustomPreformFileKey(item)}`, queuedAt: item.createdAt || null }] }];
+  }
+
   if (!item?.isRework && sourceType === 'catalog' && item?.sku) {
     parts.push({
       sourceType: 'catalog',
@@ -852,22 +863,6 @@ function expandQueueItemToBuildParts(item) {
     });
   });
 
-  if (!item?.isRework && sourceType === 'custom') {
-    parts.push({
-      sourceType: 'custom',
-      sku: '',
-      title: String(item.title || item.customFileName || `Custom ${queueItemId || ''}`).trim(),
-      typeRaw: 'CUSTOM',
-      requiresCage: item.requiresCage === true,
-      notes: String(item.notes || '').trim(),
-      quantity: Math.max(1, Number(item.quantity) || 1),
-      customFileUrl: String(item.customFileUrl || '').trim(),
-      queueItemIds: Number.isFinite(queueItemId) ? [queueItemId] : [],
-      planningSources: [{ queueItemId, quantity: Math.max(1, Number(item.quantity) || 1),
-        familyKey: `CUSTOM:${item.customFileUrl || item.title}`, queuedAt: item.createdAt || null }],
-    });
-  }
-
   return parts;
 }
 
@@ -879,6 +874,10 @@ function getPrintQueueOrientationKeys(items) {
 }
 
 function getPartOrientationKey(part) {
+  if (isCustomPreformFile(part)) {
+    const key = getCustomPreformFileKey(part);
+    return key.startsWith('DRIVEFILE:') ? key : '';
+  }
   if (part?.sku) return normalizeSku(part.sku);
   const fileId = extractDriveFileId(part?.customFileUrl);
   return fileId ? `DRIVEFILE:${Buffer.from(fileId).toString('hex').toUpperCase()}` : '';
@@ -887,7 +886,8 @@ function getPartOrientationKey(part) {
 function mergeBuildParts(parts) {
   const merged = new Map();
 
-  parts.forEach((part) => {
+  parts.forEach((input) => {
+    const part = normalizeBuildPartSource(input);
     const key = getBuildPartKey(part);
     if (!merged.has(key)) {
       merged.set(key, {
@@ -908,6 +908,10 @@ function mergeBuildParts(parts) {
   });
 
   return Array.from(merged.values());
+}
+
+function normalizeBuildPartSource(part) {
+  return isCustomPreformFile(part) ? { ...part, sourceType: 'custom', sku: '', rootSku: '', parentSku: '', typeRaw: 'CUSTOM', isRework: false } : part;
 }
 
 function normalizePreformOrientation(value) {
@@ -1141,8 +1145,8 @@ function expandPartsToModelJobs(parts) {
 }
 
 function getBuildPartKey(part) {
-  return part.sourceType === 'custom'
-    ? `CUSTOM:${part.customFileUrl || part.title}`
+  return isCustomPreformFile(part)
+    ? `CUSTOM:${getCustomPreformFileKey(part)}`
     : `${part.purpose === 'overstock' ? 'OVERSTOCK' : 'SKU'}:${part.sku}`;
 }
 
@@ -1167,6 +1171,7 @@ function summarizeBuildJobs(jobs) {
         driveWebViewLink: job.driveWebViewLink,
         localPath: job.localPath,
         requiresCage: job.requiresCage === true,
+        ...(isCustomPreformFile(job) ? { customFileUrl: job.customFileUrl || '' } : {}),
       });
     }
 
@@ -2377,7 +2382,8 @@ async function inspectPreformBuildParts(buildParts, settings) {
   let checkedCount = 0;
   reportPreformProgress({ stage: 'checking_files', completed: 0, total: buildParts.length, unit: 'files' });
 
-  for (const part of buildParts) {
+  for (const input of buildParts) {
+    const part = normalizeBuildPartSource(input);
     try {
       let file = null;
       if (part._preflightSaved === true && part.localPath) {
@@ -2386,7 +2392,7 @@ async function inspectPreformBuildParts(buildParts, settings) {
         file = { id: part.driveFileId || `CACHED:${getPartOrientationKey(part)}`,
           name: part.driveFileName || path.basename(part.localPath),
           modifiedTime: part.driveModifiedTime || '', size: part.driveFileSize || '' };
-      } else if (part.sourceType === 'custom') {
+      } else if (isCustomPreformFile(part)) {
         const driveFileId = extractDriveFileId(part.customFileUrl);
         if (!driveFileId) {
           const reason = 'Custom job does not have a Google Drive file link.';
@@ -2399,11 +2405,15 @@ async function inspectPreformBuildParts(buildParts, settings) {
         file = await findDriveFileForSku(part.sku, settings);
       }
 
-      if (!file) {
+      if (!file?.id) {
         const reason = 'No matching FORM/STL/3MF file found in Google Drive.';
         missingFiles.push({ ...part, reason });
         entries.push(preflightEntry(part, { status: 'missing', reason }));
         continue;
+      }
+      if (isCustomPreformFile(part)) {
+        const uploadedFileId = extractDriveFileId(part.customFileUrl) || (part._preflightSaved === true ? part.driveFileId : '');
+        if (!uploadedFileId || file.id !== uploadedFileId) throw new Error('The uploaded model file could not be verified. Choose its original Google Drive file link again.');
       }
 
       const storedOrientation = getMatchingPartOrientation({ part, file, settings });
@@ -2455,7 +2465,7 @@ function preflightEntry(part, values) {
 }
 
 async function getPreformBuildPreflight({ items = [], parts = [], settings = {}, scope = {} } = {}) {
-  const eligibleParts = parts.filter(part => !part.isRework);
+  const eligibleParts = parts.filter(part => isCustomPreformFile(part) || !part.isRework).map(normalizeBuildPartSource);
   // Saved geometry and fresh pending quantities can share a SKU while using
   // different file revisions. Never let a cached job hide that fresh lookup.
   const saved = new Map();
@@ -2700,8 +2710,10 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
   const repacking = operation === 'repack';
   const rebuilding = operation === 'rebuild';
   const planning = repacking || rebuilding;
-  if (planning && settings.cageFlags && typeof settings.cageFlags === 'object') {
+  if (planning) {
     for (const build of builds) for (const job of build.jobs || []) {
+      if (isCustomPreformFile(job)) { Object.assign(job, normalizeBuildPartSource(job)); continue; }
+      if (!settings.cageFlags || typeof settings.cageFlags !== 'object') continue;
       const sku = normalizeSku(job.sku);
       if (sku && Object.prototype.hasOwnProperty.call(settings.cageFlags, sku)) {
         job.requiresCage = settings.cageFlags[sku] === true;

@@ -608,6 +608,19 @@ test('repacking applies the current Default profile instead of reusing a cached 
   assert.ok(f.calls.filter((call) => call.path === '/v1/scene/create/').every((call) => call.body.print_setting === 'DEFAULT'));
 });
 
+test('repacking an uploaded custom model never reapplies a matching catalogue SKU cage flag', async t => {
+  const f = fixture(t);
+  const url = 'https://drive.google.com/file/d/file-A/view';
+  Object.assign(f.project.manifest.sourceQueueItems[0], { sourceType: 'custom', customFileUrl: url, customFileName: 'A.stl' });
+  Object.assign(f.project.manifest.preformBuilds[0].jobs[0], { sourceType: 'custom', sku: 'A', customFileUrl: url, requiresCage: false });
+  const result = await f.act('repack', { settings: { ...f.settings, cageFlags: { A: true } } });
+  const [job] = result.manifest.preformBuilds[0].jobs;
+  assert.equal(job.sourceType, 'custom'); assert.equal(job.sku, '');
+  assert.equal(job.requiresCage, false); assert.equal(job.customFileUrl, url);
+  assert.equal(job.driveFileId, 'file-A');
+  assert.equal(f.calls.some(call => call.path === '/v1/scene/model/cage/'), false);
+});
+
 test('an overstock attempt that fits nothing leaves the saved project unchanged', async (t) => {
   const f = fixture(t, { capacity: 1 });
   await assert.rejects(f.act('overstock', { parts: [{ sku: 'B', quantity: 1 }] }), /None of the suggested parts fit/);

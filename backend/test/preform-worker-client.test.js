@@ -131,6 +131,88 @@ test('ordinary jobs and explicitly included children require no capability reque
   assert.equal(f.requests.length, 1); assert.equal(f.requests[0].method, 'POST');
 });
 
+test('workers without authenticated custom-file isolation support never receive uploaded model jobs', async () => {
+  const custom = { id: 1, sourceType: 'custom', sku: 'SAME-AS-CATALOGUE', quantity: 2,
+    customFileName: 'SAME-AS-CATALOGUE.3mf', customFileUrl: 'https://drive.google.com/file/d/custom-file/view',
+    childItems: [{ sku: 'CATALOGUE-CHILD', quantity: 99 }] };
+  const responses = [() => json({ success: false, error: 'Not found' }, 404),
+    () => new Response('Not found', { status: 404, headers: { 'Content-Type': 'text/html' } }),
+    ...[undefined, false, 0, '1', 1.5].map(customFileIsolation => () => json({ success: true,
+      capabilities: { componentSelection: 2, ...(customFileIsolation === undefined ? {} : { customFileIsolation }) } }))];
+  for (const response of responses) {
+    const f = fixture([response()]);
+    await assert.rejects(f.client.runJob({ ...input, payload: { items: [custom] } }), error => {
+      assert.equal(error.status, 409); assert.equal(error.code, 'PREFORM_CUSTOM_FILE_WORKER_UPDATE_REQUIRED');
+      assert.equal(error.mayStillBeRunning, false); assert.match(error.message, /upload.*separate.*catalogue/i);
+      assert.doesNotMatch(error.message, new RegExp(token)); return true;
+    });
+    assert.deepEqual(f.requests.map(request => request.method), ['GET']);
+    assert.equal(new URL(f.requests[0].url).pathname, '/v1/capabilities');
+    assert.equal(f.requests[0].headers.Authorization, `Bearer ${token}`);
+  }
+});
+
+test('custom-file guard covers preparation, incoming work, overstock, saved manifests and preview payloads', async () => {
+  const custom = { sourceType: 'custom', sku: 'A', quantity: 2, childItems: [{ sku: 'IGNORED', quantity: 99 }] };
+  const operations = [
+    ['prepare', { items: [custom] }],
+    ['update', { operation: 'fill_queue', queueItems: [custom] }],
+    ['update', { operation: 'overstock', parts: [custom] }],
+    ['update', { operation: 'repack', project: { manifest: { sourceQueueItems: [custom] } } }],
+    ['update', { operation: 'rebuild', project: { manifest: { preformBuilds: [{ parts: [custom] }] } } }],
+    ['preview', { project: { manifest: { preformBuilds: [{ parts: [custom] }] } } }],
+    ['update', { operation: 'overstock', parts: [{ customFileName: 'uploaded.stl', quantity: 1 }] }],
+  ];
+  for (const [operation, payload] of operations) {
+    const denied = fixture([json({ success: true, capabilities: { componentSelection: 2 } })]);
+    await assert.rejects(denied.client.runJob({ ...input, operation, payload }),
+      error => error.code === 'PREFORM_CUSTOM_FILE_WORKER_UPDATE_REQUIRED' && error.mayStillBeRunning === false);
+    assert.deepEqual(denied.requests.map(request => request.method), ['GET']);
+    const supported = fixture([json({ success: true, capabilities: { customFileIsolation: 1, componentSelection: 2 } }),
+      job('succeeded', { operation, result: { ready: true } })]);
+    assert.deepEqual(await supported.client.runJob({ ...input, operation, payload }), { ready: true });
+    assert.deepEqual(supported.requests.map(request => request.method), ['GET', 'POST']);
+    assert.deepEqual(JSON.parse(supported.requests[1].body).payload, payload, 'capability checks retain the exact source snapshot');
+  }
+});
+
+test('custom-file isolation and partial-component support are checked together before one unchanged submission', async () => {
+  const payload = { items: [{ sourceType: 'custom', customFileUrl: 'https://drive.google.com/file/d/custom-file/view', quantity: 2,
+    childItems: [{ sku: 'RAW-METADATA', quantity: 4, preformBuildQuantity: 1 }] }] };
+  const oldComponents = fixture([json({ success: true, capabilities: { customFileIsolation: 1, componentSelection: 1 } })]);
+  await assert.rejects(oldComponents.client.runJob({ ...input, payload }),
+    error => error.code === 'PREFORM_COMPONENT_WORKER_UPDATE_REQUIRED' && error.mayStillBeRunning === false);
+  assert.deepEqual(oldComponents.requests.map(request => request.method), ['GET']);
+  const snapshot = JSON.parse(JSON.stringify(payload));
+  const supported = fixture([() => {
+    payload.items[0].childItems[0].quantity = 100;
+    return json({ success: true, capabilities: { customFileIsolation: 1, componentSelection: 2 } });
+  }, job('succeeded', { result: { ready: true } })]);
+  await supported.client.runJob({ ...input, payload });
+  assert.deepEqual(JSON.parse(supported.requests[1].body).payload, snapshot);
+  assert.deepEqual(supported.requests.map(request => request.method), ['GET', 'POST']);
+});
+
+test('custom capability failures are unsubmitted while accepted UUIDs reconnect without another capability check or job', async () => {
+  const value = { ...input, jobId: id, resumeExisting: true, payload: { items: [{ sourceType: 'custom', quantity: 2 }] } };
+  const existing = fixture([job('succeeded', { result: { original: true } })]);
+  assert.deepEqual(await existing.client.runJob(value), { original: true });
+  assert.equal(existing.requests.length, 1); assert.match(existing.requests[0].url, /\/v1\/jobs\//);
+  const absent = fixture([json({ success: false, error: 'Not found' }, 404),
+    json({ success: false, error: 'Not found' }, 404)]);
+  await assert.rejects(absent.client.runJob(value), error => error.code === 'PREFORM_CUSTOM_FILE_WORKER_UPDATE_REQUIRED'
+    && error.mayStillBeRunning === false);
+  assert.deepEqual(absent.requests.map(request => request.method), ['GET', 'GET']);
+  const offline = fixture([new Error('offline')], { maxRequestAttempts: 1 });
+  await assert.rejects(offline.client.runJob({ ...value, resumeExisting: false }), error => error.code === 'PREFORM_WORKER_UNAVAILABLE'
+    && error.mayStillBeRunning === false);
+  assert.ok(offline.requests.every(request => request.method === 'GET'));
+  const lost = fixture([json({ success: true, capabilities: { customFileIsolation: 1 } }), new Error('lost POST response')], { maxRequestAttempts: 1 });
+  await assert.rejects(lost.client.runJob({ ...value, resumeExisting: false }), error => error.code === 'PREFORM_WORKER_UNAVAILABLE'
+    && error.mayStillBeRunning === true);
+  assert.deepEqual(lost.requests.map(request => request.method), ['GET', 'POST']);
+});
+
 test('an explicit full component quantity needs no new worker capability', async () => {
   const payload = { items: [{ id: 1, sku: 'A', quantity: 2,
     childItems: [{ sku: 'B', quantity: 4, preformBuildExcluded: false, preformBuildQuantity: 4 }] }] };
