@@ -26,13 +26,14 @@ const preview = (overrides = {}) => ({ printerId: 'test-h2s', cycleId: 'test-cyc
   target: { queueItemId: 17, componentKey: 'root', sku: 'TEST-PART', title: 'Test part', remaining: 10, requestSources: [] },
   recipes: [reviewRecipe()], filamentFeeds: [feed()], colours: [{ name: 'Black', hex: '#000000' }], printerBlockReason: null, canClearOnly: false, ...overrides });
 
-function fixture({ mode = 'dashboard', storage = new Map(), printers = [printer()], reviewReady = true, dispatchFlow = '' } = {}) {
+function fixture({ mode = 'dashboard', storage = new Map(), printers = [printer()], reviewReady = true, dispatchFlow = '', locationHref = 'https://test.example/fdm_printers.html' } = {}) {
   const elements = new Map(), documentEvents = new Map(), timers = [], calls = [];
   const models = ['H2S', 'H2D', 'X1C'].map(value => ({ value, checked: false }));
   const state = { data: { success: true, printers: clone(printers), recipes: [], runs: [], unconfiguredItems: [] },
     postHandler: null, getError: null, storageFails: false, uuids: 0, confirmed: true, prompts: [], preview: preview(), previewError: null };
   const element = id => {
     if (mode === 'summary' && /^fdmRecipe|^fdmUnconfigured/.test(id)) return null;
+    if (mode === 'setup' && (id === 'fdmPrinterCards' || /^fdmRecipe|^fdmUnconfigured/.test(id))) return null;
     if (!elements.has(id)) elements.set(id, { id, textContent: '', innerHTML: '', value: '', checked: true,
       hidden: false, disabled: false, dataset: {}, style: {}, listeners: new Map(), attributes: {},
       addEventListener(type, callback) { this.listeners.set(type, callback); },
@@ -45,7 +46,7 @@ function fixture({ mode = 'dashboard', storage = new Map(), printers = [printer(
     document: { body: { dataset: { fdmPrintersMode: mode, fdmDispatchFlow: dispatchFlow } }, hidden: false, getElementById: element,
       querySelector: () => null, querySelectorAll: selector => selector === '[name="fdmRecipeModel"]' ? models : [],
       addEventListener: (name, callback) => documentEvents.set(name, callback) },
-    window: { confirm: text => { state.prompts.push(text); return state.confirmed; },
+    window: { location: { href: locationHref }, confirm: text => { state.prompts.push(text); return state.confirmed; },
       crypto: { randomUUID: () => `00000000-0000-4000-8000-${String(++state.uuids).padStart(12, '0')}` },
       localStorage: { getItem: key => storage.get(key), setItem: (key, value) => {
         if (state.storageFails) throw new Error('Storage full'); storage.set(key, value);
@@ -77,7 +78,7 @@ function fixture({ mode = 'dashboard', storage = new Map(), printers = [printer(
     recipeId: "recipe-1",mode:"single_colour",filamentSlotKey:"0:0",filamentSlotVerified:true,singleColourPlateConfirmed:true,colour:"Black",colourHex:"#000000",materialConfirmed:true,bedClear:true,reviewId:"review-1",stale:false });`);
   return { state, calls, models, timers, documentEvents, element, storage, context, run,
     approveReview,
-    async refresh() { await run('fdmRefreshPrinters()'); if (reviewReady && !run('fdmPrinterUi.reviews.has("test-h2s")')) approveReview(); },
+    async refresh() { await run('fdmRefreshPrinters()'); if (mode !== 'setup' && reviewReady && !run('fdmPrinterUi.reviews.has("test-h2s")')) approveReview(); },
     fillRecipe(value = recipe()) {
       run(`fdmOpenRecipe(${JSON.stringify(value)});`);
       return value;
@@ -283,8 +284,8 @@ test('the print queue summary is read only and does not expose Clear & Next', as
   assert.match(html, /id="fdmPrinterCards"/);
 });
 
-test('recipe setup uses agreed workshop defaults but still requires compatible models and saves no start command', async () => {
-  const f = fixture(); f.run('fdmOpenRecipe()');
+test('recipe setup uses agreed workshop defaults but still requires a printer type and saves no start command', async () => {
+  const f = fixture(); f.run('fdmOpenRecipe({}, {sku:"TEST-PART",title:"Test part",sourceType:"catalog"})');
   assert.equal(f.element('fdmRecipeNozzle').value, '.4');
   assert.equal(f.element('fdmRecipeMaterial').value, 'PLA Basic');
   assert.equal(f.element('fdmRecipeProcess').value, '@workshop-default');
@@ -294,10 +295,186 @@ test('recipe setup uses agreed workshop defaults but still requires compatible m
   const valid = f.fillRecipe(); await f.run('fdmSaveRecipe()');
   const post = f.calls.find(call => call.method === 'POST');
   assert.equal(post.url, '/api/fdm/recipes');
-  assert.deepEqual(post.body, { ...valid, allowOverstock: false });
+  assert.deepEqual(post.body, { ...valid, allowOverstock: false, layoutMode: 'saved_plate' });
   assert.equal(f.calls.filter(call => call.method === 'POST').length, 1);
   assert.doesNotMatch(f.calls.map(call => call.url).join(' '), /clear-next|\/stage/);
   assert.match(f.element('fdmRecipeStatus').textContent, /Recipe saved.*waits for an operator/);
+});
+
+test('new recipes require a selected SKU or uploaded job and keep that identity locked', async () => {
+  const f = fixture();
+  f.run('fdmOpenRecipe()');
+  assert.equal(f.run('fdmPrinterUi.recipeIdentity'), null);
+  assert.match(f.element('fdmRecipeStatus').textContent, /Choose a queued SKU or uploaded file job/);
+  f.element('fdmRecipeSku').value = 'MADE-UP';
+  await f.run('fdmSaveRecipe()');
+  assert.equal(f.calls.length, 0);
+  f.fillRecipe();
+  assert.equal(f.element('fdmRecipeSku').readOnly, true);
+  assert.equal(f.element('fdmRecipeSku').attributes['aria-readonly'], 'true');
+  assert.equal(f.element('fdmRecipeSku').value, 'TEST-PART');
+  f.element('fdmRecipeSku').value = 'OTHER-PART';
+  await f.run('fdmSaveRecipe()');
+  assert.equal(f.calls.length, 0);
+  assert.match(f.element('fdmRecipeStatus').textContent, /selected recipe part cannot be changed/);
+  f.element('fdmRecipeSku').value = 'TEST-PART';
+  f.element('fdmRecipeQueueItemId').value = '99';
+  await f.run('fdmSaveRecipe()');
+  assert.equal(f.calls.length, 0, 'a hidden job ID cannot retarget the selected SKU');
+});
+
+test('a recipe needs exactly one printer type, including when editing old shared-model recipes', async () => {
+  const f = fixture();
+  f.fillRecipe(recipe({ compatibleModels: ['H2S', 'X1C'] }));
+  assert.ok(f.models.every(model => !model.checked));
+  assert.match(f.element('fdmRecipeStatus').textContent, /Choose the one printer type/);
+  await f.run('fdmSaveRecipe()');
+  assert.match(f.element('fdmRecipeStatus').textContent, /Choose one printer type/);
+  assert.equal(f.calls.length, 0);
+  f.models[0].checked = true; f.models[2].checked = true;
+  await f.run('fdmSaveRecipe()');
+  assert.equal(f.calls.length, 0, 'client validation also rejects forged multiple radio selections');
+  f.models[0].checked = false;
+  await f.run('fdmSaveRecipe()');
+  assert.deepEqual(f.calls.find(call => call.method === 'POST').body.compatibleModels, ['X1C']);
+});
+
+test('another printer recipe reuses the selected part and requires its own printer type', () => {
+  const f = fixture();
+  f.run(`fdmAddPrinterRecipe(${JSON.stringify(recipe())})`);
+  const newId = f.element('fdmRecipeId').value;
+  assert.match(newId, /^[0-9a-f-]{36}$/);
+  assert.notEqual(newId, recipe().id);
+  assert.equal(f.element('fdmRecipeSku').value, 'TEST-PART');
+  assert.equal(f.element('fdmRecipeSku').readOnly, true);
+  assert.equal(f.element('fdmRecipeSourceUrl').value, recipe().sourceFileUrl);
+  assert.ok(f.models.every(model => !model.checked));
+  f.models[2].checked = true;
+  const value = clone(f.run('fdmRecipePayload()'));
+  assert.equal(value.id, newId);
+  assert.equal(value.sku, 'TEST-PART');
+  assert.deepEqual(value.compatibleModels, ['X1C']);
+  f.run(`fdmAddPrinterRecipe(${JSON.stringify(recipe({ sku: '', queueItemId: 45 }))})`);
+  assert.equal(f.element('fdmRecipeSku').value, recipe().title);
+  assert.equal(f.element('fdmRecipeQueueItemId').value, 45);
+});
+
+test('new selected-context recipes send a stable ID accepted by the recipe endpoint across retries', async () => {
+  const f = fixture();
+  f.run('fdmOpenRecipe({}, {sku:"TEST-PART",title:"Test part",sourceType:"catalog"})');
+  const id = f.element('fdmRecipeId').value;
+  assert.match(id, /^[0-9a-f-]{36}$/);
+  f.element('fdmRecipeSourceUrl').value = recipe().sourceFileUrl;
+  f.element('fdmRecipeSourceName').value = recipe().sourceFileName;
+  f.element('fdmRecipeQuantity').value = '1'; f.models[0].checked = true;
+  f.state.postHandler = (_call, response) => response({ success: false, error: 'Connection interrupted' }, 503);
+  await f.run('fdmSaveRecipe()');
+  f.state.postHandler = null;
+  await f.run('fdmSaveRecipe()');
+  const posts = f.calls.filter(call => call.method === 'POST');
+  assert.equal(posts.length, 2);
+  assert.ok(posts.every(call => call.url === '/api/fdm/recipes' && call.body.id === id && call.body.sku === 'TEST-PART'));
+});
+
+test('saving source or layout edits clears the affected local print approval and bed clearance', async () => {
+  for (const field of ['source', 'layout']) {
+    const f = fixture(); await f.refresh(); f.fillRecipe();
+    if (field === 'source') f.element('fdmRecipeSourceUrl').value = 'https://drive.google.com/file/d/updated-file/view';
+    else f.element('fdmRecipeRepeatOriented').checked = true;
+    await f.run('fdmSaveRecipe()');
+    const review = clone(f.run('fdmPrinterUi.reviews.get("test-h2s")'));
+    assert.equal(review.reviewId, null);
+    assert.equal(review.bedClear, false);
+    assert.equal(review.filamentSlotVerified, false);
+    assert.equal(review.materialConfirmed, false);
+    assert.equal(review.stale, true);
+    assert.match(review.error, /recipe changed.*updated file/);
+    assert.equal(f.calls.filter(call => call.method === 'POST').length, 1);
+    assert.equal(f.calls.find(call => call.method === 'POST').url, '/api/fdm/recipes');
+  }
+});
+
+test('recipe layout mode is explicit and old recipes preserve their saved plate layout', () => {
+  const f = fixture();
+  f.fillRecipe();
+  assert.equal(f.element('fdmRecipeRepeatOriented').checked, false);
+  assert.equal(f.run('fdmRecipePayload().layoutMode'), 'saved_plate');
+  f.element('fdmRecipeRepeatOriented').checked = true;
+  assert.equal(f.run('fdmRecipePayload().layoutMode'), 'repeat_oriented');
+  f.fillRecipe(recipe({ layoutMode: 'repeat_oriented' }));
+  assert.equal(f.element('fdmRecipeRepeatOriented').checked, true);
+  f.element('fdmRecipePlate').value = '2';
+  assert.throws(() => f.run('fdmRecipePayload()'), /unsliced oriented 3MF on plate 1/);
+  f.element('fdmRecipePlate').value = '1';
+  f.element('fdmRecipeSourceName').value = 'already-sliced.gcode.3mf';
+  assert.throws(() => f.run('fdmRecipePayload()'), /Use the saved layout for sliced files/);
+  f.element('fdmRecipeRepeatOriented').checked = false;
+  assert.equal(f.run('fdmRecipePayload().layoutMode'), 'saved_plate');
+});
+
+test('recipe quantity and plate number limits match the store', () => {
+  const f = fixture(); f.fillRecipe();
+  f.element('fdmRecipeQuantity').value = '1001';
+  assert.throws(() => f.run('fdmRecipePayload()'), /between 1 and 1,000/);
+  f.element('fdmRecipeQuantity').value = '1000';
+  f.element('fdmRecipePlate').value = '101';
+  assert.throws(() => f.run('fdmRecipePayload()'), /plate number from 1 to 100/);
+  f.element('fdmRecipePlate').value = '100';
+  assert.equal(f.run('fdmRecipePayload().quantityPerPlate'), 1000);
+  assert.equal(f.run('fdmRecipePayload().plateIndex'), 100);
+});
+
+test('printer setup is separate from operator controls and recipes use required radios and a readonly SKU', () => {
+  const html = name => fs.readFileSync(path.join(__dirname, `../../frontend/public/${name}`), 'utf8');
+  const dashboard = html('fdm_printers.html'), setup = html('fdm_printer_setup.html');
+  assert.match(dashboard, /href="\/fdm_printer_setup\.html"/);
+  assert.doesNotMatch(dashboard, /id="fdmPrinterSetup"|id="fdmPrinterForm"|id="fdmBridgeForm"|id="fdmRecipeNew"/);
+  assert.match(dashboard, /id="fdmRecipeSku"[^>]+readonly/);
+  assert.match(dashboard, /id="fdmRecipeEditor" hidden/);
+  assert.equal((dashboard.match(/type="radio" name="fdmRecipeModel" required/g) || []).length, 3);
+  assert.doesNotMatch(dashboard, /type="checkbox" name="fdmRecipeModel"/);
+  assert.match(dashboard, /id="fdmPrinterCards"/);
+  assert.match(setup, /data-fdm-printers-mode="setup"/);
+  assert.match(setup, /id="fdmSetupPrinterList"/);
+  assert.match(setup, /id="fdmPrinterForm"/);
+  assert.match(setup, /id="fdmBridgeForm"/);
+  assert.doesNotMatch(setup, /id="fdmPrinterCards"|id="fdmRecipeForm"|fdm-lookahead\.js|data-fdm-clear-next/);
+  assert.match(html('fdm_print_queue.html'), /href="\/fdm_printer_setup\.html"/);
+});
+
+test('setup loads independently, opens the linked printer and preserves unsaved edits during polling', async () => {
+  const f = fixture({ mode: 'setup', dispatchFlow: 'automatic', locationHref: 'https://test.example/fdm_printer_setup.html?printer=test-h2s' });
+  f.documentEvents.get('DOMContentLoaded')();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.element('fdmPrinterCards'), null);
+  assert.equal(f.element('fdmRecipeForm'), null);
+  assert.equal(f.element('fdmPrinterId').value, 'test-h2s');
+  assert.equal(f.element('fdmPrinterId').readOnly, true);
+  assert.equal(f.element('fdmPrinterName').value, 'Test H2S');
+  assert.match(f.element('fdmSetupPrinterList').innerHTML, /data-fdm-edit-printer="test-h2s"/);
+  assert.equal(f.element('fdmPrinterForm').listeners.has('submit'), true);
+  assert.equal(f.element('fdmBridgeForm').listeners.has('submit'), true);
+  assert.ok(f.calls.every(call => call.method === 'GET' && call.url === '/api/fdm/printers'));
+  f.element('fdmPrinterName').value = 'Unsaved workshop name';
+  await f.refresh();
+  assert.equal(f.element('fdmPrinterName').value, 'Unsaved workshop name');
+  f.element('fdmSetupPrinterList').listeners.get('click')({ target: {
+    closest: selector => selector === '[data-fdm-edit-printer]' ? { dataset: { fdmEditPrinter: 'test-h2s' } } : null,
+  } });
+  assert.equal(f.element('fdmPrinterName').value, 'Test H2S');
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+});
+
+test('dashboard settings links open the separate page and setup actions are unavailable on the dashboard', async () => {
+  const f = fixture(); await f.refresh();
+  assert.match(f.element('fdmPrinterCards').innerHTML, /href="\/fdm_printer_setup\.html\?printer=test-h2s"/);
+  assert.doesNotMatch(f.element('fdmPrinterCards').innerHTML, /data-fdm-printer-settings/);
+  await f.run('fdmSavePrinter(); fdmCreateBridge();');
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+  const setup = fixture({ mode: 'setup', locationHref: 'https://test.example/fdm_printer_setup.html?printer=removed-printer' });
+  await setup.refresh();
+  assert.equal(setup.element('fdmPrinterId').value, '');
+  assert.match(setup.element('fdmPrinterSetupStatus').textContent, /no longer configured/);
 });
 
 test('missing recipe setup targets the missing child rather than its already configured parent', async () => {
@@ -319,7 +496,9 @@ test('custom uploaded recipes are bound to their queue job rather than invented 
   const f = fixture();
   f.run(`fdmOpenRecipe({}, ${JSON.stringify({ id: 45, sourceType: 'custom', title: 'Test uploaded plate',
     customFileUrl: 'https://drive.google.com/file/d/upload/view', customFileName: 'upload.3mf' })});`);
-  assert.equal(f.element('fdmRecipeSku').disabled, true);
+  assert.equal(f.element('fdmRecipeSku').disabled, false);
+  assert.equal(f.element('fdmRecipeSku').readOnly, true);
+  assert.equal(f.element('fdmRecipeSku').value, 'Test uploaded plate');
   assert.equal(f.element('fdmRecipeQueueItemId').value, 45);
   assert.equal(f.element('fdmRecipeTarget').hidden, false);
   f.element('fdmRecipeQuantity').value = '3'; f.element('fdmRecipeNozzle').value = '.6';
@@ -335,8 +514,21 @@ test('editing a dual-extruder recipe preserves its configured filament and extru
   f.fillRecipe(original); const payload = clone(f.run('fdmRecipePayload()'));
   assert.deepEqual(payload.filamentSlots, original.filamentSlots);
   assert.deepEqual(payload.extruderMapping, original.extruderMapping);
-  f.run('fdmOpenRecipe()');
+  f.run('fdmOpenRecipe({}, {sku:"OTHER-PART",title:"Other part",sourceType:"catalog"})');
   assert.deepEqual(clone(f.run('fdmPrinterUi.editingMappings')), {});
+});
+
+test('switching printer type clears old physical extruder and AMS defaults', () => {
+  const f = fixture();
+  f.fillRecipe(recipe({ compatibleModels: ['H2D'], filamentSlots: [{ amsId: 0, slotId: 2 }], extruderMapping: [1] }));
+  assert.deepEqual(clone(f.run('fdmRecipePayload().extruderMapping')), [1]);
+  f.models[1].checked = false; f.models[2].checked = true;
+  const singleExtruder = clone(f.run('fdmRecipePayload()'));
+  assert.equal(singleExtruder.extruderMapping, undefined);
+  assert.equal(singleExtruder.filamentSlots, undefined);
+  f.models[2].checked = false; f.models[1].checked = true;
+  assert.throws(() => f.run('fdmRecipePayload()'), /explicit physical extruder/);
+  assert.deepEqual(clone(f.run('fdmPrinterUi.routingRows')), [{ extruder: '', ams: '', tray: '' }]);
 });
 
 test('H2D recipes cannot guess filament routing or save incomplete AMS and extruder assignments', async () => {
@@ -353,7 +545,7 @@ test('H2D recipes cannot guess filament routing or save incomplete AMS and extru
 });
 
 test('printer registration sends public configuration only and does not start a job', async () => {
-  const f = fixture(); f.run('fdmOpenPrinter()');
+  const f = fixture({ mode: 'setup' }); f.run('fdmOpenPrinter()');
   assert.equal(f.element('fdmPrinterNozzle').value, '.4');
   assert.equal(f.element('fdmPrinterMaterial').value, 'PLA Basic');
   f.element('fdmPrinterId').value = 'test-h2d'; f.element('fdmPrinterName').value = 'Test H2D';
@@ -366,7 +558,7 @@ test('printer registration sends public configuration only and does not start a 
 });
 
 test('bridge pairing is explicit, displays the token once and never saves it in browser storage or status text', async () => {
-  const f = fixture();
+  const f = fixture({ mode: 'setup' });
   await f.refresh();
   assert.equal(f.calls.filter(call => call.method === 'POST').length, 0);
   const token = 'test-pairing-secret-ONLY-A-FIXTURE';
@@ -379,7 +571,7 @@ test('bridge pairing is explicit, displays the token once and never saves it in 
   assert.equal(f.element('fdmBridgeTokenResult').hidden, false);
   assert.doesNotMatch(f.element('fdmBridgeStatus').textContent, /test-pairing-secret/);
   assert.doesNotMatch(JSON.stringify([...f.storage.values()]), /test-pairing-secret/);
-  assert.doesNotMatch(f.element('fdmPrinterCards').innerHTML, /test-pairing-secret/);
+  assert.doesNotMatch(f.element('fdmSetupPrinterList').innerHTML, /test-pairing-secret/);
   assert.equal(f.element('fdmPrinterBridgeId').value, 'test-bridge');
   f.run('fdmClearBridgeToken()');
   assert.equal(f.element('fdmBridgeToken').value, '');

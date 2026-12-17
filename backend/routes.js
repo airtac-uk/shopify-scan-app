@@ -8674,6 +8674,19 @@ router.get('/track/:token', (req, res) => {
 router.use(createPrintUploadRouter({ store: sessionsStore, resolveAuth: resolveAuthenticatedRequest, service: { getPrintUploadFolders, uploadPrintModelToDrive } }));
 router.use(createFdmPrinterRouter({ store: sessionsStore, resolveAuth: resolveAuthenticatedRequest, openFile: openFdmDriveFile,
   lookahead: fdmLookaheadService,
+  validateRecipeTarget: async ({ shop, sku, queueItemId, existingRecipe }) => {
+    // The store checks immutable identities and scopes uploaded jobs to this
+    // shop. Existing recipes remain editable when their sheet row is removed.
+    if (existingRecipe || queueItemId != null) return true;
+    const selectedSku = normalizeSku(sku);
+    if (!selectedSku) return false;
+    const queuedParts = sessionsStore.getActivePrintQueueItems({ shop, queueKey: 'fdm' })
+      .filter(item => item.sourceType === 'catalog');
+    if (queuedParts.some(item => collectPrintQueueSkus(item).includes(selectedSku))) return true;
+    const sheet = await fetchPickListSheet();
+    return buildPrintCatalogFromSheet({ skuMap: sheet.skuMap, queueKey: 'fdm' })
+      .some(part => normalizeSku(part.sku) === selectedSku);
+  },
   refreshQueue: async ({ shop, force = false }) => {
     const sheet = await fetchPickListSheet({ force });
     sessionsStore.syncFdmReworkFlags({ shop, skuMap: sheet.skuMap });

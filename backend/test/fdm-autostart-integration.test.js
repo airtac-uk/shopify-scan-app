@@ -47,13 +47,17 @@ with zipfile.ZipFile(sys.argv[1],'w') as z:
   const controller = createPrinterController({ directory: path.join(root, 'controller') });
   const config = { stateDir: path.join(root, 'state'), printingEnabled, uploadEnabled: true, slicer: { nativeSlicingEnabled: false } };
   const counts = { uploads: 0, starts: 0, downloads: 0, verified: 0 }, remote = new Map();
+  // Model separate MQTT observations with a small transport delay. Real-time
+  // calls can share a millisecond, which the store correctly rejects as old.
+  let observedAt = Date.now() - 1000;
   const raw = { gcode_state: 'IDLE', nozzle_diameter: '0.4',
     ams: { ams: [{ id: '0', tray: [{ id: '3', tray_type: 'PLA', tray_color: '000000FF' }] }] } };
   const driver = { config: { id: printerId, model: 'X1C', serial: 'MOCKX1C123456', developerModeConfirmed: true,
     filamentSlots: [{ amsId: 0, slotId: 3 }] }, report: raw, feedEvidenceAt: new Map(),
     async freshStatus() {
       this.feedEvidenceAt.set('0:3', { materialAt: Date.now(), colourAt: Date.now() });
-      return normalizeStatus(raw, new Date().toISOString(), this.config, this.feedEvidenceAt);
+      observedAt = Math.max(observedAt + 1, Date.now() - 1000);
+      return normalizeStatus(raw, new Date(observedAt).toISOString(), this.config, this.feedEvidenceAt);
     },
     assertUploadReady(status, command) { return BambuLanPrinter.prototype.assertUploadReady.call(this, status, command); },
     assertReady(status, command) { return BambuLanPrinter.prototype.assertReady.call(this, status, command); },

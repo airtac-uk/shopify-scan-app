@@ -728,13 +728,72 @@ test('configuration requires explicit model, nozzle and material and stores only
   const printer = f.printer('p1', { password: 'must-not-be-stored' });
   assert.equal(printer.status.state, 'offline'); assert.equal(printer.canClearAndNext, false);
   const recipe = f.recipe('recipe-a', { model: 'ignored', accessCode: 'must-not-be-stored',
-    compatibleModels: ['H2D', 'H2S', 'X1C'], filamentSlots: [{ amsId: 0, slotId: 3 }], extruderMapping: [0, 1] });
+    compatibleModels: ['H2D'], filamentSlots: [{ amsId: 0, slotId: 3 }], extruderMapping: [0, 1] });
   assert.equal(recipe.revision, 1); assert.deepEqual(recipe.filamentSlots, [{ amsId: 0, slotId: 3 }]);
   assert.deepEqual(recipe.extruderMapping, [0, 1]);
   assert.doesNotMatch(JSON.stringify(f.dashboard()), /must-not-be-stored|accessCode|password/);
   assert.throws(() => f.recipe('bad', { sourceFileUrl: 'https://user:password@example.com/a.3mf' }), { code: 'FDM_INVALID' });
   assert.throws(() => f.recipe('bad', { sourceFileUrl: 'https://example.com/a.3mf?access_token=secret' }), { code: 'FDM_INVALID' });
   assert.throws(() => f.recipe('bad', { sourceFileName: 'native.form' }), { code: 'FDM_INVALID' });
+});
+
+test('recipes require exactly one printer type and keep their selected SKU immutable', t => {
+  const f = fixture(t), initial = f.recipe();
+  for (const compatibleModels of [undefined, [], ['X1C', 'H2S'], ['X1C', 'X1C'], ['UNKNOWN']]) {
+    assert.throws(() => f.recipe('bad-model', { compatibleModels }), { code: 'FDM_INVALID' });
+  }
+  assert.throws(() => f.recipe('blank-part', { sku: '' }), { code: 'FDM_INVALID' });
+  assert.throws(() => f.recipe(initial.id, { sku: 'OTHER-PART' }), { code: 'FDM_RECIPE_IDENTITY_LOCKED' });
+  assert.equal(f.dashboard().recipes.find(recipe => recipe.id === initial.id).revision, initial.revision);
+  const edited = f.recipe(initial.id, { sku: 'a', title: 'Updated settings', compatibleModels: ['H2S'] });
+  assert.equal(edited.sku, 'A'); assert.deepEqual(edited.compatibleModels, ['H2S']);
+  assert.equal(edited.revision, initial.revision + 1);
+});
+
+test('uploaded prototypes retain their selected queue identity and cannot become another SKU or job', t => {
+  const f = fixture(t), first = f.card('', 2, { sourceType: 'custom', title: 'Prototype A' }),
+    second = f.card('', 2, { sourceType: 'custom', title: 'Prototype B' });
+  const initial = f.recipe('prototype', { sku: '', queueItemId: first });
+  assert.throws(() => f.recipe(initial.id, { sku: '', queueItemId: second }), { code: 'FDM_RECIPE_IDENTITY_LOCKED' });
+  assert.throws(() => f.recipe(initial.id, { sku: 'A', queueItemId: null }), { code: 'FDM_RECIPE_IDENTITY_LOCKED' });
+  const catalogue = f.recipe();
+  assert.throws(() => f.recipe(catalogue.id, { sku: 'A', queueItemId: first }), { code: 'FDM_RECIPE_IDENTITY_LOCKED' });
+  const edited = f.recipe(initial.id, { sku: '', queueItemId: first, title: 'New prototype settings' });
+  assert.equal(edited.queueItemId, first); assert.equal(edited.sku, ''); assert.equal(edited.revision, 2);
+});
+
+test('existing multi-printer recipes remain readable but editing requires choosing one printer type', t => {
+  const f = fixture(t), initial = f.recipe();
+  const legacy = { ...initial, compatibleModels: ['X1C', 'H2S'] };
+  f.db.prepare('UPDATE fdm_recipes SET recipeJson=? WHERE shop=? AND id=?').run(JSON.stringify(legacy), shop, initial.id);
+  assert.deepEqual(f.dashboard().recipes[0].compatibleModels, ['X1C', 'H2S']);
+  assert.throws(() => f.store.saveFdmRecipe({ shop, ...legacy }), { code: 'FDM_INVALID' });
+  assert.deepEqual(f.recipe(initial.id, { compatibleModels: ['X1C'] }).compatibleModels, ['X1C']);
+});
+
+test('recipes default to saved plate layout and retain explicit oriented-copy counts', t => {
+  const f = fixture(t);
+  assert.equal(f.recipe().layoutMode, 'saved_plate');
+  assert.equal(f.recipe('legacy-stl', { sourceFileName: 'A.stl' }).layoutMode, 'saved_plate');
+  const repeat = f.recipe('oriented-copies', { layoutMode: 'repeat_oriented', sourceFileName: 'oriented.3mf', quantityPerPlate: 9 });
+  assert.equal(repeat.layoutMode, 'repeat_oriented'); assert.equal(repeat.quantityPerPlate, 9);
+  assert.equal(f.dashboard().recipes.find(recipe => recipe.id === repeat.id).layoutMode, 'repeat_oriented');
+});
+
+test('repeated oriented layouts reject sliced files, unsupported extensions and other plates before saving', t => {
+  const f = fixture(t);
+  for (const layoutMode of [null, true, 1, '', 'automatic', 'REPEAT_ORIENTED']) {
+    assert.throws(() => f.recipe('invalid-layout', { layoutMode }), { code: 'FDM_INVALID' });
+  }
+  for (const extra of [{ sourceFileName: 'oriented.stl' }, { sourceFileName: 'sliced.gcode.3mf' },
+    { sourceFileName: 'SLICED.GCODE.3MF' }, { plateIndex: 2 }]) {
+    assert.throws(() => f.recipe('invalid-repeat', { layoutMode: 'repeat_oriented', ...extra }), { code: 'FDM_INVALID' });
+  }
+  assert.equal(f.dashboard().recipes.length, 0);
+  const existing = f.recipe('saved-settings');
+  assert.throws(() => f.recipe(existing.id, { layoutMode: 'repeat_oriented', plateIndex: 2 }), { code: 'FDM_INVALID' });
+  assert.equal(f.dashboard().recipes[0].revision, existing.revision);
+  assert.equal(f.dashboard().recipes[0].layoutMode, 'saved_plate');
 });
 
 test('request needs fresh compatible idle telemetry and does not dispatch on recipe or queue arrival', t => {

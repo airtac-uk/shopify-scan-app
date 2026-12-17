@@ -164,12 +164,69 @@ test('offline slicing receives full explicit profiles and validates an unchanged
   assert.equal(f.calls[0].profiles['process.json'].wall_loops, '4');
   assert.equal(f.calls[0].profiles['process.json'].enable_support, '1');
   assert.equal(f.calls[0].profiles['process.json'].support_on_build_plate_only, '1');
+  assert.equal(f.calls[0].profiles['process.json'].support_critical_regions_only, '1');
+  assert.equal(f.calls[0].profiles['process.json'].support_threshold_angle, '45');
   assert.equal(f.calls[0].profiles['filament-1.json'].filament_colour[0], '#000000');
   assert.equal(f.calls[0].profiles['filament-1.json'].overhang_fan_speed[0], '100');
   const dataDir = f.calls[0].args[f.calls[0].args.indexOf('--datadir') + 1];
   assert.equal(path.dirname(dataDir), f.calls[0].options.cwd);
   assert.equal(f.calls[0].options.env.TMPDIR, path.join(f.calls[0].options.cwd, 'tmp') + path.sep);
   assert.deepEqual(fs.readdirSync(f.directory).filter(name => name.startsWith('.fdm-slice-')), []);
+});
+
+test('oriented-unit recipes arrange the exact copy count before slicing and cache the verified layout', async t => {
+  const f = fixture(t, { machine: { printable_area: ['0x0', '30x0', '30x30', '0x30'], printable_height: '250' } });
+  const source = fs.readFileSync(f.inputPath);
+  const recipe = { ...f.recipe, layoutMode: 'repeat_oriented', quantityPerPlate: 4 };
+  const result = await f.prepare({ recipe });
+  const inspection = await inspectFdmArchive(result.filePath);
+  assert.equal(inspection.instanceCount, 4);
+  assert.equal(result.quantityPerPlate, 4);
+  assert.equal(result.sourceSha256, crypto.createHash('sha256').update(source).digest('hex'));
+  assert.deepEqual(fs.readFileSync(f.inputPath), source);
+  assert.equal(f.calls[0].args[f.calls[0].args.indexOf('--arrange') + 1], '0');
+  assert.equal(f.calls[0].args[f.calls[0].args.indexOf('--orient') + 1], '0');
+  assert.notEqual(f.calls[0].args.at(-1), f.inputPath);
+  assert.deepEqual(await f.prepare({ recipe }), result);
+  assert.equal(f.calls.length, 1);
+  const changed = await f.prepare({ recipe: { ...recipe, quantityPerPlate: 5 } });
+  assert.notEqual(changed.profileFingerprint, result.profileFingerprint);
+  assert.equal((await inspectFdmArchive(changed.filePath)).instanceCount, 5);
+  assert.equal(f.calls.length, 2);
+});
+
+test('automatic copy layout rejects excessive quantity before invoking Bambu Studio', async t => {
+  const f = fixture(t, { machine: { printable_area: ['0x0', '5x0', '5x5', '0x5'], printable_height: '250' } });
+  await assert.rejects(f.prepare({ recipe: { ...f.recipe, layoutMode: 'repeat_oriented', quantityPerPlate: 4 } }),
+    error => error.code === 'FDM_LAYOUT_DOES_NOT_FIT');
+  assert.equal(f.calls.length, 0);
+  assert.equal(fs.existsSync(f.outputPath), false);
+  assert.deepEqual(fs.readdirSync(f.directory).filter(name => name.startsWith('.fdm-slice-')), []);
+});
+
+test('automatic copies reject sliced, ambiguous multi-unit and multicolour source files', async t => {
+  const f = fixture(t), recipe = { ...f.recipe, layoutMode: 'repeat_oriented', quantityPerPlate: 4 };
+  f.writeInput({ '3D/3dmodel.model': model({ copies: 2 }), 'Metadata/model_settings.config': modelConfig({ copies: 2 }) });
+  await assert.rejects(f.prepare({ recipe }), error => error.code === 'FDM_LAYOUT_SOURCE_INVALID');
+  f.writeInput({ 'Metadata/project_settings.config': projectSettings({ materials: ['PLA', 'PLA'] }) });
+  await assert.rejects(f.prepare({ recipe }), error => error.code === 'FDM_LAYOUT_FILAMENT_UNSUPPORTED');
+  f.writeInput({}, [{ name: 'Metadata/plate_1.gcode', text: 'G28\n' }]);
+  await assert.rejects(f.prepare({ recipe }), error => error.code === 'FDM_LAYOUT_SOURCE_INVALID');
+  assert.equal(f.calls.length, 0);
+});
+
+test('a slicer that drops requested copies cannot publish an automatic-copy plate', async t => {
+  const f = fixture(t, { machine: { printable_area: ['0x0', '30x0', '30x30', '0x30'], printable_height: '250' } });
+  const run = async (...args) => {
+    const result = await f.run(...args), argv = args[1], output = argv[argv.indexOf('--export-3mf') + 1];
+    python(PATCH_ZIP, { input: output, output, changes: {
+      '3D/3dmodel.model': model(), 'Metadata/model_settings.config': modelConfig(),
+    } });
+    return result;
+  };
+  await assert.rejects(f.prepare({ recipe: { ...f.recipe, layoutMode: 'repeat_oriented', quantityPerPlate: 4 }, run }),
+    error => error.code === 'FDM_PREPARED_POSE_CHANGED');
+  assert.equal(fs.existsSync(f.outputPath), false);
 });
 
 test('slice cache keys include input, resolved profiles, executable identity and CLI version', async t => {
@@ -381,6 +438,8 @@ test('process and cooling overrides are bounded, whitelisted and invalidate the 
   assert.deepEqual(f.calls.at(-1).profiles['filament-1.json'].filament_colour, ['#FF0000']);
   for (const bad of [{ processOverrides: { post_process: 'touch /tmp/unwanted' } },
     { processOverrides: { wall_loops: 0 } }, { processOverrides: [] },
+    { processOverrides: { support_threshold_angle: 91 } }, { processOverrides: { support_threshold_angle: 44.5 } },
+    { processOverrides: { support_critical_regions_only: 'yes' } },
     { processOverrides: { enable_support: 'yes' } }, { filamentOverrides: { overhang_fan_speed: 101 } },
     { filamentOverrides: { fan_min_speed: 100, fan_max_speed: 60 } }]) {
     await assert.rejects(f.prepare({ recipe: { ...f.recipe, ...bad } }), error => error.code === 'FDM_PROFILE_INVALID');

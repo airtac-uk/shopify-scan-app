@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>FDM Printers</title>
   <link rel="stylesheet" href="/css/style.css?v=fdm-printers-20261215" />
-  <link rel="stylesheet" href="/css/fdm-printers.css?v=fdm-failure-recovery-20261216" />
+  <link rel="stylesheet" href="/css/fdm-printers.css?v=fdm-recipe-setup-20261217" />
   <link rel="stylesheet" href="/css/fdm-lookahead.css?v=fdm-separated-variants-20261216" />
   <script src="/js/theme-secret.js" defer></script>
 </head>
@@ -16,6 +16,7 @@
         <a href="/fdm_print_queue.html" class="pick-list-link">FDM Print Queue</a>
         <a href="/print_queue.html" class="pick-list-link">SLS Print Queue</a>
         <a href="/putting_away.html" class="pick-list-link">Part Explorer</a>
+        <a href="/fdm_printer_setup.html" class="pick-list-link">Printer setup</a>
       </nav>
       <h1>FDM printers</h1>
       <p>Clear the bed, then print the next job. Matching recipes and filament slots are selected automatically.</p>
@@ -30,25 +31,27 @@
     </section>
     <section id="fdmPrinterCards" class="fdm-printer-grid" aria-label="Workshop printers"></section>
     <section id="recipes" class="print-queue-panel fdm-recipes-panel" aria-labelledby="fdmRecipesTitle">
-      <div class="fdm-recipes-heading"><div><h2 id="fdmRecipesTitle">Print recipes</h2><p>Choose the prepared file, parts per plate and the exact printer, material and slicing profiles to use.</p></div><button id="fdmRecipeNew" type="button">New recipe</button></div>
-      <p class="fdm-recipe-defaults">Workshop defaults: 0.4 mm nozzle · black PLA Basic · 0.2 mm layers · 4 walls · supports from the build plate only · 25% extra part spacing. H2S uses high cooling.</p>
+      <div class="fdm-recipes-heading"><div><h2 id="fdmRecipesTitle">Print recipes</h2><p>Start from a queued part below. Each recipe belongs to that part and one printer type.</p></div></div>
+      <p class="fdm-recipe-defaults">Workshop defaults: 0.4 mm nozzle · black PLA Basic · 0.2 mm layers · 4 walls · supports for critical regions and overhangs above 45°, from the build plate only · 25% extra part spacing. H2S uses high cooling.</p>
       <p class="print-queue-muted">Defaults apply when slicing an oriented 3MF. Already sliced plates keep their saved print settings. Prepared layouts are checked for at least 1.25 mm between parts; adjust tight layouts in Bambu Studio.</p>
       <div id="fdmUnconfiguredItems" class="fdm-unconfigured-items"></div>
-      <details id="fdmRecipeEditor"><summary id="fdmRecipeEditorTitle">Set up a print recipe</summary>
+      <details id="fdmRecipeEditor" hidden><summary id="fdmRecipeEditorTitle">Set up a print recipe</summary>
         <form id="fdmRecipeForm" class="fdm-recipe-form">
           <input id="fdmRecipeId" type="hidden" />
           <input id="fdmRecipeQueueItemId" type="hidden" />
           <p id="fdmRecipeTarget" class="fdm-recipe-target" hidden></p>
           <div id="fdmRecipeRequestSources" class="fdm-recipe-wide"></div>
-          <label>Part SKU<input id="fdmRecipeSku" type="text" autocomplete="off" autocapitalize="characters" maxlength="200" /></label>
+          <label><span id="fdmRecipeSkuLabel">Part SKU</span><input id="fdmRecipeSku" type="text" autocomplete="off" autocapitalize="characters" maxlength="240" readonly aria-readonly="true" /></label>
           <label>Recipe title<input id="fdmRecipeTitle" type="text" maxlength="240" required /></label>
           <label class="fdm-recipe-wide">Prepared file link<input id="fdmRecipeSourceUrl" type="url" placeholder="https://drive.google.com/…" required /></label>
           <label>File name<input id="fdmRecipeSourceName" type="text" placeholder="prepared-part.3mf" maxlength="240" required /></label>
-          <label>Parts per plate<input id="fdmRecipeQuantity" type="number" min="1" max="10000" step="1" required /></label>
-          <fieldset class="fdm-recipe-wide"><legend>Compatible printer models</legend><div class="fdm-model-options">
-            <label><input type="checkbox" name="fdmRecipeModel" value="H2S" /> H2S</label>
-            <label><input type="checkbox" name="fdmRecipeModel" value="H2D" /> H2D</label>
-            <label><input type="checkbox" name="fdmRecipeModel" value="X1C" /> X1C</label>
+          <label>Parts per plate<input id="fdmRecipeQuantity" type="number" min="1" max="1000" step="1" required /></label>
+          <label class="fdm-recipe-enabled fdm-recipe-wide"><input id="fdmRecipeRepeatOriented" type="checkbox" /> Arrange copies of this oriented file</label>
+          <p class="print-queue-muted fdm-recipe-wide">For arranged copies, the source 3MF must contain one oriented finished unit and one filament on plate 1. Parts per plate sets the number of copies. Already sliced and multicolour files use their saved layout.</p>
+          <fieldset class="fdm-recipe-wide"><legend>Printer type</legend><div class="fdm-model-options">
+            <label><input type="radio" name="fdmRecipeModel" required value="H2S" /> H2S</label>
+            <label><input type="radio" name="fdmRecipeModel" required value="H2D" /> H2D</label>
+            <label><input type="radio" name="fdmRecipeModel" required value="X1C" /> X1C</label>
           </div></fieldset>
           <label>Nozzle diameter (mm)<input id="fdmRecipeNozzle" type="number" min="0.1" max="2" step="0.05" value="0.4" required /></label>
           <label>Material<input id="fdmRecipeMaterial" type="text" value="PLA Basic" maxlength="80" required /></label>
@@ -56,7 +59,7 @@
             <label>Process preset<input id="fdmRecipeProcess" type="text" value="@workshop-default" maxlength="240" required /></label>
             <label>Filament preset<input id="fdmRecipeFilament" type="text" value="@workshop-default" maxlength="240" required /></label>
           </div></details>
-          <label>Plate number<input id="fdmRecipePlate" type="number" min="1" max="1000" step="1" value="1" required /></label>
+          <label>Plate number<input id="fdmRecipePlate" type="number" min="1" max="100" step="1" value="1" required /></label>
           <label class="fdm-recipe-enabled"><input id="fdmRecipeEnabled" type="checkbox" checked /> Recipe enabled</label>
           <fieldset id="fdmRecipeRouting" class="fdm-recipe-wide" hidden><legend>H2D physical extruders</legend>
             <p class="print-queue-muted">Set the physical extruder for every filament in the prepared file. Left and right are not guessed. Current AMS slots are selected and verified during print review; previous AMS/tray defaults are optional.</p>
@@ -71,35 +74,11 @@
       </details>
       <div id="fdmRecipeList" class="fdm-recipe-list"></div>
     </section>
-    <section id="fdmPrinterSetup" class="print-queue-panel fdm-recipes-panel" aria-labelledby="fdmPrinterSetupTitle">
-      <div class="fdm-recipes-heading"><div><h2 id="fdmPrinterSetupTitle">Printer setup</h2><p>Connect each printer to the workshop Mac. LAN addresses and printer access codes stay on that Mac.</p></div><button id="fdmPrinterNew" type="button">New printer</button></div>
-      <form id="fdmPrinterForm" class="fdm-recipe-form">
-        <label>Printer ID<input id="fdmPrinterId" type="text" placeholder="h2s" maxlength="200" required /></label>
-        <label>Printer name<input id="fdmPrinterName" type="text" placeholder="Workshop H2S" maxlength="200" required /></label>
-        <label>Printer model<select id="fdmPrinterModel" required><option value="">Choose a model</option><option value="H2S">H2S</option><option value="H2D">H2D</option><option value="X1C">X1C</option></select></label>
-        <label>Workshop bridge ID<input id="fdmPrinterBridgeId" type="text" list="fdmBridgeList" placeholder="workshop-mac" maxlength="200" required /><datalist id="fdmBridgeList"></datalist></label>
-        <label>Nozzle diameter (mm)<input id="fdmPrinterNozzle" type="number" min="0.1" max="2" step="0.05" value="0.4" required /></label>
-        <label>Material<input id="fdmPrinterMaterial" type="text" value="PLA Basic" maxlength="80" required /></label>
-        <label class="fdm-recipe-enabled"><input id="fdmPrinterEnabled" type="checkbox" checked /> Enable operator dispatch</label>
-        <p class="print-queue-muted fdm-recipe-wide">The bridge must confirm the actual printer, nozzle and material before a job can start.</p>
-        <p id="fdmPrinterSetupStatus" class="fdm-printers-status fdm-recipe-wide" role="status" aria-live="polite"></p>
-        <div class="fdm-recipe-actions fdm-recipe-wide"><button id="fdmPrinterSave" type="submit">Save printer</button></div>
-      </form>
-      <details id="fdmBridgeSetup"><summary>Pair the workshop Mac</summary>
-        <form id="fdmBridgeForm" class="fdm-recipe-form">
-          <label>Bridge ID<input id="fdmBridgeId" type="text" value="workshop-mac" maxlength="200" required /></label>
-          <label>Bridge name<input id="fdmBridgeName" type="text" value="Workshop Mac" maxlength="200" required /></label>
-          <p class="print-queue-muted fdm-recipe-wide">Create a pairing token for the bridge on this Mac. The token is shown once; keep it with the local bridge configuration.</p>
-          <p id="fdmBridgeStatus" class="fdm-printers-status fdm-recipe-wide" role="status" aria-live="polite"></p>
-          <div class="fdm-recipe-actions fdm-recipe-wide"><button id="fdmBridgeCreate" type="submit">Create pairing token</button></div>
-        </form>
-        <div id="fdmBridgeTokenResult" class="fdm-bridge-token" hidden><label>One-time bridge token<input id="fdmBridgeToken" type="password" readonly autocomplete="off" spellcheck="false" /></label><div class="fdm-recipe-actions"><button id="fdmBridgeTokenCopy" type="button">Copy token</button><button id="fdmBridgeTokenClear" type="button">Hide and clear token</button></div></div>
-      </details>
-    </section>
+
   </main>
   <script src="/js/auth-guard.js"></script>
   <script src="/js/employee-shell.js"></script>
-  <script src="/js/fdm-printers.js?v=fdm-start-confirmation-20261216"></script>
+  <script src="/js/fdm-printers.js?v=fdm-recipe-setup-20261217"></script>
   <script src="/js/fdm-lookahead.js?v=fdm-lookahead-20261215"></script>
 </body>
 </html>

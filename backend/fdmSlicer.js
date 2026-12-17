@@ -4,10 +4,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
+const { layoutOrientedFdmPlate } = require('./fdmPlateLayout');
 
-const VERSION = 1;
+const VERSION = 2;
 const DEFAULT_FDM_POLICY = Object.freeze({ normalPartSpacingMm: 1, partSpacingMultiplier: 1.25,
-  process: Object.freeze({ layer_height: 0.2, wall_loops: 4, enable_support: true, support_on_build_plate_only: true }),
+  process: Object.freeze({ layer_height: 0.2, wall_loops: 4, enable_support: true, support_on_build_plate_only: true,
+    support_critical_regions_only: true, support_threshold_angle: 45 }),
   filament: Object.freeze({ filament_colour: '#000000' }),
   h2sCooling: Object.freeze({ fan_min_speed: 100, fan_max_speed: 100, overhang_fan_speed: 100, slow_down_for_layer_cooling: true }) });
 const WORKSHOP_PROFILES = Object.freeze({
@@ -479,7 +481,8 @@ function applyProfileOverrides(profiles, recipe) {
     return value === true || value === 1 || value === '1' ? '1' : '0';
   };
   const processRules = { layer_height: value => number(value, 0.04, 0.6), wall_loops: value => number(value, 1, 20, true),
-    enable_support: boolean, support_on_build_plate_only: boolean };
+    enable_support: boolean, support_on_build_plate_only: boolean, support_critical_regions_only: boolean,
+    support_threshold_angle: value => number(value, 1, 90, true) };
   const filamentRules = { fan_min_speed: value => number(value, 0, 100), fan_max_speed: value => number(value, 0, 100),
     overhang_fan_speed: value => number(value, 0, 100), additional_cooling_fan_speed: value => number(value, 0, 100),
     slow_down_for_layer_cooling: boolean, filament_colour: value => {
@@ -703,6 +706,14 @@ async function prepareFdmFile({ inputPath, outputPath, recipe = {}, printer = {}
   const expected = expectedConfiguration(recipe, printer);
   const inspectionOptions = { plateIndex, pythonExecutable: slicerConfig.pythonExecutable || 'python3', limits: slicerConfig.archiveLimits || {} };
   const before = await inspectFdmArchive(input, inspectionOptions);
+  const layoutMode = recipe.layoutMode || 'saved_plate';
+  if (!['saved_plate', 'repeat_oriented'].includes(layoutMode)) throw fail('Choose a saved plate or copies of one oriented unit.', 'FDM_LAYOUT_INVALID');
+  if (layoutMode === 'repeat_oriented' && (plateIndex !== 1 || before.hasGcode || before.instanceCount !== 1)) {
+    throw fail('Automatic copies need one oriented finished unit on plate 1 of an unsliced 3MF.', 'FDM_LAYOUT_SOURCE_INVALID');
+  }
+  if (layoutMode === 'repeat_oriented' && filamentMetadata(before).filamentCount !== 1) {
+    throw fail('Automatic copies currently need a single-filament source. Use a saved plate for multicolour layouts with a purge tower.', 'FDM_LAYOUT_FILAMENT_UNSUPPORTED');
+  }
   const spacing = spacingPolicy(slicerConfig);
   if (before.instanceCount) validateSpacing(before, spacing);
   const inputSha256 = await hashFile(input);
@@ -755,32 +766,43 @@ async function prepareFdmFile({ inputPath, outputPath, recipe = {}, printer = {}
   if (slicerConfig.cliSupportsDataDir !== true) throw fail('Native slicing needs a verified CLI with isolated --datadir support. Prepared .gcode.3mf files can still be used.', 'FDM_SLICER_ISOLATION_REQUIRED', 503);
   const profileFingerprint = sha(JSON.stringify(stable({ version: VERSION, inputSha256,
     executableSha256: await hashFile(executable), cliVersion: slicerConfig.cliVersion,
-    profiles, expected, plateIndex, quantityPerPlate, mapping: recipeMapping(recipe), spacing,
+    profiles, expected, plateIndex, quantityPerPlate, layoutMode, mapping: recipeMapping(recipe), spacing,
     poseFingerprint: before.poseFingerprint })));
   const cachePath = `${output}.fdm-cache.json`;
   if (input === output) throw fail('Slicing must not replace the original prepared 3MF.');
-  try {
-    const cache = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
-    if (cache.version === VERSION && cache.profileFingerprint === profileFingerprint
-      && cache.sha256 === await hashFile(output)) {
-      const cached = await inspectFdmArchive(output, inspectionOptions);
-      validateMapping(recipe, expected, validateCompatibility(cached, expected), cached);
-      validatePreparedRouting(recipe, before, cached);
-      if (cached.hasGcode && await posesPreserved(before, cached, input, output, inspectionOptions)) {
-        return { filePath: output, sha256: cache.sha256, sourceSha256: inputSha256, platePath: cached.platePath, quantityPerPlate, profileFingerprint,
-          filamentDefinitions: getFdmFilamentDefinitions(cached),
-          ...filamentMetadata(cached) };
-      }
-    }
-  } catch (_) { /* Stale or incomplete prepared-file caches are sliced again. */ }
   fs.mkdirSync(path.dirname(output), { recursive: true });
   const working = fs.mkdtempSync(path.join(path.dirname(output), '.fdm-slice-'));
   try {
+    let sliceInput = input, preparedBefore = before;
+    if (layoutMode === 'repeat_oriented') {
+      sliceInput = path.join(working, 'arranged.3mf');
+      await layoutOrientedFdmPlate({ inputPath: input, outputPath: sliceInput, quantity: quantityPerPlate,
+        inspection: before, machineProfile: profiles.machine, spacingMm: spacing.minimum,
+        pythonExecutable: inspectionOptions.pythonExecutable });
+      preparedBefore = await inspectFdmArchive(sliceInput, inspectionOptions);
+      if (preparedBefore.instanceCount !== quantityPerPlate) throw fail('The arranged plate does not contain every requested copy.', 'FDM_LAYOUT_COUNT_MISMATCH');
+      validateSpacing(preparedBefore, spacing);
+    }
+    try {
+      const cache = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+      if (cache.version === VERSION && cache.profileFingerprint === profileFingerprint
+        && cache.sha256 === await hashFile(output)) {
+        const cached = await inspectFdmArchive(output, inspectionOptions);
+        validateMapping(recipe, expected, validateCompatibility(cached, expected), cached);
+        validatePreparedRouting(recipe, preparedBefore, cached);
+        if (cached.hasGcode && await posesPreserved(preparedBefore, cached, sliceInput, output, inspectionOptions)) {
+          validateSpacing(cached, spacing);
+          return { filePath: output, sha256: cache.sha256, sourceSha256: inputSha256, platePath: cached.platePath, quantityPerPlate, profileFingerprint,
+            filamentDefinitions: getFdmFilamentDefinitions(cached),
+            ...filamentMetadata(cached) };
+        }
+      }
+    } catch (_) { /* Stale or incomplete prepared-file caches are sliced again. */ }
     const writeProfile = (name, value) => { const file = path.join(working, name); fs.writeFileSync(file, JSON.stringify(value), { mode: 0o600 }); return file; };
     const prepared = path.join(working, 'prepared.gcode.3mf');
     const dataDir = path.join(working, 'user-data'), temporaryDir = path.join(working, 'tmp');
     fs.mkdirSync(dataDir, { mode: 0o700 }); fs.mkdirSync(temporaryDir, { mode: 0o700 });
-    const args = buildSlicerArgs({ inputPath: input, outputPath: prepared,
+    const args = buildSlicerArgs({ inputPath: sliceInput, outputPath: prepared,
       machineProfilePath: writeProfile('machine.json', profiles.machine),
       processProfilePath: writeProfile('process.json', profiles.process),
       filamentProfilePaths: profiles.filaments.map((profile, index) => writeProfile(`filament-${index + 1}.json`, profile)), plateIndex, dataDir });
@@ -791,8 +813,8 @@ async function prepareFdmFile({ inputPath, outputPath, recipe = {}, printer = {}
     const after = await inspectFdmArchive(prepared, inspectionOptions);
     if (!after.hasGcode) throw fail('Bambu Studio did not produce G-code for the selected plate.', 'FDM_SLICER_FAILED', 502);
     validateMapping(recipe, expected, validateCompatibility(after, expected), after);
-    validatePreparedRouting(recipe, before, after);
-    if (!await posesPreserved(before, after, input, prepared, inspectionOptions)) {
+    validatePreparedRouting(recipe, preparedBefore, after);
+    if (!await posesPreserved(preparedBefore, after, sliceInput, prepared, inspectionOptions)) {
       throw fail('The slicer changed the prepared part positions, orientation or instance count. Review this recipe in Bambu Studio.', 'FDM_PREPARED_POSE_CHANGED');
     }
     validateSpacing(after, spacing);

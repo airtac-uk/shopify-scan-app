@@ -46,6 +46,16 @@ async function inspectFdmRecipeFile({ recipe, fileId, openFile, timeoutMs = 1200
     if (!size || size !== source.size) throw Object.assign(new Error('The complete model file could not be read. Retry its filament inspection.'), { status: 422 });
     const archive = await inspectFdmArchive(file, { plateIndex: recipe.plateIndex });
     const filamentDefinitions = getFdmFilamentDefinitions(archive);
+    if (recipe.layoutMode === 'repeat_oriented') {
+      if (recipe.plateIndex !== 1 || archive.hasGcode || archive.instanceCount !== 1) {
+        throw Object.assign(new Error('Arranged copies need one oriented finished unit on plate 1 of an unsliced 3MF.'),
+          { status: 422, code: 'FDM_LAYOUT_SOURCE_INVALID' });
+      }
+      if (filamentDefinitions.length !== 1) {
+        throw Object.assign(new Error('Arranged copies need a single-filament source. Use a saved plate for multicolour layouts.'),
+          { status: 422, code: 'FDM_LAYOUT_FILAMENT_UNSUPPORTED' });
+      }
+    }
     return { sourceSha256: hash.digest('hex'), filamentCount: filamentDefinitions.length, filamentDefinitions };
   } finally {
     clearTimeout(timeout); controller.signal.removeEventListener('abort', rejectAbort); source?.body?.destroy?.();

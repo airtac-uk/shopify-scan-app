@@ -14,7 +14,7 @@ const MODEL = `<model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2
  </vertices><triangles><triangle v1="0" v2="2" v3="1"/><triangle v1="0" v2="1" v3="3"/>
  <triangle v1="1" v2="2" v3="3"/><triangle v1="2" v2="0" v3="3"/></triangles></mesh></object></resources>
  <build><item objectid="1" transform="1 0 0 0 1 0 0 0 1 12 22 0"/></build></model>`;
-function fixture(t, { sliced = false } = {}) {
+function fixture(t, { sliced = false, singleFilament = false } = {}) {
   const directory = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'fdm-inspection-test-'));
   fs.chmodSync(directory, 0o700); t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const file = path.join(directory, 'fixture.3mf');
@@ -22,7 +22,7 @@ function fixture(t, { sliced = false } = {}) {
     '3D/3dmodel.model': MODEL,
     'Metadata/model_settings.config': '<config><plate><metadata key="plater_id" value="1"/><model_instance><metadata key="object_id" value="1"/><metadata key="instance_id" value="0"/></model_instance></plate></config>',
     'Metadata/project_settings.config': JSON.stringify({ printer_model: 'Bambu Lab X1 Carbon', nozzle_diameter: ['0.4'],
-      filament_type: ['PLA', 'PLA'], filament_colour: ['#161616', '#FF0000'] }),
+      filament_type: singleFilament ? ['PLA'] : ['PLA', 'PLA'], filament_colour: singleFilament ? ['#161616'] : ['#161616', '#FF0000'] }),
   };
   if (sliced) {
     entries['Metadata/plate_1.gcode'] = '; printer_model = Bambu Lab X1 Carbon\n; nozzle_diameter = 0.4\n; filament_type = PLA;PLA\nG28\n';
@@ -60,6 +60,20 @@ test('sliced 3MF inspection retains used IDs and file extruder evidence, and res
     { filamentIndex: 2, material: 'PLA', colourHex: '#FF0000', used: false, extruder: 1 },
   ]);
   await assert.rejects(f.inspect({ recipe: { ...f.recipe, plateIndex: 2 } })); f.clean();
+});
+
+test('arranged-copy source requirements are checked during inspection before operator dispatch', async t => {
+  const single = fixture(t, { singleFilament: true });
+  const result = await single.inspect({ recipe: { ...single.recipe, layoutMode: 'repeat_oriented' } });
+  assert.equal(result.filamentCount, 1); single.clean();
+  const sliced = fixture(t, { sliced: true });
+  await assert.rejects(sliced.inspect({ recipe: { ...sliced.recipe, layoutMode: 'repeat_oriented' } }),
+    { code: 'FDM_LAYOUT_SOURCE_INVALID', status: 422 });
+  sliced.clean();
+  const colours = fixture(t);
+  await assert.rejects(colours.inspect({ recipe: { ...colours.recipe, layoutMode: 'repeat_oriented' } }),
+    { code: 'FDM_LAYOUT_FILAMENT_UNSUPPORTED', status: 422 });
+  colours.clean();
 });
 
 test('empty, truncated or unknown declared download sizes cannot produce a trusted inspection', async t => {

@@ -978,10 +978,19 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
       if (!sourceFileName || /[\\/\x00-\x1f]/.test(sourceFileName) || !/\.(?:stl|3mf)$/i.test(sourceFileName)) {
         throw error('Choose an STL or 3MF model file for this recipe.', 'FDM_INVALID', 400);
       }
-      if (!Array.isArray(value.compatibleModels) || !value.compatibleModels.length) throw error('Choose compatible printer models.', 'FDM_INVALID', 400);
+      const layoutMode = value.layoutMode === undefined ? 'saved_plate' : value.layoutMode;
+      if (!['saved_plate', 'repeat_oriented'].includes(layoutMode)) {
+        throw error('Choose a saved plate or repeated oriented 3MF layout.', 'FDM_INVALID', 400);
+      }
+      if (layoutMode === 'repeat_oriented' && (!/\.3mf$/i.test(sourceFileName) || /\.gcode\.3mf$/i.test(sourceFileName) || plateIndex !== 1)) {
+        throw error('Repeating an oriented model needs an unsliced 3MF with plate 1 selected. Use saved plate mode for sliced files.', 'FDM_INVALID', 400);
+      }
+      if (!Array.isArray(value.compatibleModels) || value.compatibleModels.length !== 1) {
+        throw error('Choose exactly one printer model for this recipe.', 'FDM_INVALID', 400);
+      }
       if (queueItemId != null && value.allowOverstock === true) throw error('Uploaded-job recipes cannot create overstock.', 'FDM_INVALID', 400);
       const recipe = { id, sku, queueItemId, title: text(value.title || sku || sourceFileName), sourceFileUrl: source.href,
-        sourceFileName, quantityPerPlate: quantity, compatibleModels: [...new Set(value.compatibleModels.map(model))],
+        sourceFileName, layoutMode, quantityPerPlate: quantity, compatibleModels: [...new Set(value.compatibleModels.map(model))],
         nozzleMm: nozzle(value.nozzleMm), material: material(value.material),
         processProfile: text(value.processProfile, 500), filamentProfile: text(value.filamentProfile, 500), plateIndex,
         enabled: value.enabled !== false, allowOverstock: value.allowOverstock === true, ...recipeMappings(value) };
@@ -990,6 +999,14 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
         recipe.colourHex = colourHex(value.colourHex || (/^black$/i.test(recipe.colour) ? '#000000' : ''));
       }
       return db.transaction(() => {
+        const previous = db.prepare('SELECT recipeJson FROM fdm_recipes WHERE shop=? AND id=?').get(tenant, id);
+        if (previous) {
+          const identity = decode(previous.recipeJson);
+          if (upper(identity.sku) !== sku || (identity.queueItemId == null ? null : Number(identity.queueItemId)) !== queueItemId) {
+            throw error('This recipe belongs to its selected part. Create a recipe from another SKU or uploaded job to change the part.',
+              'FDM_RECIPE_IDENTITY_LOCKED', 400);
+          }
+        }
         if (queueItemId != null) {
           const item = db.prepare("SELECT sourceType FROM print_queue_items WHERE shop = ? AND id = ? AND queueKey = 'fdm' AND removedAt IS NULL").get(tenant, queueItemId);
           if (!item || item.sourceType !== 'custom') throw error('Choose an uploaded FDM queue item from this shop.', 'FDM_INVALID', 400);

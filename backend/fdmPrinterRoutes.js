@@ -11,7 +11,7 @@ function driveFileId(value) {
 }
 
 function createFdmPrinterRouter({ store, resolveAuth, openFile, refreshQueue = async () => {}, lookahead = null,
-  inspectRecipe = inspectFdmRecipeFile }) {
+  inspectRecipe = inspectFdmRecipeFile, validateRecipeTarget = null }) {
   const router = express.Router();
   const fail = (res, error) => {
     const status = Number.isInteger(error.status) && error.status >= 400 && error.status <= 599 ? error.status : 500;
@@ -83,6 +83,12 @@ function createFdmPrinterRouter({ store, resolveAuth, openFile, refreshQueue = a
   }));
   router.post('/api/fdm/recipes', employee, wrap(async (req, res) => {
     if (!driveFileId(req.body?.sourceFileUrl)) throw invalid('Choose a Google Drive model file link.');
+    if (validateRecipeTarget) {
+      const existingRecipe = store.getFdmDashboard(req.fdmAuth).recipes.find(recipe => recipe.id === req.body?.id) || null;
+      const accepted = await validateRecipeTarget({ shop: req.fdmAuth.shop, sku: req.body?.sku,
+        queueItemId: req.body?.queueItemId, existingRecipe });
+      if (accepted === false) throw invalid('Choose an FDM part from the queue or sheet catalogue before setting up its recipe.');
+    }
     const recipe = store.saveFdmRecipe({ ...req.body, shop: req.fdmAuth.shop });
     res.json({ success: true, recipe });
   }));

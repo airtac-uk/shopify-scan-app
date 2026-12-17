@@ -4,7 +4,7 @@ const fdmPrinterUi = {
   busyPrinters: new Set(), receipts: new Map(), goodQuantities: new Map(),
   editingMappings: {}, routingRows: [], printerSaveBusy: false, bridgeSaveBusy: false, reconcileQuantities: new Map(),
   reviews: new Map(), reviewLoads: new Set(), reviewSaves: new Set(), reviewInspections: new Set(), recipeReviewPrinter: null,
-  failureForms: new Map(),
+  failureForms: new Map(), recipeIdentity: null, recipeMappingModel: null, setupSelectionLoaded: false,
 };
 const fdmReceiptStorage = 'fdmPrinters.clearNext.v1';
 const fdmKnownStates = new Set(['idle', 'printing', 'paused', 'finished', 'failed', 'offline']);
@@ -726,7 +726,7 @@ function fdmRenderNextReview(printer) {
     ${fdmReviewColourProgress(target)}
     ${review.data.canClearOnly ? '<p class="fdm-next-review__warning">Clear the finished plate below first. Its recorded output determines which request and quantity should print next.</p>' : ''}
     ${printerBlockReason ? `<p class="fdm-next-review__warning">${fdmEscape(printerBlockReason)} Recipe and colour can be reviewed while printer setup is completed.</p>` : ''}
-    ${review.stale ? '<p class="fdm-next-review__warning">The printer cycle changed. Reload the next request and review it again.</p>' : ''}
+    ${review.stale ? '<p class="fdm-next-review__warning">The print request changed. Reload it and review it again.</p>' : ''}
     ${target.variantBlockReason ? `<p class="fdm-next-review__warning">${fdmEscape(target.variantBlockReason)}</p>` : ''}
     ${variants.length ? `<label>1. Choose the ordered variant<select data-fdm-review-field="variantKey" data-fdm-review-printer="${fdmEscape(id)}" ${locked || target.variantBlockReason ? 'disabled' : ''}><option value="">Choose an ordered variant…</option>${variants.map(entry => `<option value="${fdmEscape(entry.key)}" ${entry.key === review.variantKey ? 'selected' : ''} ${Number(entry.remaining) < 1 ? 'disabled' : ''}>${fdmEscape(entry.orderNumber || entry.orderId || '')} · ${fdmEscape(entry.variantTitle || entry.sourceSku || 'Order variant')} · ${fdmEscape(entry.remaining)} still needed</option>`).join('')}</select></label>${variant ? `<p class="fdm-next-review__recipe">${fdmEscape(variant.variantTitle || variant.sourceSku || 'Selected variant')}: ${fdmEscape(variant.required)} ordered · ${fdmEscape(variant.good)} printed · ${fdmEscape(variant.reserved)} reserved · ${fdmEscape(variant.remaining)} still needed${variant.context === 'parent' && (variant.sourceSku || variant.sourceTitle) ? ` · From ${fdmEscape(variant.sourceSku || variant.sourceTitle)}` : ''}</p>` : ''}` : ''}
     <label>${variants.length ? '2' : '1'}. Choose the recipe<select data-fdm-review-field="recipeId" data-fdm-review-printer="${fdmEscape(id)}" ${locked ? 'disabled' : ''}><option value="">Choose a recipe…</option>${recipes.map(entry => `<option value="${fdmEscape(entry.id)}" ${String(entry.id) === String(review.recipeId) ? 'selected' : ''}>${fdmEscape(entry.title || entry.sku || 'Recipe')} · ${fdmEscape(entry.quantityPerPlate)} per plate · ${fdmEscape(entry.material)}</option>`).join('')}</select></label>
@@ -880,7 +880,7 @@ function fdmRenderPrinters({ background = false } = {}) {
   }
   const dashboard = fdmMode() === 'dashboard';
   if (!fdmPrinterUi.printers.length) {
-    container.innerHTML = `<div class="fdm-printers-empty">No printers are connected yet. Set up the workshop bridge for your H2S, H2D and X1C. Printer controls appear when their status is available. <a href="${fdmMode() === 'dashboard' ? '#fdmPrinterSetup' : '/fdm_printers.html#fdmPrinterSetup'}">Set up printers</a></div>`;
+    container.innerHTML = '<div class="fdm-printers-empty">No printers are connected yet. Set up the workshop bridge for your H2S, H2D and X1C. Printer controls appear when their status is available. <a href="/fdm_printer_setup.html">Set up printers</a></div>';
     return;
   }
   container.innerHTML = fdmPrinterUi.printers.map(printer => {
@@ -908,7 +908,7 @@ function fdmRenderPrinters({ background = false } = {}) {
     const reconcile = run?.state === 'unknown' && dashboard ? `<fieldset class="fdm-printer-reconcile"><legend>Check uncertain print</legend><p>Check the actual printer and bed. Confirm whether this job ran; resolving the record will not start another print.</p><label class="fdm-printer-partial">Good parts if the job printed<input type="number" min="0" step="1" inputmode="numeric" data-fdm-reconcile-good="${fdmEscape(id)}" data-fdm-run="${fdmEscape(run.id)}" value="${fdmEscape(fdmPrinterUi.reconcileQuantities.get(run.id) || '')}" placeholder="Enter quantity, including zero" /></label><div class="fdm-reconcile-actions"><button type="button" data-fdm-reconcile="not_started" data-fdm-printer-id="${fdmEscape(id)}" data-fdm-run="${fdmEscape(run.id)}" ${fdmCanReconcile(printer) ? '' : 'disabled'}>It did not start</button><button type="button" data-fdm-reconcile="printed" data-fdm-printer-id="${fdmEscape(id)}" data-fdm-run="${fdmEscape(run.id)}" ${fdmCanReconcile(printer) ? '' : 'disabled'}>It printed</button></div>${fdmCanReconcile(printer) ? '' : '<p>Wait for fresh idle status or the stopped job matching this run before confirming an outcome.</p>'}</fieldset>` : '';
     return `<article class="fdm-printer-card" data-fdm-printer="${fdmEscape(id)}">
       <div class="fdm-printer-card__head"><h2>${fdmEscape(printer.name || printer.model || 'Printer')}</h2><span class="fdm-printer-state" data-state="${displayState}">${fdmEscape(displayStateLabel)}</span></div>
-      <p class="fdm-printer-model">${fdmEscape(printer.model || 'Model not configured')} · ${Number(printer.nozzleMm) > 0 ? `${fdmEscape(printer.nozzleMm)} mm` : 'Nozzle not set'} · ${fdmEscape(printer.material || 'Material not set')}</p>${dashboard ? `<div><button type="button" class="fdm-printer-settings" data-fdm-printer-settings="${fdmEscape(id)}">Printer settings</button></div>` : ''}
+      <p class="fdm-printer-model">${fdmEscape(printer.model || 'Model not configured')} · ${Number(printer.nozzleMm) > 0 ? `${fdmEscape(printer.nozzleMm)} mm` : 'Nozzle not set'} · ${fdmEscape(printer.material || 'Material not set')}</p>${dashboard ? `<div><a class="fdm-printer-settings" href="/fdm_printer_setup.html?printer=${encodeURIComponent(id)}">Printer settings</a></div>` : ''}
       ${controllerLabel ? `<p class="fdm-printer-model" data-fdm-controller-status>${fdmEscape(controllerLabel)}</p>` : ''}
       <dl><dt>Current job</dt><dd>${fdmEscape(run ? fdmRunTitle(run) : printer.status?.jobKey || 'No active job')}${run?.retryOfRunId ? '<small class="fdm-failure-retry-note">Retry of failed print</small>' : ''}</dd>${dashboard && !fdmCompactFlow() ? `<dt>Next job</dt><dd>${fdmEscape(next ? fdmRunTitle(next) : 'Next eligible job is selected when you press Clear & Next.')}</dd>` : ''}</dl>
       ${(state === 'printing' || state === 'paused') && !['unknown', 'sent'].includes(run?.state) ? `<progress class="fdm-printer-progress" max="100" ${hasProgress ? `value="${progress}"` : ''} aria-label="${fdmEscape(printer.name || printer.model)} print progress"></progress><p class="fdm-printer-progress-text">${fdmEscape(progressLabel)}</p>` : ''}
@@ -941,11 +941,24 @@ function fdmRenderRecipes() {
   if (missing) missing.innerHTML = targets.length
     ? `<h3>Queued parts need a recipe</h3>${targets.map(item => `<div class="fdm-recipe-row"><div><strong>${fdmEscape(item.sku || item.title || item.customFileName || 'Uploaded part')}</strong><p>${fdmEscape(item.reason || 'Set a prepared file, quantity per plate and compatible profiles.')}</p></div><button type="button" data-fdm-configure="${fdmEscape(fdmItemIdentity(item))}">Set up recipe</button></div>`).join('')}` : '';
   const list = fdmElement('fdmRecipeList');
-  if (list) list.innerHTML = fdmPrinterUi.recipes.length ? fdmPrinterUi.recipes.map(recipe => `<div class="fdm-recipe-row"><div><strong>${fdmEscape(recipe.title || recipe.sku || 'Print recipe')}</strong><p>${fdmEscape(recipe.quantityPerPlate)} per plate · ${fdmEscape((recipe.compatibleModels || []).join(', '))} · ${fdmEscape(recipe.nozzleMm)} mm · ${fdmEscape(recipe.material)}${recipe.enabled === false ? ' · disabled' : ''}</p></div><button type="button" data-fdm-edit-recipe="${fdmEscape(recipe.id)}">Edit</button></div>`).join('') : '<p class="print-queue-muted">No print recipes saved yet. Add a recipe for each part you want the printers to process.</p>';
+  if (list) list.innerHTML = fdmPrinterUi.recipes.length ? fdmPrinterUi.recipes.map(recipe => `<div class="fdm-recipe-row"><div><strong>${fdmEscape(recipe.title || recipe.sku || 'Uploaded part')}</strong><p>${fdmEscape(recipe.quantityPerPlate)} per plate · ${fdmEscape((recipe.compatibleModels || []).join(', '))} · ${fdmEscape(recipe.nozzleMm)} mm · ${fdmEscape(recipe.material)}${recipe.enabled === false ? ' · disabled' : ''}</p></div><div class="fdm-recipe-row-actions"><button type="button" data-fdm-edit-recipe="${fdmEscape(recipe.id)}">Edit</button><button type="button" data-fdm-add-recipe="${fdmEscape(recipe.id)}">Add printer recipe</button></div></div>`).join('') : '<p class="print-queue-muted">No print recipes saved yet. Choose a queued part above to set up its recipe.</p>';
+}
+
+function fdmRenderPrinterSetupList() {
+  const list = fdmElement('fdmSetupPrinterList');
+  if (fdmMode() !== 'setup' || !list) return;
+  list.innerHTML = fdmPrinterUi.printers.length ? fdmPrinterUi.printers.map(printer => `<div class="fdm-recipe-row"><div><strong>${fdmEscape(printer.name || printer.id)}</strong><p>${fdmEscape(printer.model || 'Model not configured')} · ${fdmEscape(printer.bridgeId || 'No bridge')} · ${printer.enabled === false ? 'Dispatch disabled' : 'Dispatch enabled'}</p></div><button type="button" data-fdm-edit-printer="${fdmEscape(printer.id)}">Edit printer</button></div>`).join('') : '<p class="print-queue-muted">No printers configured. Add a printer below.</p>';
+  if (fdmPrinterUi.setupSelectionLoaded) return;
+  fdmPrinterUi.setupSelectionLoaded = true;
+  const selectedId = new URL(window.location?.href || 'https://localhost/fdm_printer_setup.html').searchParams.get('printer');
+  const selected = selectedId && fdmPrinterUi.printers.find(printer => String(printer.id) === selectedId);
+  fdmOpenPrinter(selected || {});
+  if (selectedId && !selected) fdmSetMessage('fdmPrinterSetupStatus', 'That printer is no longer configured. Choose a listed printer or add a new one.', 'error');
 }
 
 async function fdmRefreshPrinters() {
-  if (fdmPrinterUi.refreshBusy || !fdmElement('fdmPrinterCards')) return;
+  const setup = fdmMode() === 'setup';
+  if (fdmPrinterUi.refreshBusy || !(setup ? fdmElement('fdmSetupPrinterList') : fdmElement('fdmPrinterCards'))) return;
   fdmPrinterUi.refreshBusy = true;
   const refresh = fdmElement('fdmPrintersRefresh');
   if (refresh) refresh.disabled = true;
@@ -973,9 +986,10 @@ async function fdmRefreshPrinters() {
       .map(bridge => `<option value="${fdmEscape(bridge.id)}">${fdmEscape(bridge.name || bridge.id)}</option>`).join('');
     fdmPrinterUi.error = '';
     fdmSetMessage('fdmPrintersUpdated', `Last checked ${new Date().toLocaleTimeString('en-GB')}`);
-    const requestStatus = fdmRefreshedStatus();
+    const requestStatus = setup ? { message: 'Choose a printer to edit, or add a new printer below.', type: 'info' } : fdmRefreshedStatus();
     fdmSetMessage('fdmPrintersStatus', requestStatus.message, requestStatus.type);
-    fdmRenderRecipes();
+    if (setup) fdmRenderPrinterSetupList();
+    else fdmRenderRecipes();
     if (fdmMode() === 'dashboard' && fdmCompactFlow()) await Promise.all(fdmPrinterUi.printers.map(printer =>
       fdmLoadNextReview(String(printer.id), { preserve: true, background: true })));
   } catch (error) {
@@ -984,7 +998,7 @@ async function fdmRefreshPrinters() {
   } finally {
     fdmPrinterUi.refreshBusy = false;
     if (refresh) refresh.disabled = false;
-    fdmRenderPrinters({ background: true });
+    if (!setup) fdmRenderPrinters({ background: true });
   }
 }
 
@@ -1144,12 +1158,26 @@ const fdmRecipeFields = {
 
 function fdmOpenRecipe(recipe = {}, item = null, reviewPrinterId = null) {
   if (fdmPrinterUi.recipeBusy || !fdmElement('fdmRecipeForm')) return;
+  const custom = Boolean(item && (item.sourceType === 'custom' || (!item.sku && (item.queueItemId || item.id))));
+  const selectedQueueId = custom ? Number(item.queueItemId || item.id) : null;
+  if (!recipe.id && (!item || (custom ? !Number.isSafeInteger(selectedQueueId) || selectedQueueId < 1 : !String(item.sku || '').trim()))) {
+    fdmSetMessage('fdmRecipeStatus', 'Choose a queued SKU or uploaded file job to set up its recipe.', 'error');
+    return;
+  }
+  if (!recipe.id && typeof window.crypto?.randomUUID !== 'function') {
+    fdmSetMessage('fdmRecipeStatus', 'Open the app using its HTTPS address to set up a new recipe.', 'error');
+    return;
+  }
   fdmPrinterUi.recipeReviewPrinter = reviewPrinterId == null ? null : String(reviewPrinterId);
   const reviewTarget = reviewPrinterId == null ? null : fdmPrinterUi.reviews.get(String(reviewPrinterId))?.data?.target;
-  const custom = item && (item.sourceType === 'custom' || (!item.sku && (item.queueItemId || item.id)));
-  const values = item ? { sku: custom ? '' : item.sku || '', title: item.title || item.sku || item.customFileName || '',
-    ...(custom ? { queueItemId: item.queueItemId || item.id } : {}),
-    sourceFileUrl: item.sourceFileUrl || item.customFileUrl || '', sourceFileName: item.sourceFileName || item.customFileName || '', plateIndex: 1 } : recipe;
+  const values = item ? { ...recipe, id: recipe.id || window.crypto.randomUUID(), sku: custom ? '' : String(item.sku).trim().toUpperCase(),
+    title: item.title || recipe.title || item.sku || item.customFileName || '', queueItemId: custom ? selectedQueueId : null,
+    sourceFileUrl: item.sourceFileUrl || item.customFileUrl || recipe.sourceFileUrl || '',
+    sourceFileName: item.sourceFileName || item.customFileName || recipe.sourceFileName || '', plateIndex: recipe.plateIndex || 1 } : recipe;
+  const queueItemId = values.queueItemId == null ? null : Number(values.queueItemId);
+  const sku = queueItemId ? '' : String(values.sku || '').trim().toUpperCase();
+  const display = queueItemId ? values.title || values.sourceFileName || `Uploaded job ${queueItemId}` : sku;
+  fdmPrinterUi.recipeIdentity = { id: values.id || '', queueItemId, sku, display };
   fdmPrinterUi.editingMappings = Object.fromEntries(['filamentSlots', 'extruderMapping']
     .filter(field => Array.isArray(values[field])).map(field => [field, JSON.parse(JSON.stringify(values[field]))]));
   fdmPrinterUi.routingRows = Array.from({ length: Math.max(1, values.extruderMapping?.length || 0, values.filamentSlots?.length || 0) }, (_, index) => ({
@@ -1162,10 +1190,17 @@ function fdmOpenRecipe(recipe = {}, item = null, reviewPrinterId = null) {
       : ['processProfile', 'filamentProfile'].includes(field) ? '@workshop-default' : '');
   if (fdmElement('fdmRecipeAdvanced')) fdmElement('fdmRecipeAdvanced').open = ['processProfile', 'filamentProfile']
     .some(field => values[field] && values[field] !== '@workshop-default');
-  fdmElement('fdmRecipeSku').disabled = Boolean(values.queueItemId);
-  fdmElement('fdmRecipeSku').required = !values.queueItemId;
+  fdmElement('fdmRecipeSku').value = display;
+  fdmElement('fdmRecipeSku').disabled = false;
+  fdmElement('fdmRecipeSku').readOnly = true;
+  fdmElement('fdmRecipeSku').setAttribute('aria-readonly', 'true');
+  fdmElement('fdmRecipeSku').required = true;
+  if (fdmElement('fdmRecipeSkuLabel')) fdmElement('fdmRecipeSkuLabel').textContent = queueItemId ? 'Uploaded file job' : 'Part SKU';
   fdmElement('fdmRecipeEnabled').checked = values.enabled !== false;
-  for (const checkbox of document.querySelectorAll('[name="fdmRecipeModel"]')) checkbox.checked = (values.compatibleModels || []).includes(checkbox.value);
+  if (fdmElement('fdmRecipeRepeatOriented')) fdmElement('fdmRecipeRepeatOriented').checked = values.layoutMode === 'repeat_oriented';
+  const selectedModels = Array.isArray(values.compatibleModels) ? values.compatibleModels : [];
+  for (const option of document.querySelectorAll('[name="fdmRecipeModel"]')) option.checked = selectedModels.length === 1 && selectedModels[0] === option.value;
+  fdmPrinterUi.recipeMappingModel = selectedModels.length === 1 && fdmModels.has(selectedModels[0]) ? selectedModels[0] : null;
   fdmRenderRouting();
   fdmElement('fdmRecipeTarget').hidden = !values.queueItemId && !reviewTarget;
   fdmElement('fdmRecipeTarget').textContent = reviewTarget
@@ -1173,9 +1208,20 @@ function fdmOpenRecipe(recipe = {}, item = null, reviewPrinterId = null) {
     : values.queueItemId ? `Uploaded file job: ${values.title || values.sourceFileName || values.queueItemId}` : '';
   if (fdmElement('fdmRecipeRequestSources')) fdmElement('fdmRecipeRequestSources').innerHTML = reviewTarget ? fdmReviewSources(reviewTarget) : '';
   fdmElement('fdmRecipeEditorTitle').textContent = recipe.id ? 'Edit print recipe' : 'Set up a print recipe';
+  fdmElement('fdmRecipeEditor').hidden = false;
   fdmElement('fdmRecipeEditor').open = true;
-  fdmSetMessage('fdmRecipeStatus', '');
+  fdmSetMessage('fdmRecipeStatus', selectedModels.length > 1 ? 'This recipe covers multiple printer types. Choose the one printer type for this recipe before saving.' : '');
   fdmElement('fdmRecipeEditor').scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+}
+
+function fdmSyncRecipeModel() {
+  const selected = [...document.querySelectorAll('[name="fdmRecipeModel"]')].filter(option => option.checked);
+  const model = selected.length === 1 && fdmModels.has(selected[0].value) ? selected[0].value : null;
+  if (model !== fdmPrinterUi.recipeMappingModel) {
+    fdmPrinterUi.editingMappings = {};
+    fdmPrinterUi.routingRows = fdmPrinterUi.routingRows.map(() => ({ extruder: '', ams: '', tray: '' }));
+    fdmPrinterUi.recipeMappingModel = model;
+  }
 }
 
 function fdmRenderRouting() {
@@ -1208,22 +1254,30 @@ function fdmRecipePayload() {
   const values = Object.fromEntries(Object.entries(fdmRecipeFields).map(([field, id]) => [field, String(fdmElement(id).value || '').trim()]));
   const compatibleModels = [...document.querySelectorAll('[name="fdmRecipeModel"]')].filter(element => element.checked).map(element => element.value);
   const queueItemId = values.queueItemId ? Number(values.queueItemId) : null;
+  const identity = fdmPrinterUi.recipeIdentity;
   const quantityPerPlate = Number(values.quantityPerPlate), nozzleMm = Number(values.nozzleMm), plateIndex = Number(values.plateIndex);
-  if ((!values.sku && !queueItemId) || (values.queueItemId && (!Number.isSafeInteger(queueItemId) || queueItemId < 1))) throw new Error('Choose a part SKU or an uploaded queue job.');
+  if (!identity || (!identity.sku && !identity.queueItemId)) throw new Error('Choose a queued SKU or uploaded file job to set up its recipe.');
+  if (values.id !== identity.id || queueItemId !== identity.queueItemId || values.sku !== identity.display) throw new Error('The selected recipe part cannot be changed. Choose the part from the queue instead.');
   if (!values.title || !values.sourceFileUrl || !values.sourceFileName) throw new Error('Enter the recipe title, prepared file link and file name.');
   let source;
   try { source = new URL(values.sourceFileUrl); } catch (_) { throw new Error('Enter a valid HTTPS link to the prepared file.'); }
   if (source.protocol !== 'https:' || source.username || source.password) throw new Error('Use an HTTPS file link without sign-in credentials in the address.');
-  if (!Number.isSafeInteger(quantityPerPlate) || quantityPerPlate < 1 || quantityPerPlate > 10000) throw new Error('Enter the whole number of parts in each plate.');
-  if (!compatibleModels.length || compatibleModels.some(model => !fdmModels.has(model))) throw new Error('Select at least one compatible printer model.');
+  if (!Number.isSafeInteger(quantityPerPlate) || quantityPerPlate < 1 || quantityPerPlate > 1000) throw new Error('Enter between 1 and 1,000 whole parts per plate.');
+  if (compatibleModels.length !== 1 || !fdmModels.has(compatibleModels[0])) throw new Error('Choose one printer type for this recipe.');
+  fdmSyncRecipeModel();
   if (!Number.isFinite(nozzleMm) || nozzleMm < .1 || nozzleMm > 2 || !values.material) throw new Error('Choose the nozzle diameter and material explicitly.');
   if (!values.processProfile || !values.filamentProfile) throw new Error('Enter the process and filament profiles to apply.');
-  if (!Number.isSafeInteger(plateIndex) || plateIndex < 1 || plateIndex > 1000) throw new Error('Choose the plate number in the prepared file.');
-  return { ...(values.id ? { id: values.id } : {}), ...(queueItemId ? { queueItemId } : { sku: values.sku.toUpperCase() }),
+  if (!Number.isSafeInteger(plateIndex) || plateIndex < 1 || plateIndex > 100) throw new Error('Choose a plate number from 1 to 100 in the prepared file.');
+  const layoutMode = fdmElement('fdmRecipeRepeatOriented')?.checked ? 'repeat_oriented' : 'saved_plate';
+  if (layoutMode === 'repeat_oriented' && (!/\.3mf$/i.test(values.sourceFileName) || /\.gcode\.3mf$/i.test(values.sourceFileName) || plateIndex !== 1)) {
+    throw new Error('Arranged copies need an unsliced oriented 3MF on plate 1. Use the saved layout for sliced files.');
+  }
+  return { ...(identity.id ? { id: identity.id } : {}), ...(identity.queueItemId ? { queueItemId: identity.queueItemId } : { sku: identity.sku }),
     title: values.title, sourceFileUrl: source.toString(), sourceFileName: values.sourceFileName,
     quantityPerPlate, compatibleModels, nozzleMm, material: values.material,
     processProfile: values.processProfile, filamentProfile: values.filamentProfile,
     plateIndex, enabled: fdmElement('fdmRecipeEnabled').checked, allowOverstock: false,
+    layoutMode,
     ...fdmRoutingPayload(compatibleModels) };
 }
 
@@ -1239,6 +1293,14 @@ async function fdmSaveRecipe(event) {
   try {
     await fdmReadResponse(await fetch('/api/fdm/recipes', { method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(payload) }));
+    for (const review of fdmPrinterUi.reviews.values()) {
+      const offered = [...(review.data?.recipes || []), ...(review.data?.sendNext?.recipes || []), ...(review.data?.startNext?.recipes || [])];
+      if (String(review.recipeId || '') !== String(payload.id) && !offered.some(recipe => String(recipe.id) === String(payload.id))) continue;
+      review.reviewId = null; review.bedClear = false; review.stale = true;
+      review.filamentSlotVerified = false; review.materialConfirmed = false; review.singleColourPlateConfirmed = false;
+      review.filamentRouting = {}; review.automaticRouting = {};
+      review.error = 'A print recipe changed. Reload this request and check its updated file before printing.';
+    }
     await fdmRefreshPrinters();
     if (fdmPrinterUi.recipeReviewPrinter) await fdmLoadNextReview(fdmPrinterUi.recipeReviewPrinter);
     fdmSetMessage('fdmRecipeStatus', `Recipe saved.${fdmPrinterUi.recipeReviewPrinter ? ' Return to the next request and choose its recipe and colour.' : ''} Printing still waits for an operator to press Clear & Next.`, 'success');
@@ -1250,7 +1312,7 @@ async function fdmSaveRecipe(event) {
 }
 
 function fdmOpenPrinter(printer = {}) {
-  if (fdmPrinterUi.printerSaveBusy || !fdmElement('fdmPrinterForm')) return;
+  if (fdmMode() !== 'setup' || fdmPrinterUi.printerSaveBusy || !fdmElement('fdmPrinterForm')) return;
   const bridgeId = printer.bridgeId || fdmElement('fdmPrinterBridgeId').value || '';
   for (const [field, id] of Object.entries({ id: 'fdmPrinterId', name: 'fdmPrinterName', model: 'fdmPrinterModel',
     nozzleMm: 'fdmPrinterNozzle', material: 'fdmPrinterMaterial', bridgeId: 'fdmPrinterBridgeId' })) {
@@ -1270,7 +1332,7 @@ function fdmPublicId(value, label) {
 
 async function fdmSavePrinter(event) {
   event?.preventDefault();
-  if (fdmPrinterUi.printerSaveBusy) return;
+  if (fdmMode() !== 'setup' || fdmPrinterUi.printerSaveBusy) return;
   let payload;
   try {
     const id = fdmPublicId(fdmElement('fdmPrinterId').value, 'printer ID');
@@ -1299,7 +1361,7 @@ async function fdmSavePrinter(event) {
 
 async function fdmCreateBridge(event) {
   event?.preventDefault();
-  if (fdmPrinterUi.bridgeSaveBusy) return;
+  if (fdmMode() !== 'setup' || fdmPrinterUi.bridgeSaveBusy) return;
   let payload;
   try {
     const id = fdmPublicId(fdmElement('fdmBridgeId').value, 'bridge ID');
@@ -1348,7 +1410,31 @@ function fdmClearBridgeToken() {
   fdmSetMessage('fdmBridgeStatus', 'Token hidden. It is not saved in browser storage.');
 }
 
+function fdmInitializePrinterSetup() {
+  if (!fdmElement('fdmSetupPrinterList')) return;
+  fdmElement('fdmPrintersRefresh')?.addEventListener('click', () => fdmRefreshPrinters());
+  fdmElement('fdmSetupPrinterList').addEventListener('click', event => {
+    const button = event.target.closest('[data-fdm-edit-printer]');
+    const printer = button && fdmPrinterUi.printers.find(entry => String(entry.id) === button.dataset.fdmEditPrinter);
+    if (printer) fdmOpenPrinter(printer);
+  });
+  fdmElement('fdmPrinterNew')?.addEventListener('click', () => fdmOpenPrinter());
+  fdmElement('fdmPrinterForm')?.addEventListener('submit', fdmSavePrinter);
+  fdmElement('fdmBridgeForm')?.addEventListener('submit', fdmCreateBridge);
+  fdmElement('fdmBridgeTokenCopy')?.addEventListener('click', fdmCopyBridgeToken);
+  fdmElement('fdmBridgeTokenClear')?.addEventListener('click', fdmClearBridgeToken);
+  fdmRefreshPrinters();
+  fdmScheduleRefresh();
+}
+
+function fdmAddPrinterRecipe(recipe) {
+  if (!recipe || (!recipe.sku && !recipe.queueItemId)) return;
+  const item = recipe.queueItemId ? { ...recipe, sourceType: 'custom' } : { ...recipe, sourceType: 'catalog' };
+  fdmOpenRecipe({ ...recipe, id: '', compatibleModels: [] }, item);
+}
+
 function fdmInitializePrinters() {
+  if (fdmMode() === 'setup') { fdmInitializePrinterSetup(); return; }
   if (!fdmElement('fdmPrinterCards')) return;
   fdmReadReceipts();
   fdmElement('fdmPrintersRefresh')?.addEventListener('click', () => fdmRefreshPrinters());
@@ -1387,12 +1473,6 @@ function fdmInitializePrinters() {
     const reconcile = event.target.closest('[data-fdm-reconcile]');
     if (reconcile && !reconcile.disabled) {
       fdmReconcilePrinter(reconcile.dataset.fdmPrinterId, reconcile.dataset.fdmRun, reconcile.dataset.fdmReconcile);
-      return;
-    }
-    const settings = event.target.closest('[data-fdm-printer-settings]');
-    if (settings) {
-      const printer = fdmPrinterUi.printers.find(entry => String(entry.id) === settings.dataset.fdmPrinterSettings);
-      if (printer) fdmOpenPrinter(printer);
       return;
     }
     const button = event.target.closest('[data-fdm-clear-next]');
@@ -1434,11 +1514,12 @@ function fdmInitializePrinters() {
   fdmElement('fdmPrinterCards').addEventListener('focusout', event => {
     if (event.target.closest('[data-fdm-good-quantity], [data-fdm-failure-field]')) window.setTimeout(fdmRenderPrinters, 0);
   });
-  fdmElement('fdmRecipeNew')?.addEventListener('click', () => fdmOpenRecipe());
-  fdmElement('fdmRecipeCancel')?.addEventListener('click', () => { if (!fdmPrinterUi.recipeBusy) fdmElement('fdmRecipeEditor').open = false; });
+  fdmElement('fdmRecipeCancel')?.addEventListener('click', () => {
+    if (!fdmPrinterUi.recipeBusy) { fdmElement('fdmRecipeEditor').open = false; fdmElement('fdmRecipeEditor').hidden = true; fdmPrinterUi.recipeIdentity = null; }
+  });
   fdmElement('fdmRecipeForm')?.addEventListener('submit', fdmSaveRecipe);
   fdmElement('fdmRecipeForm')?.addEventListener('change', event => {
-    if (event.target.name === 'fdmRecipeModel') fdmRenderRouting();
+    if (event.target.name === 'fdmRecipeModel') { fdmSyncRecipeModel(); fdmRenderRouting(); }
   });
   fdmElement('fdmRecipeRoutingRows')?.addEventListener('input', event => {
     const input = event.target.closest('[data-fdm-routing-index]');
@@ -1451,17 +1532,17 @@ function fdmInitializePrinters() {
   fdmElement('fdmRecipeRoutingRemove')?.addEventListener('click', () => {
     if (fdmPrinterUi.routingRows.length > 1) { fdmPrinterUi.routingRows.pop(); fdmRenderRouting(); }
   });
-  fdmElement('fdmPrinterNew')?.addEventListener('click', () => fdmOpenPrinter());
-  fdmElement('fdmPrinterForm')?.addEventListener('submit', fdmSavePrinter);
-  fdmElement('fdmBridgeForm')?.addEventListener('submit', fdmCreateBridge);
-  fdmElement('fdmBridgeTokenCopy')?.addEventListener('click', fdmCopyBridgeToken);
-  fdmElement('fdmBridgeTokenClear')?.addEventListener('click', fdmClearBridgeToken);
   fdmElement('fdmUnconfiguredItems')?.addEventListener('click', event => {
     const button = event.target.closest('[data-fdm-configure]');
     const item = button && fdmMissingRecipeParts().find(entry => fdmItemIdentity(entry) === button.dataset.fdmConfigure);
     if (item) fdmOpenRecipe({}, item);
   });
   fdmElement('fdmRecipeList')?.addEventListener('click', event => {
+    const add = event.target.closest('[data-fdm-add-recipe]');
+    if (add) {
+      fdmAddPrinterRecipe(fdmPrinterUi.recipes.find(entry => String(entry.id) === add.dataset.fdmAddRecipe));
+      return;
+    }
     const button = event.target.closest('[data-fdm-edit-recipe]');
     const recipe = button && fdmPrinterUi.recipes.find(entry => String(entry.id) === button.dataset.fdmEditRecipe);
     if (recipe) fdmOpenRecipe(recipe);

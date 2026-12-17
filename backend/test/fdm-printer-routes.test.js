@@ -7,6 +7,8 @@ const express = require('express');
 const Database = require('better-sqlite3');
 const { createFdmDispatchStore } = require('../fdmDispatchStore');
 const { createFdmPrinterRouter, driveFileId } = require('../fdmPrinterRoutes');
+const { buildPrintCatalogFromSheet } = require('../printQueueService');
+const { normalizeSku } = require('../pickListService');
 
 const shop = 'fdm-route-a.myshopify.com', otherShop = 'fdm-route-b.myshopify.com';
 const clone = value => JSON.parse(JSON.stringify(value));
@@ -16,7 +18,7 @@ const recipe = extra => ({ id: 'recipe-a', sku: 'TEST-A', title: 'Test prepared 
   quantityPerPlate: 2, compatibleModels: ['X1C'], nozzleMm: .4, material: 'PLA Basic',
   processProfile: 'fixture-process', filamentProfile: 'fixture-filament', plateIndex: 1, enabled: true, ...extra });
 
-function fixture(t, { lookahead = null, refreshQueue, inspectRecipe } = {}) {
+function fixture(t, { lookahead = null, refreshQueue, inspectRecipe, validateRecipeTarget } = {}) {
   const db = new Database(':memory:'); t.after(() => db.close());
   db.exec(`CREATE TABLE print_queue_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,shop TEXT,queueKey TEXT DEFAULT 'fdm',sourceType TEXT DEFAULT 'catalog',
@@ -27,7 +29,7 @@ function fixture(t, { lookahead = null, refreshQueue, inspectRecipe } = {}) {
   let sequence = 0, clock = Date.parse('2026-12-15T12:00:00Z');
   const store = createFdmDispatchStore(db, { now: () => new Date(clock), createId: () => `fixture-${++sequence}` });
   const opened = [], authChecks = [], state = { openError: null, authError: null };
-  const router = createFdmPrinterRouter({ store, lookahead, refreshQueue, inspectRecipe,
+  const router = createFdmPrinterRouter({ store, lookahead, refreshQueue, inspectRecipe, validateRecipeTarget,
     resolveAuth(req, res, options) {
       authChecks.push({ method: req.method, requireUser: options.requireUser });
       if (state.authError) throw state.authError;
@@ -540,6 +542,107 @@ test('printer and recipe configuration stay in the authenticated tenant and reje
   assert.equal(valid.status, 200);
   assert.equal(f.store.getFdmDashboard({ shop: otherShop }).recipes.length, 0);
   assert.equal(f.opened.length, 0, 'saving configuration does not fetch or print source files');
+});
+
+test('recipe target validation uses authenticated scope and rejects unselected parts before storing settings', async t => {
+  const checked = [];
+  const f = fixture(t, { validateRecipeTarget: async target => { checked.push(target); return target.sku === 'TEST-A'; } });
+  const endpoint = '/api/fdm/recipes';
+  assert.equal((await f.call('POST', endpoint, { auth: null, body: recipe() })).status, 401);
+  assert.equal(checked.length, 0, 'part lookup waits for employee authentication');
+  const invalid = await f.call('POST', endpoint, { body: recipe({ sku: 'TYPED-NOT-SELECTED', shop: otherShop }) });
+  assert.equal(invalid.status, 400); assert.match(invalid.data.error, /queue or sheet catalogue/);
+  assert.equal(checked[0].shop, shop); assert.equal(checked[0].existingRecipe, null);
+  assert.equal(f.store.getFdmDashboard({ shop }).recipes.length, 0);
+  const accepted = await f.call('POST', endpoint, { body: recipe({ shop: otherShop, userId: 'Forged' }) });
+  assert.equal(accepted.status, 200); assert.equal(accepted.data.recipe.sku, 'TEST-A');
+  assert.equal(f.store.getFdmDashboard({ shop: otherShop }).recipes.length, 0);
+  assert.equal(f.opened.length, 0);
+});
+
+test('the production recipe validator accepts only FDM catalogue or same-shop queued catalogue parts', async () => {
+  const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
+  const source = fs.readFileSync(path.join(__dirname, '../routes.js'), 'utf8');
+  const skuMap = new Map([
+    ['CATALOGUE-FDM', { sku: 'CATALOGUE-FDM', type: 'FDM', title: 'FDM catalogue part' }],
+    ['CATALOGUE-SLS', { sku: 'CATALOGUE-SLS', type: 'SLS', title: 'SLS catalogue part' }],
+  ]);
+  const requests = [], queue = [
+    { shop, queueKey: 'fdm', sourceType: 'catalog', sku: 'QUEUED-PARENT', childItems: [{ sku: 'QUEUED-CHILD' }] },
+    { shop, queueKey: 'fdm', sourceType: 'custom', sku: 'UPLOADED-PROTOTYPE' },
+    { shop: otherShop, queueKey: 'fdm', sourceType: 'catalog', sku: 'OTHER-SHOP' },
+    { shop, queueKey: 'sls', sourceType: 'catalog', sku: 'QUEUED-SLS' },
+  ];
+  let mounted, sheetReads = 0, sheetError = null;
+  const context = vm.createContext({ normalizeSku, buildPrintCatalogFromSheet,
+    sessionsStore: { getActivePrintQueueItems: args => {
+      requests.push(clone(args));
+      return queue.filter(item => item.shop === args.shop && item.queueKey === args.queueKey);
+    } },
+    fetchPickListSheet: async () => { sheetReads++; if (sheetError) throw sheetError; return { skuMap }; },
+    createFdmPrinterRouter: options => { mounted = options; return {}; },
+    router: { use() {} }, resolveAuthenticatedRequest() {}, openFdmDriveFile() {}, fdmLookaheadService: {},
+  });
+  vm.runInContext(source.slice(source.indexOf('function collectPrintQueueSkus('), source.indexOf('function collectPrintQueueCardSkus(')), context);
+  const start = source.indexOf('router.use(createFdmPrinterRouter({');
+  vm.runInContext(source.slice(start, source.indexOf('router.use(createPreformTaskRouter(', start)), context);
+  const validate = target => mounted.validateRecipeTarget({ shop, ...target });
+  assert.equal(typeof mounted.validateRecipeTarget, 'function');
+  assert.equal(await validate({ sku: ' catalogue-fdm ' }), true, 'catalogue-only parts do not need a queued job');
+  assert.equal(await validate({ sku: 'CATALOGUE-SLS' }), false);
+  assert.equal(await validate({ sku: 'QUEUED-SLS' }), false);
+  assert.equal(await validate({ sku: 'OTHER-SHOP' }), false);
+  assert.equal(await validate({ sku: 'UPLOADED-PROTOTYPE' }), false, 'uploaded jobs require their explicit queue item identity');
+  assert.equal(await validate({ sku: 'UNKNOWN' }), false);
+  const readsBeforeQueue = sheetReads;
+  sheetError = new Error('Sheet unavailable');
+  assert.equal(await validate({ sku: 'QUEUED-PARENT' }), true);
+  assert.equal(await validate({ sku: 'queued-child' }), true);
+  assert.equal(await validate({ sku: '', queueItemId: 42 }), true, 'the store validates uploaded job existence and ownership');
+  assert.equal(await validate({ sku: 'REMOVED-CATALOGUE-ROW', existingRecipe: { id: 'old-recipe' } }), true);
+  assert.equal(await validate({ sku: '' }), false);
+  assert.equal(sheetReads, readsBeforeQueue, 'queued parts, uploads and existing recipes do not depend on sheet availability');
+  await assert.rejects(validate({ sku: 'UNKNOWN' }), /Sheet unavailable/);
+  assert.ok(requests.every(args => args.shop === shop && args.queueKey === 'fdm'));
+});
+
+test('recipe edits expose the stored part to trusted validation and reject identity changes server-side', async t => {
+  const checked = [];
+  const f = fixture(t, { validateRecipeTarget: async target => { checked.push(target); return true; } });
+  f.store.saveFdmRecipe({ shop, ...recipe() });
+  const changed = await f.call('POST', '/api/fdm/recipes', { body: recipe({ sku: 'OTHER-PART' }) });
+  assert.equal(changed.status, 400); assert.equal(changed.data.code, 'FDM_RECIPE_IDENTITY_LOCKED');
+  assert.equal(checked[0].existingRecipe.sku, 'TEST-A');
+  assert.equal(f.store.getFdmDashboard({ shop }).recipes[0].revision, 1);
+  const edited = await f.call('POST', '/api/fdm/recipes', { body: recipe({ title: 'Updated settings' }) });
+  assert.equal(edited.status, 200); assert.equal(edited.data.recipe.revision, 2);
+  assert.equal(edited.data.recipe.sku, 'TEST-A');
+  for (const compatibleModels of [[], ['X1C', 'H2S']]) {
+    const invalid = await f.call('POST', '/api/fdm/recipes', { body: recipe({ compatibleModels }) });
+    assert.equal(invalid.status, 400); assert.match(invalid.data.error, /exactly one printer/);
+  }
+  assert.equal(f.store.getFdmDashboard({ shop }).recipes[0].revision, 2);
+});
+
+test('prototype recipe creation remains bound to its actual selected uploaded queue item', async t => {
+  const checked = [];
+  const f = fixture(t, { validateRecipeTarget: async target => { checked.push(target); return target.queueItemId === 1; } });
+  const id = f.card();
+  f.db.prepare("UPDATE print_queue_items SET sourceType='custom',sku='',rootSku='',title='Prototype' WHERE id=?").run(id);
+  const created = await f.call('POST', '/api/fdm/recipes', { body: recipe({ id: 'prototype-recipe', sku: '', queueItemId: id }) });
+  assert.equal(created.status, 200); assert.equal(created.data.recipe.queueItemId, id);
+  assert.equal(checked[0].queueItemId, id); assert.equal(checked[0].sku, '');
+  assert.equal(checked[0].shop, shop); assert.equal(checked[0].existingRecipe, null);
+  const foreign = await f.call('POST', '/api/fdm/recipes', { auth: { shop: otherShop, userId: 'Other operator' },
+    body: recipe({ id: 'foreign-prototype', sku: '', queueItemId: id }) });
+  assert.equal(foreign.status, 400); assert.equal(f.store.getFdmDashboard({ shop: otherShop }).recipes.length, 0);
+});
+
+test('a failed catalogue lookup cannot store a partially validated recipe', async t => {
+  const f = fixture(t, { validateRecipeTarget: async () => { throw Object.assign(new Error('Catalogue unavailable'), { status: 503 }); } });
+  const result = await f.call('POST', '/api/fdm/recipes', { body: recipe() });
+  assert.equal(result.status, 503);
+  assert.equal(f.store.getFdmDashboard({ shop }).recipes.length, 0);
 });
 
 test('Clear & Next consumes a printer cycle once even with a second iPad or forged body tenant', async t => {

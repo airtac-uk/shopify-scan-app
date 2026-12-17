@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FDM Printer Setup</title>
+  <link rel="stylesheet" href="/css/style.css?v=fdm-printers-20261215" />
+  <link rel="stylesheet" href="/css/fdm-printers.css?v=fdm-recipe-setup-20261217" />
+  <script src="/js/theme-secret.js" defer></script>
+</head>
+<body class="pick-list-page print-queue-page fdm-printers-page" data-fdm-printers-mode="setup">
+  <main class="pick-list-layout fdm-printers-layout fdm-setup-layout">
+    <header class="pick-list-topbar">
+      <nav class="pick-list-link-row" aria-label="FDM setup navigation">
+        <a href="/fdm_printers.html" class="pick-list-link">Printer dashboard</a>
+        <a href="/fdm_print_queue.html" class="pick-list-link">FDM Print Queue</a>
+        <a href="/putting_away.html" class="pick-list-link">Part Explorer</a>
+      </nav>
+      <h1>Printer setup</h1>
+      <p>Manage workshop printers and the Mac connection.</p>
+    </header>
+    <section class="print-queue-panel fdm-recipes-panel" aria-labelledby="fdmConfiguredTitle">
+      <div class="fdm-printers-toolbar"><div><h2 id="fdmConfiguredTitle">Workshop printers</h2><p id="fdmPrintersUpdated" class="print-queue-muted">Loading configuration…</p></div><button id="fdmPrintersRefresh" type="button">Refresh</button></div>
+      <p id="fdmPrintersStatus" class="fdm-printers-status" role="status" aria-live="polite"></p>
+      <div id="fdmSetupPrinterList" class="fdm-setup-printer-list"></div>
+    </section>
+    <section id="fdmPrinterSetup" class="print-queue-panel fdm-recipes-panel" aria-labelledby="fdmPrinterSetupTitle">
+      <div class="fdm-recipes-heading"><div><h2 id="fdmPrinterSetupTitle">Printer details</h2><p>Connect each printer to the workshop Mac. LAN addresses and printer access codes stay on that Mac.</p></div><button id="fdmPrinterNew" type="button">New printer</button></div>
+      <form id="fdmPrinterForm" class="fdm-recipe-form">
+        <label>Printer ID<input id="fdmPrinterId" type="text" placeholder="h2s" maxlength="200" required /></label>
+        <label>Printer name<input id="fdmPrinterName" type="text" placeholder="Workshop H2S" maxlength="200" required /></label>
+        <label>Printer model<select id="fdmPrinterModel" required><option value="">Choose a model</option><option value="H2S">H2S</option><option value="H2D">H2D</option><option value="X1C">X1C</option></select></label>
+        <label>Workshop bridge ID<input id="fdmPrinterBridgeId" type="text" list="fdmBridgeList" placeholder="workshop-mac" maxlength="200" required /><datalist id="fdmBridgeList"></datalist></label>
+        <label>Nozzle diameter (mm)<input id="fdmPrinterNozzle" type="number" min="0.1" max="2" step="0.05" value="0.4" required /></label>
+        <label>Material<input id="fdmPrinterMaterial" type="text" value="PLA Basic" maxlength="80" required /></label>
+        <label class="fdm-recipe-enabled"><input id="fdmPrinterEnabled" type="checkbox" checked /> Enable operator dispatch</label>
+        <p class="print-queue-muted fdm-recipe-wide">The bridge must confirm the actual printer, nozzle and material before a job can start.</p>
+        <p id="fdmPrinterSetupStatus" class="fdm-printers-status fdm-recipe-wide" role="status" aria-live="polite"></p>
+        <div class="fdm-recipe-actions fdm-recipe-wide"><button id="fdmPrinterSave" type="submit">Save printer</button></div>
+      </form>
+      <details id="fdmBridgeSetup"><summary>Pair the workshop Mac</summary>
+        <form id="fdmBridgeForm" class="fdm-recipe-form">
+          <label>Bridge ID<input id="fdmBridgeId" type="text" value="workshop-mac" maxlength="200" required /></label>
+          <label>Bridge name<input id="fdmBridgeName" type="text" value="Workshop Mac" maxlength="200" required /></label>
+          <p class="print-queue-muted fdm-recipe-wide">Create a pairing token for the bridge on this Mac. The token is shown once; keep it with the local bridge configuration.</p>
+          <p id="fdmBridgeStatus" class="fdm-printers-status fdm-recipe-wide" role="status" aria-live="polite"></p>
+          <div class="fdm-recipe-actions fdm-recipe-wide"><button id="fdmBridgeCreate" type="submit">Create pairing token</button></div>
+        </form>
+        <div id="fdmBridgeTokenResult" class="fdm-bridge-token" hidden><label>One-time bridge token<input id="fdmBridgeToken" type="password" readonly autocomplete="off" spellcheck="false" /></label><div class="fdm-recipe-actions"><button id="fdmBridgeTokenCopy" type="button">Copy token</button><button id="fdmBridgeTokenClear" type="button">Hide and clear token</button></div></div>
+      </details>
+    </section>
+  </main>
+  <script src="/js/auth-guard.js"></script>
+  <script src="/js/employee-shell.js"></script>
+  <script src="/js/fdm-printers.js?v=fdm-recipe-setup-20261217"></script>
+</body>
+</html>
