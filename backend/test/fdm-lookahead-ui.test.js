@@ -131,14 +131,14 @@ test('an actual limited-history warning remains visible separately from successf
   assert.equal(f.element('fdmLookaheadHistoryWarning').hidden, true);
 });
 
-test('both FDM pages load the compact lookahead controls without adding controls to the SLS queue', () => {
-  for (const file of ['fdm_print_queue.html', 'fdm_printers.html']) {
-    const html = fs.readFileSync(path.join(__dirname, '../../frontend/public', file), 'utf8');
-    assert.match(html, /id="fdmLookaheadPanel"/);
-    assert.match(html, /fdm-lookahead\.js/);
-    assert.match(html, /Print fresh for each order/);
-    assert.match(html, /Awaiting Parts reuses that order’s print request, so it is not queued twice/);
+test('lookahead controls stay on the FDM queue rather than the operator dashboard or SLS queue', () => {
+  const html = fs.readFileSync(path.join(__dirname, '../../frontend/public/fdm_print_queue.html'), 'utf8');
+  assert.match(html, /id="fdmLookaheadPanel"/);
+  assert.match(html, /fdm-lookahead\.js/);
+  assert.match(html, /Print fresh for each order/);
+  assert.match(html, /Awaiting Parts reuses that order’s print request, so it is not queued twice/);
+  for (const file of ['fdm_printers.html', 'print_queue.html']) {
+    const other = fs.readFileSync(path.join(__dirname, '../../frontend/public', file), 'utf8');
+    assert.doesNotMatch(other, /fdmLookaheadPanel|fdm-lookahead\.(?:js|css)/);
   }
-  const sls = fs.readFileSync(path.join(__dirname, '../../frontend/public/print_queue.html'), 'utf8');
-  assert.doesNotMatch(sls, /fdmLookaheadPanel|fdm-lookahead\.js/);
 });
