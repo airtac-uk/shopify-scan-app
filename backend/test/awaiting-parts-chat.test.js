@@ -69,6 +69,17 @@ test('absent or unknown sync results ask for manual checking instead of claiming
   }
 });
 
+test('dismissed FDM requests are reported as removed rather than still queued', () => {
+  const message = formatAwaitingPartsChat({ orderNumber: 'AT128', staff: 'Alex', items: [{ sku: 'old', quantity: 3 }, { sku: 'new' }],
+    printQueueUpdate: { queues: { fdm: { queueKey: 'fdm', dismissedSkus: ['OLD', 'NEW'],
+      existingOrderSkus: ['OLD'], alreadyQueuedSkus: ['OLD'], addedSkus: ['NEW'] } } } });
+  assert.match(message, /- OLD x3 — Previously removed from print list; not added again \(FDM\)/);
+  assert.match(message, /- NEW — Added to print list \(Needs Printed\) \(FDM\)/);
+  assert.doesNotMatch(message, /OLD[^\n]*(?:Already requested|Already on print list|Added to print list)/);
+  const fallback = formatAwaitingPartsChat({ items: [{ sku: 'OLD' }], printQueueUpdate: { dismissedSkus: ['OLD'] } });
+  assert.match(fallback, /- OLD — Previously removed from print list; not added again/);
+});
+
 function routeFixture({ failSheet = false, failChat = false, syncFdm } = {}) {
   const source = fs.readFileSync(path.join(__dirname, '../routes.js'), 'utf8');
   const skuMap = new Map([
@@ -236,6 +247,19 @@ test('same-order lookahead coverage is reported as already requested when Awaiti
   assert.equal(fixture.created.length, 0);
   assert.match(fixture.sent[0].message, /FDM-PART x3 — Already requested for this order \(FDM\)/);
   assert.doesNotMatch(fixture.sent[0].message, /Added to print list|Already on print list/);
+});
+
+test('Awaiting Parts carries deleted FDM request outcomes through the response and notification text', async () => {
+  const fixture = routeFixture({ syncFdm: () => ({ addedSkus: [], alreadyQueuedSkus: [],
+    existingOrderSkus: ['FDM-PART'], dismissedSkus: ['FDM-PART'], createdCount: 0, createdPartCount: 0 }) });
+  const response = await fixture.run([{ sku: 'FDM-PART', quantity: 3 }]);
+  assert.equal(response.status, 200);
+  assert.deepEqual([...response.payload.printQueueUpdate.dismissedSkus], ['FDM-PART']);
+  assert.deepEqual([...response.payload.printQueueUpdate.queues.fdm.dismissedSkus], ['FDM-PART']);
+  assert.equal(response.payload.printQueueUpdate.createdCount, 0);
+  assert.equal(fixture.created.length, 0);
+  assert.match(fixture.sent[0].message, /FDM-PART x3 — Previously removed from print list; not added again \(FDM\)/);
+  assert.doesNotMatch(fixture.sent[0].message, /Already requested|Already on print list|Added to print list/);
 });
 
 test('a mixed SLS and FDM request preserves SLS batching and combines both queues’ fresh addition counts', async () => {

@@ -7,6 +7,7 @@ function formatAwaitingPartsChat({ orderNumber, staff, items = [], printQueueUpd
   // Prefer a fresh addition when a repeated SKU appears in both outcome lists.
   for (const [field, message] of [
     ['addedSkus', 'Added to print list (Needs Printed)'],
+    ['dismissedSkus', 'Previously removed from print list; not added again'],
     ['existingOrderSkus', 'Already requested for this order'],
     ['alreadyQueuedSkus', 'Already on print list'],
   ]) {

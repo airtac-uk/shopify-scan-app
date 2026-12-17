@@ -1332,6 +1332,7 @@ function formatAwaitingPrintQueueMessage(update) {
   const queueEntries = Object.values(update.queues || {})
     .filter((entry) => entry && (
       (Array.isArray(entry.addedSkus) && entry.addedSkus.length > 0)
+      || (Array.isArray(entry.dismissedSkus) && entry.dismissedSkus.length > 0)
       || (entry.queueKey === 'fdm' && Array.isArray(entry.existingOrderSkus) && entry.existingOrderSkus.length > 0)
       || (Array.isArray(entry.alreadyQueuedSkus) && entry.alreadyQueuedSkus.length > 0)
       || (Array.isArray(entry.blockedByQueued) && entry.blockedByQueued.length > 0)
@@ -1340,15 +1341,19 @@ function formatAwaitingPrintQueueMessage(update) {
     const messages = queueEntries.map((entry) => {
       const queueParts = [];
       const addedSkus = uniqueSkus(entry.addedSkus);
+      const dismissedSkus = uniqueSkus(entry.dismissedSkus).filter((sku) => !addedSkus.includes(sku));
       const existingOrderSkus = entry.queueKey === 'fdm'
-        ? uniqueSkus(entry.existingOrderSkus).filter((sku) => !addedSkus.includes(sku)) : [];
+        ? uniqueSkus(entry.existingOrderSkus).filter((sku) => !addedSkus.includes(sku) && !dismissedSkus.includes(sku)) : [];
       const alreadyQueuedSkus = uniqueSkus(entry.alreadyQueuedSkus)
-        .filter((sku) => !addedSkus.includes(sku) && !existingOrderSkus.includes(sku));
+        .filter((sku) => !addedSkus.includes(sku) && !dismissedSkus.includes(sku) && !existingOrderSkus.includes(sku));
       const blockedByQueued = Array.isArray(entry.blockedByQueued) ? entry.blockedByQueued : [];
       const label = String(entry.label || getPrintQueueLabelForKey(entry.queueKey)).trim() || 'Print Queue';
 
       if (addedSkus.length > 0) {
         queueParts.push(`added ${formatSkuSummary(addedSkus)} to Needs Printed`);
+      }
+      if (dismissedSkus.length > 0) {
+        queueParts.push(`${formatSkuSummary(dismissedSkus)} previously removed from print list; not added again`);
       }
       if (existingOrderSkus.length > 0) {
         queueParts.push(`${formatSkuSummary(existingOrderSkus)} already requested for this order`);
@@ -1390,15 +1395,19 @@ function formatAwaitingPrintQueueMessage(update) {
 
   const parts = [];
   const addedSkus = uniqueSkus(update.addedSkus);
-  const existingOrderSkus = uniqueSkus(update.existingOrderSkus).filter((sku) => !addedSkus.includes(sku));
+  const dismissedSkus = uniqueSkus(update.dismissedSkus).filter((sku) => !addedSkus.includes(sku));
+  const existingOrderSkus = uniqueSkus(update.existingOrderSkus).filter((sku) => !addedSkus.includes(sku) && !dismissedSkus.includes(sku));
   const alreadyQueuedSkus = uniqueSkus(update.alreadyQueuedSkus)
-    .filter((sku) => !addedSkus.includes(sku) && !existingOrderSkus.includes(sku));
+    .filter((sku) => !addedSkus.includes(sku) && !dismissedSkus.includes(sku) && !existingOrderSkus.includes(sku));
   const notPrintableSkus = Array.isArray(update.notPrintableSkus) ? update.notPrintableSkus : [];
   const missingSkus = Array.isArray(update.missingSkus) ? update.missingSkus : [];
   const blockedByQueued = Array.isArray(update.blockedByQueued) ? update.blockedByQueued : [];
 
   if (addedSkus.length > 0) {
     parts.push(`added ${formatSkuSummary(addedSkus)} to Needs Printed`);
+  }
+  if (dismissedSkus.length > 0) {
+    parts.push(`${formatSkuSummary(dismissedSkus)} previously removed from print list; not added again`);
   }
   if (existingOrderSkus.length > 0) {
     parts.push(`${formatSkuSummary(existingOrderSkus)} already requested for this order`);

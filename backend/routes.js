@@ -3035,6 +3035,9 @@ function syncAwaitingPartsToPrintQueue({ shop, staff, orderId, orderNumber, item
     result.addedSkus.push(...fdmResult.addedSkus);
     result.alreadyQueuedSkus.push(...fdmResult.alreadyQueuedSkus);
     result.existingOrderSkus.push(...fdmResult.existingOrderSkus);
+    if (Array.isArray(fdmResult.dismissedSkus) && fdmResult.dismissedSkus.length) {
+      result.dismissedSkus = [...new Set(fdmResult.dismissedSkus.map(normalizeSku).filter(Boolean))];
+    }
     result.createdCount += fdmResult.createdCount;
     result.createdPartCount += fdmResult.createdPartCount;
   }

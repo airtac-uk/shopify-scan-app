@@ -3530,7 +3530,6 @@ module.exports = {
 
   removePrintQueueItem({ shop, id, removedBy = null, removedAt = null } = {}) {
     return db.transaction(() => {
-      assertFdmLookaheadTargetEditable({ shop, id });
       fdmDispatchStore.assertFdmQueueItemUnallocated({ shop, id });
       preformProjectStore.assertPrintQueueItemUnreserved({ shop, id });
       const normalizedShop = String(shop || '').trim();
@@ -3551,6 +3550,9 @@ module.exports = {
         UPDATE print_queue_items SET removedAt = ?, removedBy = ?, updatedAt = ?
         WHERE shop = ? AND id = ? AND removedAt IS NULL
       `).run(nowIso, safeRemovedBy, nowIso, normalizedShop, normalizedId);
+      if (existingRow.queueKey === 'fdm') fdmLookaheadStore.dismissFdmLookaheadQueueItem({
+        shop: normalizedShop, id: normalizedId, userId: safeRemovedBy, dismissedAt: nowIso,
+      });
       printOrientationRequestStore.prunePrintOrientationRequests({ shop: normalizedShop });
 
       const updatedRow = db.prepare('SELECT * FROM print_queue_items WHERE shop = ? AND id = ?')

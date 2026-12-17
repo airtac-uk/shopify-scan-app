@@ -55,7 +55,13 @@ function fixture(t) {
     if (owned) db.prepare('INSERT OR REPLACE INTO fdm_lookahead_cards(shop,queueItemId,sku,createdAt,orderId) VALUES(?,?,?,?,?)')
       .run(shop, id, 'A', new Date(clock).toISOString(), '');
   };
-  return { db, store, dispatch, demand, scan, active, card, credit, orderCard, legacyLinks,
+  const dismiss = (id, userId = 'Casey', tenant = shop) => db.transaction(() => {
+    const at = new Date(++clock).toISOString();
+    db.prepare('UPDATE print_queue_items SET removedAt=?,removedBy=?,updatedAt=? WHERE shop=? AND id=?')
+      .run(at, userId, at, tenant, id);
+    return store.dismissFdmLookaheadQueueItem({ shop: tenant, id, userId, dismissedAt: at });
+  }).immediate();
+  return { db, store, dispatch, demand, scan, active, card, credit, orderCard, legacyLinks, dismiss,
     tick: (milliseconds = 1) => { clock += milliseconds; return new Date(clock).toISOString(); },
     row: id => db.prepare('SELECT * FROM print_queue_items WHERE id=?').get(id),
     failCreate: () => { throwCreate = true; } };
@@ -74,6 +80,132 @@ test('lookahead creates a fresh exact flat card per order and SKU, with stable c
   assert.equal(again.addedQuantity, 0); assert.equal(again.queuedQuantity, 5); assert.deepEqual(f.active(), cards);
   const restored = createFdmLookaheadStore(f.db, { createQueueItems() { throw new Error('Must not recreate'); } });
   assert.equal(restored.reconcileFdmLookahead({ shop, demands }).addedQuantity, 0);
+});
+
+test('deleting a linked request persists audited dismissal without counting printed units or recreating it after restart', t => {
+  const f = fixture(t); f.scan(); const id = f.active()[0].id;
+  const before = f.store.getFdmLookaheadStatus({ shop });
+  assert.equal(f.dismiss(id).dismissedQuantity, 2);
+  const saved = f.db.prepare('SELECT * FROM fdm_lookahead_dismissals WHERE shop=?').all(shop);
+  assert.equal(saved.length, 1); assert.equal(saved[0].queueItemId, id); assert.equal(saved[0].orderId, 'order-1');
+  assert.equal(saved[0].sku, 'A'); assert.equal(saved[0].quantity, 2); assert.equal(saved[0].dismissedBy, 'Casey');
+  assert.equal(saved[0].dismissedAt, f.row(id).removedAt);
+  assert.equal(f.db.prepare('SELECT quantity FROM fdm_lookahead_demands WHERE shop=?').get(shop).quantity, 2, 'raw order demand remains unchanged');
+  const status = f.store.getFdmLookaheadStatus({ shop });
+  assert.equal(status.requiredQuantity, 0); assert.equal(status.queuedQuantity, 0); assert.equal(status.coveredQuantity, 0);
+  assert.equal(status.dismissedQuantity, 2); assert.equal(status.lastScannedAt, before.lastScannedAt);
+  assert.deepEqual(f.store.getFdmLookaheadDemand({ shop }), []); assert.deepEqual(f.store.getFdmPrintRequestSources({ shop }), {});
+  assert.equal(f.store.getFdmLookaheadQueueAllowance({ shop, id }), null);
+  const restored = createFdmLookaheadStore(f.db, { createQueueItems() { throw new Error('Deleted request must not be recreated'); } });
+  const repeated = restored.reconcileFdmLookahead({ shop, demands: [f.demand()], scannedAt: f.tick(1000) });
+  assert.equal(repeated.addedQuantity, 0); assert.equal(repeated.dismissedQuantity, 2); assert.equal(f.active().length, 0);
+  assert.equal(restored.dismissFdmLookaheadQueueItem({ shop, id, userId: 'Someone else' }).replayed, true);
+  assert.deepEqual(f.db.prepare('SELECT * FROM fdm_lookahead_dismissals WHERE shop=?').all(shop), saved, 'repeat deletion cannot multiply dismissal credit or rewrite its audit');
+});
+
+test('dismissal affects only existing order units while increases and other orders create fresh demand', t => {
+  const f = fixture(t); f.scan(); f.dismiss(f.active()[0].id);
+  const changed = f.scan([f.demand('order-1', 'A', 5), f.demand('another', 'A', 2)]);
+  assert.equal(changed.requiredQuantity, 5); assert.equal(changed.dismissedQuantity, 2);
+  assert.equal(changed.queuedQuantity, 5); assert.equal(changed.coveredQuantity, 0); assert.equal(changed.addedQuantity, 5);
+  assert.equal(f.orderCard('order-1').quantity, 3); assert.equal(f.orderCard('another').quantity, 2);
+  assert.equal(f.store.getFdmLookaheadDemand({ shop })[0].totalQuantity, 5);
+  assert.equal(f.store.getFdmLookaheadDemand({ shop })[0].priorityQuantity, 5);
+  f.scan([]);
+  assert.equal(f.scan([f.demand()]).addedQuantity, 0, 'unchanged retired request remains dismissed when found again');
+});
+
+test('unchanged Awaiting Parts handoff cannot resurrect dismissed work or claim it was added', t => {
+  const f = fixture(t); f.scan(); f.dismiss(f.active()[0].id);
+  const submit = quantity => f.store.syncFdmAwaitingPartsRequest({ shop, orderId: 'order-1',
+    items: [{ sku: 'A', quantity }], createdBy: 'Taylor' });
+  const handoff = submit(2);
+  assert.deepEqual(handoff.addedSkus, []); assert.deepEqual(handoff.alreadyQueuedSkus, []);
+  assert.deepEqual(handoff.dismissedSkus, ['A']); assert.deepEqual(handoff.addedQuantityBySku, {});
+  assert.equal(f.active().length, 0); assert.equal(submit(2).createdCount, 0);
+  assert.deepEqual(submit(3).addedQuantityBySku, { A: 1 });
+  assert.equal(f.active()[0].quantity, 1); assert.deepEqual(submit(3).alreadyQueuedSkus, ['A']);
+  f.tick(1000);
+  assert.equal(f.scan([f.demand('order-1', 'A', 3, { demandType: 'awaiting' })]).addedQuantity, 0);
+});
+
+test('deleting one colour preserves the other colour and new colours of the same SKU', t => {
+  const f = fixture(t), variant = (colour, quantity) => ({ variantTitle: colour, quantity, sourceSku: 'A' });
+  f.scan([f.demand('one', 'A', 5, { variants: [variant('Black', 2), variant('Tan', 3)] })]);
+  const sources = f.store.getFdmPrintRequestSources({ shop });
+  const black = f.active().find(card => sources[card.id][0].variants[0].variantTitle === 'Black');
+  const tan = f.active().find(card => sources[card.id][0].variants[0].variantTitle === 'Tan');
+  f.dismiss(black.id);
+  assert.deepEqual(f.active().map(card => card.id), [tan.id]);
+  const changed = f.scan([f.demand('one', 'A', 9, { variants: [variant('Black', 3), variant('Tan', 3), variant('Red', 3)] })]);
+  assert.equal(changed.requiredQuantity, 7); assert.equal(changed.dismissedQuantity, 2); assert.equal(changed.addedQuantity, 4);
+  const current = f.store.getFdmPrintRequestSources({ shop });
+  assert.deepEqual(f.active().map(card => [current[card.id][0].variants[0].variantTitle, card.quantity]), [['Tan', 3], ['Black', 1], ['Red', 3]]);
+  const changedColour = f.scan([f.demand('one', 'A', 2, { variants: [variant('Blue', 2)] })]);
+  assert.equal(changedColour.dismissedQuantity, 0); assert.equal(changedColour.addedQuantity, 2);
+});
+
+test('deleting a legacy manual catalogue card also dismisses only its linked order units', t => {
+  const f = fixture(t), id = f.card('A', 10);
+  f.scan(); f.legacyLinks(id);
+  assert.equal(f.store.isFdmLookaheadQueueItem({ shop, id }), false);
+  assert.equal(f.dismiss(id).dismissedQuantity, 2);
+  assert.equal(f.scan().addedQuantity, 0); assert.equal(f.active().length, 0);
+  assert.equal(f.scan([f.demand(), f.demand('new-order', 'A', 2)]).addedQuantity, 2);
+  assert.equal(f.orderCard('new-order').quantity, 2);
+});
+
+test('deleting a linked manual parent dismisses each linked child demand without suppressing spare batch quantity', t => {
+  const f = fixture(t), id = f.card('PARENT', 4, { childItems: [{ sku: 'A', quantity: 8 }] });
+  f.scan([f.demand('one', 'A', 2)]);
+  const old = f.active().find(card => card.id !== id);
+  f.db.prepare('UPDATE fdm_lookahead_allocations SET queueItemId=?,componentKey=? WHERE shop=? AND queueItemId=?')
+    .run(id, 'child:0:A', shop, old.id);
+  f.db.prepare('DELETE FROM fdm_lookahead_cards WHERE shop=? AND queueItemId=?').run(shop, old.id);
+  f.db.prepare('DELETE FROM print_queue_items WHERE shop=? AND id=?').run(shop, old.id);
+  assert.equal(f.dismiss(id).dismissedQuantity, 2);
+  const result = f.scan([f.demand('one', 'A', 4), f.demand('two', 'A', 1)]);
+  assert.equal(result.dismissedQuantity, 2); assert.equal(result.requiredQuantity, 3); assert.equal(result.addedQuantity, 3);
+  assert.equal(f.orderCard('one').quantity, 2); assert.equal(f.orderCard('two').quantity, 1);
+});
+
+test('unlinked catalogue and prototype deletion adds no demand dismissal', t => {
+  const f = fixture(t), manual = f.card('A', 10), prototype = f.card('A', 4, { sourceType: 'custom' });
+  assert.equal(f.dismiss(manual).dismissedQuantity, 0); assert.equal(f.dismiss(prototype).dismissedQuantity, 0);
+  assert.equal(f.db.prepare('SELECT COUNT(*) count FROM fdm_lookahead_dismissals').get().count, 0);
+  assert.equal(f.scan().addedQuantity, 2);
+});
+
+test('deletion advances the stale-snapshot boundary and cannot dismiss another tenant’s matching order', t => {
+  const f = fixture(t); f.scan(); const id = f.active()[0].id, started = f.store.getFdmLookaheadStatus({ shop }).snapshotStartedAt;
+  assert.equal(f.dismiss(id, 'Casey', 'other-shop').dismissedQuantity, 0); assert.equal(f.active().length, 1);
+  f.dismiss(id);
+  assert.throws(() => f.scan([f.demand()], { snapshotStartedAt: started }), { code: 'FDM_LOOKAHEAD_STALE' });
+  assert.equal(f.store.reconcileFdmLookahead({ shop: 'other-shop', demands: [f.demand()], scannedAt: f.tick() }).addedQuantity, 2);
+  assert.equal(f.db.prepare('SELECT COUNT(*) count FROM fdm_lookahead_dismissals WHERE shop=?').get('other-shop').count, 0);
+});
+
+test('linked physical work cannot be dismissed and a failed deletion rolls back its soft removal', t => {
+  for (const type of ['printed', 'reserved', 'manual printing']) {
+    const f = fixture(t); f.scan(); const id = f.active()[0].id;
+    if (type === 'printed') f.credit(id, { good: 1 });
+    if (type === 'reserved') f.credit(id, { reserved: 1 });
+    if (type === 'manual printing') f.db.prepare("UPDATE print_queue_items SET stageKey='in_build' WHERE id=?").run(id);
+    const before = f.row(id);
+    assert.throws(() => f.dismiss(id), { code: 'FDM_QUEUE_ITEM_ALLOCATED' }, type);
+    assert.deepEqual(f.row(id), before); assert.equal(f.db.prepare('SELECT COUNT(*) count FROM fdm_lookahead_dismissals').get().count, 0);
+  }
+});
+
+test('deletion and Awaiting Parts handoff preserve unrelated rework demand metadata', t => {
+  const f = fixture(t);
+  f.scan([f.demand('one'), f.demand('rework', 'B', 3, { isRework: true })]);
+  const rework = f.orderCard('rework', 'B');
+  f.dismiss(f.orderCard('one').id);
+  const read = () => f.db.prepare('SELECT isRework FROM fdm_lookahead_demands WHERE shop=? AND orderId=?').get(shop, 'rework').isRework;
+  assert.equal(read(), 1); assert.equal(f.row(rework.id).isRework, 1);
+  f.store.syncFdmAwaitingPartsRequest({ shop, orderId: 'one', items: [{ sku: 'A', quantity: 2 }], createdBy: 'Taylor' });
+  assert.equal(read(), 1); assert.equal(f.row(rework.id).isRework, 1);
 });
 
 test('unrelated queued, printing and completed root/sub-SKU work never substitutes for a fresh order request', t => {

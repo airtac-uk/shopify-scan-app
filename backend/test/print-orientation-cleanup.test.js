@@ -306,6 +306,57 @@ test('a failed orientation cleanup rolls the queue deletion back with its flag',
   assert.deepEqual(f.rawFlags(), ['A']);
 });
 
+test('deleting an untouched managed FDM request removes its links and remains dismissed after store restart', t => {
+  const f = fixture(t), demands = [{ orderId: 'fdm-order', orderNumber: 'AT123', sku: 'FDM-A', quantity: 3 }];
+  f.store.reconcileFdmLookahead({ shop, demands, scannedAt: '2026-12-15T10:00:00Z' });
+  const item = f.store.getActivePrintQueueItems({ shop, queueKey: 'fdm' })[0];
+  assert.equal(f.store.isFdmLookaheadQueueItem({ shop, id: item.id }), true);
+  const removed = f.remove(item);
+  assert.equal(removed.reason, null); assert.ok(removed.item.removedAt); assert.equal(removed.item.removedBy, 'Alex');
+  assert.equal(f.remove(item).reason, 'not_found', 'repeated deletion is harmless');
+  assert.equal(f.db.prepare('SELECT COUNT(*) count FROM fdm_lookahead_dismissals WHERE shop=?').get(shop).count, 1);
+  assert.equal(f.db.prepare('SELECT COUNT(*) count FROM fdm_lookahead_allocations WHERE shop=?').get(shop).count, 0);
+  const restarted = f.loadStore();
+  const at = new Date(Date.now() + 1000).toISOString();
+  assert.equal(restarted.reconcileFdmLookahead({ shop, demands, scannedAt: at }).addedQuantity, 0);
+  assert.equal(restarted.getActivePrintQueueItems({ shop, queueKey: 'fdm' }).length, 0);
+});
+
+test('failed orientation pruning rolls back FDM deletion, dismissal audit, links and lookahead status atomically', t => {
+  const f = fixture(t);
+  f.store.reconcileFdmLookahead({ shop, demands: [{ orderId: 'fdm-order', sku: 'FDM-A', quantity: 3 }] });
+  const item = f.store.getActivePrintQueueItems({ shop, queueKey: 'fdm' })[0];
+  // An obsolete pre-existing flag makes cleanup exercise the failure path;
+  // FDM demand itself intentionally does not retain SLS orientation flags.
+  const other = f.add('OLD'); f.flag(['OLD']);
+  f.db.prepare('UPDATE print_queue_items SET removedAt=? WHERE id=?').run('2026-12-15T10:00:00Z', other.id);
+  const before = JSON.stringify(f.store.getFdmLookaheadStatus({ shop }));
+  const links = f.db.prepare('SELECT * FROM fdm_lookahead_allocations WHERE shop=?').all(shop);
+  f.db.exec("CREATE TRIGGER reject_fdm_cleanup BEFORE DELETE ON print_orientation_requests BEGIN SELECT RAISE(ABORT, 'fdm cleanup failure'); END;");
+  assert.throws(() => f.remove(item), /fdm cleanup failure/);
+  assert.equal(f.store.getPrintQueueItem({ shop, id: item.id }).sku, 'FDM-A');
+  assert.equal(f.db.prepare('SELECT COUNT(*) count FROM fdm_lookahead_dismissals WHERE shop=?').get(shop).count, 0);
+  assert.deepEqual(f.db.prepare('SELECT * FROM fdm_lookahead_allocations WHERE shop=?').all(shop), links);
+  assert.equal(JSON.stringify(f.store.getFdmLookaheadStatus({ shop })), before);
+  assert.deepEqual(f.rawFlags(), ['OLD']);
+});
+
+test('FDM deletion keeps native reservations and printed history protected without recording dismissals', t => {
+  for (const [state, goodQuantity] of [['running', 0], ['cleared', 1]]) {
+    const f = fixture(t);
+    f.store.reconcileFdmLookahead({ shop, demands: [{ orderId: 'fdm-order', sku: 'FDM-A', quantity: 3 }] });
+    const item = f.store.getActivePrintQueueItems({ shop, queueKey: 'fdm' })[0];
+    f.db.prepare(`INSERT INTO fdm_runs(shop,id,printerId,recipeId,recipeJson,state,jobKey,createdAt)
+      VALUES(?,?,?,?,?,?,?,?)`).run(shop, 'protected-run', 'printer', 'recipe', '{}', state, 'protected-job', new Date().toISOString());
+    f.db.prepare(`INSERT INTO fdm_run_allocations(shop,runId,queueItemId,componentKey,sku,quantity,goodQuantity)
+      VALUES(?,?,?,?,?,?,?)`).run(shop, 'protected-run', item.id, 'root', 'FDM-A', 1, goodQuantity);
+    assert.throws(() => f.remove(item), { code: 'FDM_QUEUE_ALLOCATED' });
+    assert.equal(f.store.getPrintQueueItem({ shop, id: item.id }).sku, 'FDM-A');
+    assert.equal(f.db.prepare('SELECT COUNT(*) count FROM fdm_lookahead_dismissals').get().count, 0);
+    assert.equal(f.db.prepare('SELECT quantity,goodQuantity FROM fdm_run_allocations WHERE shop=?').get(shop).goodQuantity, goodQuantity);
+  }
+});
+
 test('returned projects stop demanding abandoned stock orientations while restored queue cards keep theirs', t => {
   const f = fixture(t);
   const card = f.add('QUEUED');

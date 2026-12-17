@@ -43,3 +43,19 @@ test('empty updates and prior SLS-only responses keep their existing output', ()
   assert.equal(format({}), '');
   assert.equal(format({ queues: { sls: { queueKey: 'sls', alreadyQueuedSkus: ['SLS-PART'] } } }), 'Print Queue: SLS-PART already queued.');
 });
+
+test('dismissed FDM requests explain that the deleted print job was not added again', () => {
+  const message = format({ queues: { fdm: { queueKey: 'fdm', dismissedSkus: [' old ', 'OLD'],
+    existingOrderSkus: ['OLD'], alreadyQueuedSkus: ['old'] } } });
+  assert.equal(message, 'FDM Print Queue: OLD previously removed from print list; not added again.');
+  assert.doesNotMatch(message, /already requested|already queued|Needs Printed/);
+});
+
+test('fresh additions retain priority and top-level dismissed results work with old response shapes', () => {
+  assert.equal(format({ addedSkus: ['new'], dismissedSkus: ['NEW', 'old'], existingOrderSkus: ['OLD'],
+    alreadyQueuedSkus: ['new', 'OLD', 'OTHER'] }),
+  'Print queue: added NEW to Needs Printed; OLD previously removed from print list; not added again; OTHER already in the print queue.');
+  assert.equal(format({ queues: { sls: { queueKey: 'sls', addedSkus: ['SLS'] },
+    fdm: { queueKey: 'fdm', dismissedSkus: ['FDM'] } } }),
+  'Print Queue: added SLS to Needs Printed. FDM Print Queue: FDM previously removed from print list; not added again.');
+});

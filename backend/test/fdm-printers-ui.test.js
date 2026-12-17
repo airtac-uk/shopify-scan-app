@@ -1204,6 +1204,40 @@ function automaticPreview(overrides = {}) {
   ...(overrides.startUploaded ? { startUploaded: overrides.startUploaded } : {}) };
 }
 
+test('printer cards explicitly label the upcoming queue candidate as Next job in every dashboard flow', async () => {
+  for (const dispatchFlow of ['automatic', 'printer_screen', '']) {
+    const f = fixture({ dispatchFlow, reviewReady: false, printers: [printer({ activeRun: null,
+      status: { state: 'idle', observedAt: timestamp } })] });
+    const makePreview = dispatchFlow === 'automatic' ? automaticPreview : dispatchFlow === 'printer_screen' ? handoffPreview : preview;
+    f.state.preview = makePreview({ target: { ...preview().target, sku: 'NEXT-PART' } });
+    await f.refresh(); await f.run('fdmLoadNextReview("test-h2s")');
+    assert.match(visiblePrinterMarkup(f.element('fdmPrinterCards').innerHTML), /<h3>Next job: NEXT-PART<\/h3>/, dispatchFlow);
+    assert.ok(f.calls.every(call => call.method === 'GET'), 'labelling a candidate never dispatches it');
+  }
+});
+
+test('printing and paused automatic cards distinguish current and next jobs without a redundant primary button', async () => {
+  for (const state of ['running', 'paused']) for (const debug of [false, true]) {
+    const telemetryState = state === 'running' ? 'printing' : 'paused';
+    const f = fixture({ dispatchFlow: 'automatic', reviewReady: false, debug, printers: [printer({ canReportFailure: true,
+      activeRun: { id: 'current-run', state, recipe: recipe({ sku: 'CURRENT-PART', selectedVariant: { variantTitle: 'Black' } }) },
+      status: { state: telemetryState, observedAt: timestamp, progress: 25, remainingSeconds: 79 * 60 } })] });
+    f.state.preview = automaticPreview({ target: { ...preview().target, sku: 'NEXT-PART', variantChoices: [
+      { key: 'tan', variantTitle: 'Tan', required: 10, remaining: 10, good: 0, reserved: 0 },
+    ] } });
+    await f.refresh();
+    const html = f.element('fdmPrinterCards').innerHTML, visible = visiblePrinterMarkup(html);
+    assert.match(visible, /<dt>Current job<\/dt><dd>CURRENT-PART · Black/);
+    assert.match(visible, /<h3>Next job: NEXT-PART · Tan<\/h3>/);
+    assert.match(visible, new RegExp(`data-state="${telemetryState}">${telemetryState}`));
+    assert.match(visible, /25% · about 1h 19m remaining/);
+    assert.match(visible, /data-fdm-failure-open="test-h2s"[^>]*>Mark print failed/);
+    assert.doesNotMatch(html, /fdm-send-next__primary|data-fdm-send-next=|data-fdm-start-uploaded=/);
+    await f.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
+    assert.ok(f.calls.every(call => call.method === 'GET'), 'active jobs remain protected even without a disabled button');
+  }
+});
+
 test('compact queues prefer an existing sliced single-part recipe over slicing a larger plate', async () => {
   for (const dispatchFlow of ['automatic', 'printer_screen']) {
     const f = fixture({ dispatchFlow, reviewReady: false });

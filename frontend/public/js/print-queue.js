@@ -1330,7 +1330,7 @@ function blockPrinterManagedFdmAction(item) {
 
 function blockManagedFdmTargetAction(item) {
   if (isLookaheadManagedFdmTarget(item)) {
-    setStatus('Order lookahead manages this job’s required quantities. You can move unallocated work through On printer and Complete; quantity and deletion are managed by lookahead.', 'info');
+    setStatus('Order lookahead manages this job’s required quantities. Unallocated requests can be moved through On printer and Complete or deleted; required quantities cannot be edited.', 'info');
     return true;
   }
   return blockPrinterManagedFdmAction(item);
@@ -1434,7 +1434,7 @@ function renderQueueCard(item) {
         </button>
       `
     : '';
-  const deleteButton = item.savedBuild || targetManaged ? '' : `
+  const deleteButton = item.savedBuild || printerManaged ? '' : `
     <button
       type="button"
       class="print-queue-delete-btn"
@@ -1446,9 +1446,10 @@ function renderQueueCard(item) {
       &times;
     </button>
   `;
-  const deleteConfirm = isDeletePending && !item.savedBuild && !targetManaged
+  const deleteConfirm = isDeletePending && !item.savedBuild && !printerManaged
     ? `
         <div class="print-queue-card__remove-confirm">
+          ${isLookaheadManagedFdmTarget(item) ? '<p>Remove this request from the queue. Future orders will still queue normally.</p>' : ''}
           <button
             type="button"
             class="print-queue-remove-confirm-btn"
@@ -1903,7 +1904,7 @@ async function removePrintItem(itemId) {
   if (!Number.isInteger(normalizedId) || normalizedId <= 0 || printQueueLoading) {
     return;
   }
-  if (blockManagedFdmTargetAction(printQueueItems.find(item => Number(item.id) === normalizedId))) return;
+  if (blockPrinterManagedFdmAction(printQueueItems.find(item => Number(item.id) === normalizedId))) return;
 
   setLoading(true);
   setStatus('Removing print job...', 'info');

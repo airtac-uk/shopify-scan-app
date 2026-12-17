@@ -139,13 +139,19 @@ test('completed manual rework is reported separately from physically printed uni
   assert.match(html, /data-print-put-away-id="1"/);
 });
 
-test('lookahead-owned FDM targets retain manual USB stages but protect exact quantities and deletion', async () => {
+test('unallocated lookahead-owned FDM requests allow deletion while keeping their exact quantities protected', async () => {
   const value = item({ fdmLookahead: { managed: true, lookahead: true, activeRequiredQuantity: 4,
     remainingAllowed: 4, excessQuantity: 0, redundant: false, canCloseRemainder: false, printedQuantity: 0 } });
   const f = fixture('fdm', [value]), html = f.card(value);
   assert.match(html, /Order lookahead/);
   assert.match(html, /draggable="true"/);
-  assert.doesNotMatch(html, /data-print-delete-id|data-print-quantity-input-id|data-fdm-lookahead-close/);
+  assert.match(html, /data-print-delete-id="1"/);
+  assert.doesNotMatch(html, /data-print-quantity-input-id|data-fdm-lookahead-close/);
+  f.run('pendingPrintDeleteItemId = "1"');
+  const confirmation = f.card(value);
+  assert.match(confirmation, /Remove this request from the queue\. Future orders will still queue normally\./);
+  assert.match(confirmation, /data-print-delete-confirm-id="1"/);
+  assert.match(confirmation, /data-print-delete-cancel-id="1"/);
   await f.run('movePrintItem(1, "in_build")');
   await f.run('movePrintItem(1, "complete")');
   const stagePosts = f.calls.filter(call => call.method === 'POST');
@@ -153,9 +159,13 @@ test('lookahead-owned FDM targets retain manual USB stages but protect exact qua
   assert.ok(stagePosts.every(call => call.url === '/api/print-queue/1/stage'));
   assert.deepEqual(stagePosts.map(call => call.body.stageKey), ['in_build', 'complete']);
   const before = f.calls.length;
-  await f.run('updatePrintItemQuantity(1, 7); removePrintItem(1)');
+  await f.run('updatePrintItemQuantity(1, 7)');
   assert.equal(f.calls.length, before);
   assert.match(f.element('printQueueStatus').textContent, /Order lookahead manages this job/);
+  await f.run('removePrintItem(1)');
+  assert.deepEqual(f.calls.filter(call => call.method === 'DELETE'), [{ url: '/api/print-queue/1', method: 'DELETE' }]);
+  assert.equal(f.run('pendingPrintDeleteItemId'), '');
+  assert.match(f.element('printQueueStatus').textContent, /Print job removed from the queue/);
 });
 
 test('lookahead cards with real reserved or printed quantities still use printer-managed stage protection', async () => {
@@ -163,9 +173,22 @@ test('lookahead cards with real reserved or printed quantities still use printer
     const value = item({ fdmLookahead: { managed: true, lookahead: true }, fdmProgress: progress });
     const f = fixture('fdm', [value]);
     assert.match(f.card(value), /draggable="false"/);
-    await f.run('movePrintItem(1, "complete")');
+    assert.doesNotMatch(f.card(value), /data-print-delete-id/);
+    f.run('pendingPrintDeleteItemId = "1"');
+    assert.doesNotMatch(f.card(value), /data-print-delete-confirm-id/);
+    await f.run('movePrintItem(1, "complete"); removePrintItem(1)');
     assert.equal(f.calls.length, 0);
   }
+});
+
+test('a formerly deletable FDM request cannot be deleted after a print reservation arrives', async () => {
+  const value = item({ fdmLookahead: { managed: true, lookahead: true }, fdmProgress: { good: 0, reserved: 0 } });
+  const f = fixture('fdm', [value]);
+  assert.match(f.card(value), /data-print-delete-id="1"/);
+  f.run('pendingPrintDeleteItemId="1"; printQueueItems[0].fdmProgress.reserved=2');
+  await f.run('removePrintItem(1)');
+  assert.equal(f.calls.length, 0);
+  assert.match(f.element('printQueueStatus').textContent, /printer-managed quantities/);
 });
 
 test('closing an unused lookahead remainder is explicit, sent once and preserves the printed parts for put-away', async () => {

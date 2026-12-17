@@ -5,6 +5,7 @@ const whole = value => Number.isSafeInteger(value) && value >= 0;
 const fail = (message, code = 'FDM_LOOKAHEAD_INVALID', status = 400) => Object.assign(new Error(message), { code, status });
 const key = (orderId, sku) => JSON.stringify([orderId, sku]);
 const resourceKey = (id, componentKey) => JSON.stringify([Number(id), componentKey]);
+const groupKey = (orderId, sku, variant) => JSON.stringify([orderId, sku, variant]);
 function required(value, label) {
   const result = String(value || '').trim();
   if (!result || result.length > 200 || /[\x00-\x1f\x7f]/.test(result)) throw fail(`A valid ${label} is required.`);
@@ -74,6 +75,12 @@ function createFdmLookaheadStore(db, { createQueueItems, now = () => new Date() 
     shop TEXT NOT NULL,queueItemId INTEGER NOT NULL,previousQuantity INTEGER NOT NULL,quantity INTEGER NOT NULL,
     completedBy TEXT NOT NULL,completedAt TEXT NOT NULL,PRIMARY KEY(shop,queueItemId)
   );
+  CREATE TABLE IF NOT EXISTS fdm_lookahead_dismissals (
+    shop TEXT NOT NULL,queueItemId INTEGER NOT NULL,orderId TEXT NOT NULL,sku TEXT NOT NULL,
+    componentKey TEXT NOT NULL,variantKey TEXT NOT NULL,quantity INTEGER NOT NULL CHECK(quantity > 0),
+    dismissedBy TEXT NOT NULL,dismissedAt TEXT NOT NULL,
+    PRIMARY KEY(shop,queueItemId,orderId,sku,componentKey,variantKey)
+  );
   CREATE INDEX IF NOT EXISTS fdm_lookahead_active ON fdm_lookahead_demands(shop,active,sku);
   CREATE INDEX IF NOT EXISTS fdm_lookahead_card_allocations ON fdm_lookahead_allocations(shop,queueItemId);`);
   if (!db.prepare('PRAGMA table_info(fdm_lookahead_demands)').all().some(column => column.name === 'requestedBy')) {
@@ -97,6 +104,47 @@ function createFdmLookaheadStore(db, { createQueueItems, now = () => new Date() 
   const rows = shop => db.prepare('SELECT * FROM fdm_lookahead_demands WHERE shop=? ORDER BY orderCreatedAt,orderId,sku').all(shop);
   const allocations = shop => db.prepare('SELECT * FROM fdm_lookahead_allocations WHERE shop=? ORDER BY createdAt,orderId,queueItemId,componentKey').all(shop);
   const ownedCards = shop => new Set(db.prepare('SELECT queueItemId FROM fdm_lookahead_cards WHERE shop=?').all(shop).map(row => row.queueItemId));
+  function demandGroups(demands, resourceMap, previous) {
+    const groups = new Map();
+    for (const demand of demands.values()) {
+      const variants = demandVariants(demand), total = variants.reduce((sum, variant) => sum + variant.quantity, 0);
+      const legacyPhysical = variants.length > 0 && [...resourceMap.values()].some(resource => !resource.requestVariantKey
+        && resource.good + resource.reserved > 0 && resource.sku === demand.sku
+        && (resource.requestOrderId === demand.orderId || previous.some(link => link.orderId === demand.orderId
+          && link.sku === demand.sku && link.queueItemId === resource.card.id)));
+      const ambiguous = ambiguousDemand(demand) || legacyPhysical;
+      const entries = !variants.length || ambiguous ? [{ variantKey: '', variant: null, quantity: demand.quantity }]
+        : variants.map(variant => ({ variantKey: variantKey(demand.orderId, demand.sku, variant), variant,
+          quantity: variants.length === 1 ? Math.min(variant.quantity, demand.quantity) : variant.quantity }));
+      if (variants.length && !ambiguous && total < demand.quantity) entries.push({ variantKey: '', variant: null, quantity: demand.quantity - total });
+      groups.set(key(demand.orderId, demand.sku), { entries, ambiguous });
+    }
+    return groups;
+  }
+  function dismissalCredits(shop, demands, groups) {
+    const saved = db.prepare('SELECT orderId,sku,variantKey,SUM(quantity) quantity FROM fdm_lookahead_dismissals WHERE shop=? GROUP BY orderId,sku,variantKey').all(shop);
+    const savedByDemand = new Map();
+    for (const row of saved) {
+      const id = key(row.orderId, row.sku), entries = savedByDemand.get(id) || [];
+      entries.push(row); savedByDemand.set(id, entries);
+    }
+    const byGroup = new Map(), byDemand = new Map();
+    for (const demand of demands.values()) {
+      if (!demand.active) continue;
+      const split = groups.get(key(demand.orderId, demand.sku));
+      const variants = new Set(demandVariants(demand).map(variant => variantKey(demand.orderId, demand.sku, variant)));
+      for (const group of split.entries) {
+        const ignored = Math.min(group.quantity, (savedByDemand.get(key(demand.orderId, demand.sku)) || [])
+          .filter(row => row.variantKey === group.variantKey || split.ambiguous && variants.has(row.variantKey))
+          .reduce((sum, row) => sum + row.quantity, 0));
+        if (!ignored) continue;
+        byGroup.set(groupKey(demand.orderId, demand.sku, group.variantKey), ignored);
+        const id = key(demand.orderId, demand.sku);
+        byDemand.set(id, (byDemand.get(id) || 0) + ignored);
+      }
+    }
+    return { byGroup, byDemand };
+  }
   function resources(shop) {
     const owned = ownedCards(shop);
     const owners = new Map(db.prepare('SELECT queueItemId,orderId,variantKey,variantJson,variantPartitioned FROM fdm_lookahead_cards WHERE shop=?').all(shop)
@@ -209,7 +257,7 @@ function createFdmLookaheadStore(db, { createQueueItems, now = () => new Date() 
     const summary = state ? JSON.parse(state.summaryJson) : {};
     return { lastScannedAt: state?.lastScannedAt || null, lastAttemptAt: state?.lastAttemptAt || null,
       snapshotStartedAt: state?.snapshotStartedAt || null, error: state?.lastError || null,
-      orderCount: 0, requiredQuantity: 0, coveredQuantity: 0, queuedQuantity: 0, uncoveredQuantity: 0,
+      orderCount: 0, requiredQuantity: 0, dismissedQuantity: 0, coveredQuantity: 0, queuedQuantity: 0, uncoveredQuantity: 0,
       addedQuantity: 0, removedQuantity: 0, createdCount: 0, historyScope: null, historyWarning: null, parts: [], ...summary };
   }
   const api = {
@@ -254,21 +302,10 @@ function createFdmLookaheadStore(db, { createQueueItems, now = () => new Date() 
             resource.capacity = 0; resource.modifiable = false; resource.card.removedAt = at;
           }
         }
-        const groups = new Map(), groupUsed = new Map();
-        const groupId = (demand, variant) => JSON.stringify([demand.orderId, demand.sku, variant]);
-        for (const demand of allDemands.values()) {
-          const variants = demandVariants(demand), total = variants.reduce((sum, variant) => sum + variant.quantity, 0);
-          const legacyPhysical = variants.length > 0 && [...resourceMap.values()].some(resource => !resource.requestVariantKey
-            && resource.good + resource.reserved > 0 && resource.sku === demand.sku
-            && (resource.requestOrderId === demand.orderId || previous.some(link => link.orderId === demand.orderId
-              && link.sku === demand.sku && link.queueItemId === resource.card.id)));
-          const ambiguous = ambiguousDemand(demand) || legacyPhysical;
-          let entries = !variants.length || ambiguous ? [{ variantKey: '', variant: null, quantity: demand.quantity }]
-            : variants.map(variant => ({ variantKey: variantKey(demand.orderId, demand.sku, variant), variant,
-              quantity: variants.length === 1 ? Math.min(variant.quantity, demand.quantity) : variant.quantity }));
-          if (variants.length && !ambiguous && total < demand.quantity) entries.push({ variantKey: '', variant: null, quantity: demand.quantity - total });
-          groups.set(key(demand.orderId, demand.sku), { entries, ambiguous });
-        }
+        const groups = demandGroups(allDemands, resourceMap, previous), dismissed = dismissalCredits(tenant, allDemands, groups);
+        const groupUsed = new Map(dismissed.byGroup);
+        for (const [id, quantity] of dismissed.byDemand) covered.set(id, quantity);
+        const groupId = (demand, variant) => groupKey(demand.orderId, demand.sku, variant);
         // Upgrade only untouched mixed targets. Existing physical output keeps
         // its original target and requires explicit variant reconciliation.
         for (const resource of resourceMap.values()) {
@@ -439,8 +476,10 @@ function createFdmLookaheadStore(db, { createQueueItems, now = () => new Date() 
         for (const entry of normalized) {
           const part = parts.get(entry.sku) || { sku: entry.sku, title: entry.title, requiredQuantity: 0,
             coveredQuantity: 0, queuedQuantity: 0, uncoveredQuantity: 0, orders: [] };
-          part.requiredQuantity += entry.quantity;
-          part.orders.push({ orderId: entry.orderId, orderNumber: entry.orderNumber, quantity: entry.quantity, demandType: entry.demandType });
+          const ignored = dismissed.byDemand.get(key(entry.orderId, entry.sku)) || 0;
+          part.requiredQuantity += entry.quantity - ignored;
+          if (entry.quantity > ignored) part.orders.push({ orderId: entry.orderId, orderNumber: entry.orderNumber,
+            quantity: entry.quantity - ignored, demandType: entry.demandType });
           parts.set(entry.sku, part);
         }
         const ownActive = new Map(), ownHistory = new Map();
@@ -460,11 +499,13 @@ function createFdmLookaheadStore(db, { createQueueItems, now = () => new Date() 
         const summary = { orderCount: orderCount ?? new Set(normalized.map(row => row.orderId)).size,
           unpickedOrderCount: new Set(normalized.filter(row => row.demandType === 'unpicked').map(row => row.orderId)).size,
           awaitingOrderCount: new Set(normalized.filter(row => row.demandType === 'awaiting').map(row => row.orderId)).size,
-          requiredQuantity: normalized.reduce((sum, row) => sum + row.quantity, 0),
+          requiredQuantity: [...parts.values()].reduce((sum, row) => sum + row.requiredQuantity, 0),
+          dismissedQuantity: [...dismissed.byDemand.values()].reduce((sum, quantity) => sum + quantity, 0),
           queuedQuantity: [...parts.values()].reduce((sum, row) => sum + row.queuedQuantity, 0),
           coveredQuantity: [...parts.values()].reduce((sum, row) => sum + row.coveredQuantity, 0), uncoveredQuantity: 0,
           addedQuantity, removedQuantity, createdCount, historyScope, historyWarning: historyWarning ? text(historyWarning, 500) : null,
-          skuCount: parts.size, parts: [...parts.values()] };
+          skuCount: [...parts.values()].filter(part => part.requiredQuantity > 0).length,
+          parts: [...parts.values()].filter(part => part.requiredQuantity > 0) };
         db.prepare(`INSERT INTO fdm_lookahead_state(shop,lastScannedAt,lastAttemptAt,snapshotStartedAt,lastError,summaryJson)
           VALUES(?,?,?,?,NULL,?) ON CONFLICT(shop) DO UPDATE SET lastScannedAt=excluded.lastScannedAt,lastAttemptAt=excluded.lastAttemptAt,
           snapshotStartedAt=excluded.snapshotStartedAt,lastError=NULL,summaryJson=excluded.summaryJson`)
@@ -473,6 +514,59 @@ function createFdmLookaheadStore(db, { createQueueItems, now = () => new Date() 
       }).immediate();
     },
     getFdmLookaheadStatus({ shop }) { return status(required(shop, 'shop')); },
+    dismissFdmLookaheadQueueItem({ shop, id, userId, dismissedAt }) {
+      const tenant = required(shop, 'shop'), queueItemId = Number(id);
+      const operator = required(userId || 'Operator', 'operator');
+      if (!Number.isSafeInteger(queueItemId) || queueItemId < 1) throw fail('Choose a valid FDM queue card.');
+      return db.transaction(() => {
+        const saved = db.prepare('SELECT quantity FROM fdm_lookahead_dismissals WHERE shop=? AND queueItemId=?').all(tenant, queueItemId);
+        if (saved.length) return { queueItemId, dismissedQuantity: saved.reduce((sum, row) => sum + row.quantity, 0), replayed: true };
+        const linked = allocations(tenant).filter(row => row.queueItemId === queueItemId);
+        if (!linked.length) return { queueItemId, dismissedQuantity: 0, replayed: false };
+        const resourceMap = resources(tenant), demandRows = rows(tenant);
+        const demands = new Map(demandRows.map(row => [key(row.orderId, row.sku), row]));
+        const groups = demandGroups(demands, resourceMap, allocations(tenant));
+        const credits = dismissalCredits(tenant, demands, groups), recorded = new Map(credits.byGroup);
+        const at = new Date(dismissedAt || timestamp()).toISOString();
+        const save = db.prepare(`INSERT INTO fdm_lookahead_dismissals
+          (shop,queueItemId,orderId,sku,componentKey,variantKey,quantity,dismissedBy,dismissedAt) VALUES(?,?,?,?,?,?,?,?,?)`);
+        let dismissedQuantity = 0;
+        for (const link of linked) {
+          const resource = resourceMap.get(resourceKey(queueItemId, link.componentKey));
+          if (!resource) continue;
+          if (resource.good || resource.reserved || resource.card.putAwayAt || resource.card.stageKey === 'complete') {
+            throw fail('Printed or allocated FDM work cannot be deleted. Finish or reconcile its printer run first.', 'FDM_QUEUE_ITEM_ALLOCATED', 409);
+          }
+          const demand = demands.get(key(link.orderId, link.sku));
+          if (!demand?.active) continue;
+          const split = groups.get(key(link.orderId, link.sku));
+          const targets = resource.requestVariantKey && !split.ambiguous
+            ? split.entries.filter(group => group.variantKey === resource.requestVariantKey) : split.entries;
+          let remaining = link.quantity;
+          for (const group of targets) {
+            const identity = groupKey(link.orderId, link.sku, group.variantKey);
+            const quantity = Math.min(remaining, Math.max(0, group.quantity - (recorded.get(identity) || 0)));
+            if (!quantity) continue;
+            save.run(tenant, queueItemId, link.orderId, link.sku, link.componentKey, group.variantKey, quantity, operator, at);
+            recorded.set(identity, (recorded.get(identity) || 0) + quantity);
+            dismissedQuantity += quantity; remaining -= quantity;
+            if (!remaining) break;
+          }
+        }
+        if (dismissedQuantity) {
+          const previousStatus = status(tenant);
+          // Invalidate snapshots read before this deletion. Keep the raw order
+          // demand intact; dismissal credits apply only to these linked units.
+          const boundary = Math.max(new Date(now()).getTime(), (Date.parse(previousStatus.snapshotStartedAt) || 0) + 1);
+          const refreshedAt = new Date(boundary).toISOString();
+          api.reconcileFdmLookahead({ shop: tenant, demands: demandRows.filter(row => row.active)
+            .map(row => ({ ...row, isRework: Boolean(row.isRework), createdAt: row.orderCreatedAt })), scannedAt: refreshedAt, snapshotStartedAt: refreshedAt,
+          createdBy: operator, historyScope: previousStatus.historyScope, historyWarning: previousStatus.historyWarning });
+          db.prepare('UPDATE fdm_lookahead_state SET lastScannedAt=? WHERE shop=?').run(previousStatus.lastScannedAt, tenant);
+        }
+        return { queueItemId, dismissedQuantity, replayed: false };
+      }).immediate();
+    },
     syncFdmAwaitingPartsRequest({ shop, orderId, orderNumber, items, createdBy = '', createdAt }) {
       const tenant = required(shop, 'shop'), order = required(orderId, 'order ID');
       if (!Array.isArray(items)) throw fail('A complete awaiting-parts selection is required.');
@@ -497,23 +591,29 @@ function createFdmLookaheadStore(db, { createQueueItems, now = () => new Date() 
             .reduce((sum, resource) => sum + Math.min(resource.capacity, resource.good + resource.reserved), 0);
           priorCoverage.set(part.sku, Math.max(priorCoverage.get(part.sku) || 0, physical));
         }
-        const other = existing.filter(row => row.active && row.orderId !== order).map(row => ({ ...row, createdAt: row.orderCreatedAt }));
+        const other = existing.filter(row => row.active && row.orderId !== order)
+          .map(row => ({ ...row, isRework: Boolean(row.isRework), createdAt: row.orderCreatedAt }));
         api.reconcileFdmLookahead({ shop: tenant, demands: [...other, ...selected], scannedAt: at,
           snapshotStartedAt: at, createdBy, historyScope: previousStatus.historyScope, historyWarning: previousStatus.historyWarning });
         // This is an immediate update for one order, not a full Shopify scan.
         // Frequent operator requests must not keep resetting its cooldown.
         db.prepare('UPDATE fdm_lookahead_state SET lastScannedAt=? WHERE shop=?').run(previousStatus.lastScannedAt, tenant);
-        const addedSkus = [], alreadyQueuedSkus = [], existingOrderSkus = [], addedQuantityBySku = {};
+        const currentDemands = new Map(rows(tenant).map(row => [key(row.orderId, row.sku), row]));
+        const currentResources = resources(tenant), currentLinks = allocations(tenant);
+        const ignored = dismissalCredits(tenant, currentDemands, demandGroups(currentDemands, currentResources, currentLinks));
+        const addedSkus = [], alreadyQueuedSkus = [], existingOrderSkus = [], dismissedSkus = [], addedQuantityBySku = {};
         for (const part of selected) {
           const previous = priorCoverage.get(part.sku) || 0;
-          const added = Math.max(0, part.quantity - previous);
+          const quantity = part.quantity - (ignored.byDemand.get(key(order, part.sku)) || 0);
+          const added = Math.max(0, quantity - previous);
           if (previous) existingOrderSkus.push(part.sku);
           if (added) { addedSkus.push(part.sku); addedQuantityBySku[part.sku] = added; }
-          else alreadyQueuedSkus.push(part.sku);
+          else if (quantity) alreadyQueuedSkus.push(part.sku);
+          else dismissedSkus.push(part.sku);
         }
         const createdCount = db.prepare('SELECT COUNT(*) AS count FROM fdm_lookahead_cards WHERE shop=? AND orderId=? AND createdAt=?')
           .get(tenant, order, at).count;
-        return { addedSkus, alreadyQueuedSkus, existingOrderSkus, addedQuantityBySku,
+        return { addedSkus, alreadyQueuedSkus, existingOrderSkus, ...(dismissedSkus.length ? { dismissedSkus } : {}), addedQuantityBySku,
           createdCount, createdPartCount: createdCount };
       }).immediate();
     },
@@ -549,13 +649,16 @@ function createFdmLookaheadStore(db, { createQueueItems, now = () => new Date() 
     getFdmLookaheadDemand({ shop }) {
       const tenant = required(shop, 'shop'), result = new Map(), demandRows = rows(tenant);
       const demandMap = new Map(demandRows.map(row => [key(row.orderId, row.sku), row]));
-      const outstanding = new Map(demandRows.filter(row => row.active).map(row => [key(row.orderId, row.sku), row.quantity]));
+      const resourceMap = resources(tenant), links = allocations(tenant);
+      const ignored = dismissalCredits(tenant, demandMap, demandGroups(demandMap, resourceMap, links));
+      const effective = row => row.quantity - (ignored.byDemand.get(key(row.orderId, row.sku)) || 0);
+      const outstanding = new Map(demandRows.filter(row => row.active).map(row => [key(row.orderId, row.sku), effective(row)]));
       const byResource = new Map();
-      for (const allocation of allocations(tenant)) {
+      for (const allocation of links) {
         const id = resourceKey(allocation.queueItemId, allocation.componentKey), entries = byResource.get(id) || [];
         entries.push(allocation); byResource.set(id, entries);
       }
-      for (const [id, resource] of resources(tenant)) {
+      for (const [id, resource] of resourceMap) {
         let budget = Math.min(resource.capacity, resource.good + resource.reserved);
         const entries = byResource.get(id) || [];
         const inactive = entries.filter(allocation => !variantActive(demandMap.get(key(allocation.orderId, allocation.sku)), resource));
@@ -574,12 +677,14 @@ function createFdmLookaheadStore(db, { createQueueItems, now = () => new Date() 
         }
       }
       for (const row of demandRows.filter(row => row.active && row.demandType === 'unpicked')) {
+        const quantity = effective(row);
+        if (!quantity) continue;
         const part = result.get(row.sku) || { sku: row.sku, partSku: row.sku, totalQuantity: 0,
           priorityQuantity: 0, oldestOpenAt: row.orderCreatedAt, orders: [] };
-        part.totalQuantity += row.quantity;
+        part.totalQuantity += quantity;
         part.priorityQuantity += outstanding.get(key(row.orderId, row.sku)) || 0;
         if (row.orderCreatedAt < part.oldestOpenAt) part.oldestOpenAt = row.orderCreatedAt;
-        part.orders.push({ orderId: row.orderId, orderNumber: row.orderNumber, quantity: row.quantity,
+        part.orders.push({ orderId: row.orderId, orderNumber: row.orderNumber, quantity,
           priorityQuantity: outstanding.get(key(row.orderId, row.sku)) || 0 }); result.set(row.sku, part);
       }
       return [...result.values()];
