@@ -314,12 +314,13 @@ function getItemLabel(item) {
 function getPrintItemTotalQuantity(item) {
   const ownQuantity = Math.max(1, Number(item?.quantity) || 1);
   const childQuantity = (Array.isArray(item?.childItems) ? item.childItems : [])
+    .filter(childItem => childItem.preformBuildExcluded !== true)
     .reduce((sum, childItem) => sum + Math.max(1, Number(childItem?.quantity) || 1), 0);
   return ownQuantity + childQuantity;
 }
 
 function getPrintItemPartCount(item) {
-  return 1 + (Array.isArray(item?.childItems) ? item.childItems.length : 0);
+  return 1 + (Array.isArray(item?.childItems) ? item.childItems : []).filter(child => child.preformBuildExcluded !== true).length;
 }
 
 function formatPartQuantity(count) {
@@ -731,6 +732,7 @@ function getPutAwayPartsForItem(item) {
   }
 
   childItems.forEach((childItem, index) => {
+    if (childItem.preformBuildExcluded === true) return;
     const childSku = String(childItem?.sku || '').trim();
     if (!childSku) return;
     parts.push({
@@ -1491,19 +1493,19 @@ function renderQueueCard(item) {
           >
             ${childItems.map((childItem) => {
               const childLocation = String(childItem.location || getCatalogLocationForSku(childItem.sku)).trim();
-              const childRightLabel = isComplete
+              const childRightLabel = childItem.preformBuildExcluded === true ? 'Not in build' : isComplete
                 ? (childLocation || '-')
                 : `x${childItem.quantity}`;
-              const childRightClass = isComplete
+              const childRightClass = isComplete || childItem.preformBuildExcluded === true
                 ? 'print-queue-card__child-location'
                 : 'print-queue-card__child-qty';
               return `
-                <div class="print-queue-card__child${childItem.isRework ? ' print-queue-card__child--rework' : ''}">
+                <div class="print-queue-card__child${childItem.isRework || childItem.preformBuildExcluded === true ? ' print-queue-card__child--rework' : ''}">
                   <span class="print-queue-card__child-sku">${escapeHtml(childItem.sku)}</span>
                   <span class="print-queue-card__child-type">${escapeHtml(childItem.typeRaw || 'UNKNOWN')}</span>
                   ${childItem.isRework ? '<span class="print-queue-rework-badge">REWORK</span>' : ''}
                   <span class="${childRightClass}" title="${escapeHtmlAttribute(childRightLabel)}">${escapeHtml(childRightLabel)}</span>
-                  ${isNeedsPrinted ? renderStlDownloadLink(childItem.sku) : ''}
+                  ${isNeedsPrinted && childItem.preformBuildExcluded !== true ? renderStlDownloadLink(childItem.sku) : ''}
                 </div>
               `;
             }).join('')}
@@ -1537,7 +1539,7 @@ function renderQueueCard(item) {
         ${item.isRework ? '<span class="print-queue-rework-badge">REWORK · Excluded from PreForm</span>' : ''}
         <span>${escapeHtml(typeLabel)}</span>
         ${item.rsq ? `<span>RSQ ${escapeHtml(item.rsq)}</span>` : ''}
-        ${childItems.length > 0 ? `<span>${escapeHtml(childItems.length + 1)} parts</span>` : ''}
+        ${childItems.length > 0 ? `<span>${escapeHtml(getPrintItemPartCount(item))} parts</span>` : ''}
         ${awaitingPartsMeta}
         ${rootMeta}
         ${parentMeta}

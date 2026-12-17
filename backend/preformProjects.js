@@ -120,6 +120,28 @@ function createPreformProjectStore(db) {
     const reservation = getReservation(args);
     if (reservation) throw projectError(`This queue card is saved in build ${reservation.projectId}. Review that build before changing the card.`);
   };
+  function componentSelections(shop, queueItemId) {
+    const records = db.prepare(`SELECT i.queueItemId,i.projectId FROM preform_project_items i
+      WHERE i.shop=?${queueItemId === undefined ? '' : ' AND i.queueItemId=?'}`)
+      .all(...(queueItemId === undefined ? [shop] : [shop, Number(queueItemId)]));
+    if (!records.length) return {};
+    const saved = db.prepare(`SELECT p.id,p.manifestJson FROM preform_projects p WHERE p.shop=? AND p.id IN
+      (SELECT i.projectId FROM preform_project_items i WHERE i.shop=?${queueItemId === undefined ? '' : ' AND i.queueItemId=?'})`)
+      .all(...(queueItemId === undefined ? [shop, shop] : [shop, shop, Number(queueItemId)]));
+    const projects = new Map(saved.map(record => {
+      const manifest = JSON.parse(record.manifestJson);
+      return [record.id, manifest.returnedToQueueAt ? new Map()
+        : new Map((manifest.sourceQueueItems || []).map(item => [Number(item.id), item]))];
+    })), result = {};
+    for (const record of records) {
+      const source = projects.get(record.projectId)?.get(Number(record.queueItemId));
+      const children = source?.childItems || [];
+      if (!children.some(child => Object.prototype.hasOwnProperty.call(child, 'preformBuildExcluded'))) continue;
+      result[record.queueItemId] = { projectId: record.projectId, childItems: children.map((child, index) => ({ index,
+        sku: String(child.sku || '').trim().toUpperCase(), preformBuildExcluded: child.preformBuildExcluded === true })) };
+    }
+    return result;
+  }
 
   return {
     getPreformProject({ shop, id }) { return read(shop, id); },
@@ -128,6 +150,8 @@ function createPreformProjectStore(db) {
       return row ? read(shop, row.projectId) : null;
     },
     getPrintBuildReservation: getReservation,
+    getPreformQueueItemComponentSelections({ shop }) { return componentSelections(shop); },
+    getPreformQueueItemComponentSelection({ shop, id }) { return componentSelections(shop, id)[Number(id)] || null; },
     assertPrintQueueItemUnreserved: guard,
     assertPrintQueueItemStageMovable(args) {
       if (!getReservation(args)?.approved) guard(args);

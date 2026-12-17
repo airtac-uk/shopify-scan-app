@@ -1,0 +1,93 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { createPreformComponentReview, applyPreformComponentSelection, getPreformComponentScope } = require('../preformComponentSelection');
+
+const item = (id, sku, childItems = [], extra = {}) => ({ id, sku, rootSku: sku, title: `Parent ${sku}`,
+  sourceType: 'catalog', typeRaw: 'ADAPTER', quantity: 2, location: 'P-1-A', stageKey: 'needs_printed', childItems, ...extra });
+const child = (sku, quantity = 4, extra = {}) => ({ sku, title: `Child ${sku}`, typeRaw: 'SLS', quantity,
+  location: 'C-1-A', ...extra });
+const sheet = entries => new Map(entries.map(([sku, extra]) => [sku, { title: `Sheet ${sku}`, type: 'SLS', ...extra }]));
+const reviewFor = (items, skuMap = new Map(), extra = {}) => createPreformComponentReview({ items, skuMap,
+  scope: getPreformComponentScope({ shop: 'test-shop', items, ...extra }) });
+const select = (items, review, selectedKeys) => applyPreformComponentSelection({ items, review,
+  selection: { fingerprint: review.fingerprint, selectedKeys } });
+
+test('review lists only eligible children under the top-level SKU with current parent and child stock locations', () => {
+  const items = [item(7, 'ADAPTER', [child('CHILD-A'), child('REWORK', 3), child('CHILD-B', 6)])];
+  const skuMap = sheet([['ADAPTER', { type: 'Adapter', location: 'A-12-C', secondaryLocation: 'S-20-A' }],
+    ['CHILD-A', { location: 'B-20-D', secondaryLocation: 'S-30-B' }], ['REWORK', { rework: 'Yes' }],
+    ['CHILD-B', { type: 'Hardware', location: 'C-30-E', secondaryLocation: 'PERM-1-A' }]]);
+  const review = reviewFor(items, skuMap);
+  assert.match(review.fingerprint, /^[a-f0-9]{64}$/);
+  assert.equal(review.componentCount, 2); assert.equal(review.componentQuantity, 10);
+  const [group] = review.groups;
+  assert.equal(group.sku, 'ADAPTER'); assert.equal(group.title, 'Sheet ADAPTER'); assert.equal(group.quantity, 2);
+  assert.deepEqual(group.queueItemIds, [7]);
+  assert.deepEqual([group.primaryLocation, group.secondaryLocation, group.hasSecondaryLocation, group.isOverstock], ['A-12-C', 'S-20-A', true, true]);
+  assert.deepEqual(group.parts.map(part => [part.sku, part.quantity, part.primaryLocation, part.secondaryLocation, part.isOverstock]),
+    [['CHILD-A', 4, 'B-20-D', 'S-30-B', true], ['CHILD-B', 6, 'C-30-E', 'PERM-1-A', false]]);
+  assert.equal(group.parts[0].key, JSON.stringify([7, 0, 'CHILD-A']));
+  assert.equal(group.parts[0].queueItemId, 7); assert.equal(group.parts[0].childIndex, 0);
+  assert.ok(!group.parts.some(part => part.sku === 'ADAPTER'), 'root file is automatic and never selectable');
+});
+
+test('same-SKU children stay separately selectable for each source card and parent group', () => {
+  const items = [item(3, 'A', [child('COMMON', 6)]), item(1, 'A', [child('COMMON', 2)]), item(2, 'B', [child('COMMON', 4)])];
+  const review = reviewFor(items);
+  assert.deepEqual(review.groups.map(group => [group.sku, group.quantity, group.queueItemIds]), [['A', 4, [1, 3]], ['B', 2, [2]]]);
+  assert.deepEqual(review.groups[0].parts.map(part => part.queueItemId), [1, 3]);
+  const picked = select(items, review, [review.groups[0].parts[0].key]);
+  assert.deepEqual(picked.map(card => [card.id, card.childItems[0].preformBuildExcluded]), [[3, true], [1, false], [2, true]]);
+  assert.equal(reviewFor([...items].reverse()).fingerprint, review.fingerprint, 'card ordering does not change the receipt');
+});
+
+test('selection requires an exact current receipt and rejects injected, duplicate or stale component keys', () => {
+  const items = [item(1, 'A', [child('CHILD')])], review = reviewFor(items), key = review.groups[0].parts[0].key;
+  for (const selection of [undefined, {}, { fingerprint: review.fingerprint }]) {
+    assert.throws(() => applyPreformComponentSelection({ items, review, selection }), { status: 409, code: 'PREFORM_COMPONENT_SELECTION_REQUIRED' });
+  }
+  for (const selection of [{ fingerprint: '0'.repeat(64), selectedKeys: [key] },
+    { fingerprint: review.fingerprint, selectedKeys: ['unknown'] },
+    { fingerprint: review.fingerprint, selectedKeys: [key, key] },
+    { fingerprint: review.fingerprint, selectedKeys: [12] }]) {
+    assert.throws(() => applyPreformComponentSelection({ items, review, selection }), { status: 409, code: 'PREFORM_COMPONENT_SELECTION_STALE' });
+  }
+  const changed = reviewFor([item(1, 'A', [child('CHILD', 5)])]);
+  assert.throws(() => applyPreformComponentSelection({ items, review: changed,
+    selection: { fingerprint: review.fingerprint, selectedKeys: [key] } }), { code: 'PREFORM_COMPONENT_SELECTION_STALE' });
+});
+
+test('selection retains the full immutable source quantities and annotates omissions without mutating queue cards', () => {
+  const items = [item(1, 'A', [child('B', 4), child('C', 8), child('REWORK', 2, { isRework: true })])];
+  const before = JSON.parse(JSON.stringify(items)), review = reviewFor(items);
+  const selected = select(items, review, [review.groups[0].parts[0].key]);
+  assert.deepEqual(items, before);
+  assert.equal(selected[0].quantity, 2);
+  assert.deepEqual(selected[0].childItems.map(part => [part.sku, part.quantity, part.preformBuildExcluded]),
+    [['B', 4, false], ['C', 8, true], ['REWORK', 2, true]]);
+  assert.deepEqual(select(items, review, [])[0].childItems.map(part => part.preformBuildExcluded), [true, true, true]);
+});
+
+test('root-only files and prototypes remain automatic while rework-only and manual CAD sources are excluded', () => {
+  const items = [item(1, 'A'), item(2, '', [], { sourceType: 'custom', customFileName: 'prototype.stl', customFileUrl: 'drive://prototype' }),
+    item(3, 'REWORK', [child('CHILD')], { isRework: true }), item(4, 'CAD', [], { sourceType: 'custom', customFileName: 'manual.STP' })];
+  const review = reviewFor(items);
+  assert.equal(review.componentCount, 1);
+  assert.deepEqual(select(items, review, []).map(card => card.id), [1, 2]);
+  assert.deepEqual(select(items, review, [review.groups[0].parts[0].key]).map(card => card.id), [1, 2, 3]);
+  const rootOnly = [items[0], items[1]], empty = reviewFor(rootOnly);
+  assert.equal(empty.componentCount, 0);
+  assert.deepEqual(applyPreformComponentSelection({ items: rootOnly, review: empty }).map(card => card.id), [1, 2]);
+});
+
+test('scope, source changes and current stock locations invalidate the component selection receipt', () => {
+  const items = [item(1, 'A', [child('B')])];
+  const base = reviewFor(items, sheet([['A', { location: 'A-1-A' }], ['B', { secondaryLocation: 'B-1-A' }]]));
+  for (const review of [reviewFor(items, sheet([['A', { location: 'A-2-A' }], ['B', { secondaryLocation: 'B-1-A' }]])),
+    reviewFor(items, sheet([['A', { location: 'A-1-A' }], ['B', { secondaryLocation: 'B-2-A' }]])),
+    reviewFor(items, new Map(), { operation: 'fill_queue', project: { id: 'project', revision: 2 } })]) {
+    assert.notEqual(review.fingerprint, base.fingerprint);
+  }
+  assert.deepEqual(getPreformComponentScope({ shop: 'shop', operation: 'fill_queue', project: { id: 'project', revision: 3 }, items: [{ id: 7 }, { id: 2 }] }),
+    { shop: 'shop', operation: 'fill_queue', projectId: 'project', revision: 3, queueItemIds: [2, 7] });
+});

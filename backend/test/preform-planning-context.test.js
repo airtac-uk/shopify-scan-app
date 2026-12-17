@@ -8,6 +8,7 @@ const { createPreformPlanningContext, getPreformPlanningContext, getPreformPlann
 const { createPreformProjectRouter, serializePreformProject } = require('../preformProjectRoutes');
 const { checkPreformOperationFiles } = require('../preformBuildPreflight');
 const { createPreformFileCheck } = require('../preformFilePreflight');
+const { createPreformComponentReview, applyPreformComponentSelection, getPreformComponentScope } = require('../preformComponentSelection');
 
 const shop = 'example.myshopify.com';
 const clone = value => JSON.parse(JSON.stringify(value));
@@ -123,8 +124,9 @@ function prepareFixture() {
     console: { error() {} }, router: { post: (_, callback) => { handler = callback; } },
     DEFAULT_PRINT_QUEUE_KEY: 'sls', DEFAULT_PRINT_QUEUE_STAGE: 'needs_printed',
     resolveAuthenticatedRequest: () => ({ shop, userId: 'operator' }), getPrintQueueKeyFromRequest: () => 'sls',
-    sessionsStore: store, getPreformPlanningContext, fetchPickListSheet: async () => ({ skuMap: new Map() }),
+    sessionsStore: store, getPreformPlanningContext, fetchPickListSheetWithSecondaryLocations: async () => ({ skuMap: new Map() }),
     applySheetReworkFlags: ({ items }) => items, isPreformQueueItemEligible: () => true,
+    createPreformComponentReview, applyPreformComponentSelection, getPreformComponentScope,
     findPrintQueueOrientationRequirements: async () => [], getPrintQueueOrientationKeys: () => [],
     checkPreformOperationFiles,
     getPreformBuildPreflight: async ({ scope }) => createPreformFileCheck({ scope, entries: [] }),
@@ -142,7 +144,10 @@ function prepareFixture() {
   async function call(body, internal = false) {
     const result = { status: 200 };
     const res = { setHeader() {}, status(value) { result.status = value; return this; }, json(value) { result.data = value; return this; } };
-    await handler({ body, ...(internal ? { preformTaskId: task.id } : {}) }, res);
+    const review = createPreformComponentReview({ items: clone(cards),
+      scope: getPreformComponentScope({ shop, operation: 'prepare', items: cards }) });
+    const componentSelection = { fingerprint: review.fingerprint, selectedKeys: review.groups.flatMap(group => group.parts.map(part => part.key)) };
+    await handler({ body: { componentSelection, ...body }, ...(internal ? { preformTaskId: task.id } : {}) }, res);
     return result;
   }
   return { call, calls, changeDemand: value => { rows = demand(value); }, task: () => task };

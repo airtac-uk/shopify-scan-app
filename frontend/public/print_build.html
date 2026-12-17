@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SLS Builds</title>
-  <link rel="stylesheet" href="css/style.css?v=build-fresh-workspace-20261216" />
+  <link rel="stylesheet" href="css/style.css?v=build-component-choices-20261217" />
   <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.164.1/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.164.1/examples/jsm/"}}</script>
   <script src="/js/theme-secret.js" defer></script>
 </head>
@@ -24,7 +24,7 @@
       <button id="buildPrepare" type="button" disabled>Prepare new builds</button>
       <button id="buildRefresh" type="button">Refresh</button>
     </div>
-    <p class="print-queue-muted">Packs parts in Needs Printed that aren't already saved in a build.</p>
+    <p class="print-queue-muted">Choose the sub-parts needed, then pack work in Needs Printed that isn't already saved in a build. Top-level model files are included automatically.</p>
     <div class="print-build-selectors">
       <label>Saved project <select id="buildProjectSelect" aria-label="Saved project"><option value="">Start fresh — no project selected</option></select></label>
       <label id="buildSceneField" hidden>Build <select id="buildSceneSelect" aria-label="Build within project"></select></label>
@@ -105,7 +105,7 @@
         <button id="buildPackStock" type="button" disabled>Try packing selected overstock</button>
         <hr />
         <h2>Top up from new queued work</h2>
-        <p>Pack all selected parts together, with saved X/Y tilt preserved and Z rotation free. Any remaining work is saved in further builds for review.</p>
+        <p>Select queued jobs below, then choose which of their sub-parts to include. Top-level model files are included automatically. Remaining work is saved in further builds for review.</p>
         <p>When a build contains cages, topping up repacks its complete layout. All saved parts are retained. Review the updated FORM before printing.</p>
         <details><summary id="buildIncomingSummary">Loading incoming jobs…</summary><div id="buildIncomingJobs"></div></details>
         <button id="buildFillQueue" type="button" disabled>Try selected queued jobs</button>
@@ -113,6 +113,17 @@
     </div>
   </div>
 </main>
+<dialog id="buildComponentsDialog" class="build-preflight-dialog build-components-dialog" aria-labelledby="buildComponentsTitle" aria-describedby="buildComponentsDescription">
+  <h2 id="buildComponentsTitle">Choose sub-parts for these builds</h2>
+  <p id="buildComponentsDescription">Check stock, then select only the sub-parts you need to print. Top-level model files are included automatically.</p>
+  <p id="buildComponentsChanged" class="build-components-changed" role="status" hidden>The queued parts or their stock information changed. Check the choices again.</p>
+  <div id="buildComponentsGroups" class="build-component-groups"></div>
+  <p id="buildComponentsSummary" class="build-components-summary" role="status" aria-live="polite"></p>
+  <div class="build-preflight-dialog__actions">
+    <button id="buildComponentsCancel" type="button" autofocus>Cancel</button>
+    <button id="buildComponentsContinue" type="button">Continue with top-level files only</button>
+  </div>
+</dialog>
 <dialog id="buildPreflightDialog" class="build-preflight-dialog" aria-labelledby="buildPreflightTitle" aria-describedby="buildPreflightDescription">
   <h2 id="buildPreflightTitle">Some model files are unavailable</h2>
   <p id="buildPreflightDescription"></p>
@@ -125,6 +136,6 @@
 <script src="/js/auth-guard.js"></script>
 <script src="/js/employee-shell.js"></script>
 <script src="/js/preform-task-progress.js?v=cage-review-20261214-2"></script>
-<script src="/js/print-build.js?v=build-readable-names-20261216"></script>
+<script src="/js/print-build.js?v=build-component-choices-20261217"></script>
 </body>
 </html>

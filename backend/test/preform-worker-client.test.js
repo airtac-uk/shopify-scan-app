@@ -64,6 +64,73 @@ test('queued jobs are polled with Bearer authentication and return only the oper
   }
 });
 
+test('an older or unsupported worker cannot receive jobs with excluded child parts', async () => {
+  const variants = [json({ success: false, error: 'Worker endpoint not found.' }, 404),
+    new Response('Not found', { status: 404, headers: { 'Content-Type': 'text/html' } }),
+    json({ success: true, capabilities: { componentSelection: false } }),
+    json({ success: true, capabilities: {} })];
+  for (const response of variants) {
+    const f = fixture([response]);
+    await assert.rejects(f.client.runJob({ ...input, payload: { items: [{ id: 1, sku: 'A', quantity: 2,
+      childItems: [{ sku: 'SKIPPED', quantity: 4, preformBuildExcluded: true }] }] } }), error => {
+      assert.equal(error.status, 409); assert.equal(error.code, 'PREFORM_COMPONENT_WORKER_UPDATE_REQUIRED');
+      assert.equal(error.mayStillBeRunning, false); assert.match(error.message, /Update the PreForm worker/);
+      return true;
+    });
+    assert.equal(f.requests.length, 1); assert.equal(f.requests[0].method, 'GET');
+    assert.equal(new URL(f.requests[0].url).pathname, '/v1/capabilities');
+    assert.equal(f.requests[0].headers.Authorization, `Bearer ${token}`);
+  }
+});
+
+test('supported workers accept exclusions from new items, queue top-ups and saved project sources before any POST', async () => {
+  const excluded = { id: 1, sku: 'A', quantity: 2, childItems: [{ sku: 'SKIPPED', quantity: 4, preformBuildExcluded: true }] };
+  for (const payload of [{ items: [excluded] }, { queueItems: [excluded] }, { project: { manifest: { sourceQueueItems: [excluded] } } }]) {
+    const f = fixture([json({ success: true, capabilities: { componentSelection: 1 } }), job('succeeded', { result: { ready: true } })]);
+    assert.deepEqual(await f.client.runJob({ ...input, payload }), { ready: true });
+    assert.deepEqual(f.requests.map(request => request.method), ['GET', 'POST']);
+    assert.equal(new URL(f.requests[0].url).pathname, '/v1/capabilities');
+    assert.deepEqual(JSON.parse(f.requests[1].body).payload, payload);
+  }
+});
+
+test('ordinary jobs and explicitly included children require no capability request', async () => {
+  const payload = { items: [{ id: 1, sku: 'A', childItems: [{ sku: 'B', preformBuildExcluded: false }] }] };
+  const f = fixture([job('succeeded', { result: { ready: true } })]);
+  assert.deepEqual(await f.client.runJob({ ...input, payload }), { ready: true });
+  assert.equal(f.requests.length, 1); assert.equal(f.requests[0].method, 'POST');
+});
+
+test('capability checks preserve the exact JSON payload and distinguish an unsubmitted job from a lost POST response', async () => {
+  const value = { ...input, payload: { items: [{ id: 1, sku: 'A', childItems: [{ sku: 'B', preformBuildExcluded: true }] }] } };
+  const snapshot = JSON.parse(JSON.stringify(value.payload));
+  const supported = fixture([() => { value.payload.items[0].childItems[0].preformBuildExcluded = false;
+    return json({ success: true, capabilities: { componentSelection: 1 } }); }, job('succeeded', { result: { ready: true } })]);
+  await supported.client.runJob(value);
+  assert.deepEqual(JSON.parse(supported.requests[1].body).payload, snapshot);
+  const offline = fixture([new Error('offline')], { maxRequestAttempts: 1 });
+  await assert.rejects(offline.client.runJob({ ...input, payload: snapshot }), error => error.code === 'PREFORM_WORKER_UNAVAILABLE'
+    && error.mayStillBeRunning === false);
+  assert.ok(offline.requests.every(request => request.method === 'GET'));
+  const lost = fixture([json({ success: true, capabilities: { componentSelection: 1 } }), new Error('lost POST response')], { maxRequestAttempts: 1 });
+  await assert.rejects(lost.client.runJob({ ...input, payload: snapshot }), error => error.code === 'PREFORM_WORKER_UNAVAILABLE'
+    && error.mayStillBeRunning === true);
+  assert.deepEqual(lost.requests.map(request => request.method), ['GET', 'POST']);
+});
+
+test('resuming an existing excluded-parts job uses status reads while a not-yet-submitted UUID still requires capability support', async () => {
+  const value = { ...input, jobId: id, resumeExisting: true,
+    payload: { items: [{ id: 1, sku: 'A', childItems: [{ sku: 'B', preformBuildExcluded: true }] }] } };
+  const existing = fixture([job('succeeded', { result: { original: true } })]);
+  assert.deepEqual(await existing.client.runJob(value), { original: true });
+  assert.equal(existing.requests.length, 1); assert.match(existing.requests[0].url, /\/v1\/jobs\//);
+  const absent = fixture([json({ success: false, error: 'Not found' }, 404),
+    json({ success: false, error: 'Not found' }, 404)]);
+  await assert.rejects(absent.client.runJob(value), error => error.code === 'PREFORM_COMPONENT_WORKER_UPDATE_REQUIRED'
+    && error.mayStillBeRunning === false);
+  assert.deepEqual(absent.requests.map(request => request.method), ['GET', 'GET']);
+});
+
 test('status polling forwards safe measured progress and remains compatible with older workers', async () => {
   const progress = [];
   const f = fixture([job('queued'), job('running', { progress: { stage: 'importing', completed: 2, total: 5,

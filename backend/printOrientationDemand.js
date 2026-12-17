@@ -1,4 +1,4 @@
-function getPrintOrientationDemand({ db, shop, getQueueOrientationKeys, getPendingParts }) {
+function getPrintOrientationDemand({ db, shop, getQueueOrientationKeys, getPendingParts, getComponentSelections }) {
   const normalizedShop = String(shop || '').trim();
   const skus = new Set();
   const projectIds = new Set();
@@ -14,7 +14,18 @@ function getPrintOrientationDemand({ db, shop, getQueueOrientationKeys, getPendi
     isRework: Boolean(row.isRework),
     childItems: JSON.parse(row.childItemsJson || '[]'),
   }));
-  getQueueOrientationKeys(queued).forEach(sku => skus.add(sku));
+  const selections = getComponentSelections?.({ shop: normalizedShop }) || {};
+  const selectedQueue = queued.map(item => {
+    const saved = selections[item.id];
+    if (!saved) return item;
+    const components = new Map(saved.childItems.map(child => [child.index, child]));
+    return { ...item, childItems: item.childItems.map((child, index) => {
+      const selection = components.get(index);
+      return selection && String(selection.sku).trim().toUpperCase() === String(child.sku).trim().toUpperCase()
+        ? { ...child, preformBuildExcluded: selection.preformBuildExcluded === true } : child;
+    }) };
+  });
+  getQueueOrientationKeys(selectedQueue).forEach(sku => skus.add(sku));
 
   for (const project of db.prepare(`
     SELECT id, revision, manifestJson FROM preform_projects WHERE shop = ? AND status NOT IN ('released', 'returned')

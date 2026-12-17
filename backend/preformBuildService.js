@@ -834,7 +834,7 @@ function expandQueueItemToBuildParts(item) {
 
   (Array.isArray(item?.childItems) ? item.childItems : []).forEach((childItem) => {
     const sku = normalizeSku(childItem?.sku);
-    if (!sku || childItem.isRework) return;
+    if (!sku || childItem.isRework || childItem.preformBuildExcluded === true) return;
     parts.push({
       sourceType: 'catalog',
       sku,

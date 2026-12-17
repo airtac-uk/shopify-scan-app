@@ -194,6 +194,7 @@ function createPreformWorker({ dataDir = process.env.PREFORM_WORKER_DATA_DIR || 
     res.setHeader('Cache-Control', 'private, no-store');
     return next();
   });
+  app.get('/v1/capabilities', (_req, res) => res.json({ success: true, capabilities: { componentSelection: 1 } }));
   app.use(express.json({ limit: jsonLimit, strict: true }));
   app.post('/v1/jobs', (req, res, next) => {
     try {

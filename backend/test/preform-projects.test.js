@@ -224,6 +224,34 @@ test('open builds persist and reserve queue cards against duplicate preparation 
   assert.equal(reloaded.getPreformProject({ shop: 'another-shop', id: f.project.id }), null);
 });
 
+test('component selection metadata follows only the current reserved source snapshot and survives approval without mutating queue quantities', t => {
+  const source = { ...card(1), childItems: [{ sku: 'B', quantity: 4, preformBuildExcluded: false },
+    { sku: 'SMALL', quantity: 6, preformBuildExcluded: true }] };
+  const f = fixture(t, { queueItems: [source] });
+  const plainChildren = source.childItems.map(({ preformBuildExcluded, ...child }) => child);
+  f.db.prepare('UPDATE print_queue_items SET childItemsJson=? WHERE shop=? AND id=?').run(JSON.stringify(plainChildren), 'shop-a', 1);
+  const expected = { projectId: f.project.id, childItems: [{ index: 0, sku: 'B', preformBuildExcluded: false },
+    { index: 1, sku: 'SMALL', preformBuildExcluded: true }] };
+  assert.deepEqual(f.store.getPreformQueueItemComponentSelection({ shop: 'shop-a', id: 1 }), expected);
+  assert.deepEqual(f.store.getPreformQueueItemComponentSelections({ shop: 'shop-a' }), { 1: expected });
+  assert.equal(f.store.getPreformQueueItemComponentSelection({ shop: 'other-shop', id: 1 }), null);
+  assert.deepEqual(f.store.getPreformQueueItemComponentSelections({ shop: 'other-shop' }), {});
+  const approved = f.store.approvePreformProject({ shop: 'shop-a', id: f.project.id, expectedRevision: f.project.revision, userId: 'Alex' });
+  assert.deepEqual(f.store.getPreformQueueItemComponentSelection({ shop: 'shop-a', id: 1 }), expected);
+  assert.deepEqual(JSON.parse(f.db.prepare('SELECT childItemsJson FROM print_queue_items WHERE id=?').get(1).childItemsJson), plainChildren);
+  const restarted = createPreformProjectStore(f.db);
+  assert.deepEqual(restarted.getPreformQueueItemComponentSelection({ shop: 'shop-a', id: 1 }), expected);
+  restarted.returnPreformProjectToQueue({ shop: 'shop-a', id: approved.id, expectedRevision: approved.revision, userId: 'Alex' });
+  assert.equal(restarted.getPreformQueueItemComponentSelection({ shop: 'shop-a', id: 1 }), null);
+  assert.deepEqual(restarted.getPreformQueueItemComponentSelections({ shop: 'shop-a' }), {});
+});
+
+test('legacy projects without explicit child selection return no component exclusions', t => {
+  const f = fixture(t, { queueItems: [{ ...card(1), childItems: [{ sku: 'B', quantity: 4 }] }] });
+  assert.equal(f.store.getPreformQueueItemComponentSelection({ shop: 'shop-a', id: 1 }), null);
+  assert.deepEqual(f.store.getPreformQueueItemComponentSelections({ shop: 'shop-a' }), {});
+});
+
 test('a partial build cannot be released or downloaded as ready', async (t) => {
   const f = fixture(t);
   await assert.rejects(f.act('release'), /90% height and 20%/);

@@ -24,6 +24,8 @@ let stockMatches = [];
 let buildRecovery = null;
 let buildRecoverySequence = 0;
 let otherBuildRecoverySequence = 0;
+const buildComponentDrafts = new Map();
+const buildComponentDraftKey = operation => `slsBuilds.componentSelection.${operation}.v1`;
 const $ = (id) => document.getElementById(id);
 const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
 const percent = (value) => `${Math.round((Number(value) || 0) * 100)}%`;
@@ -532,7 +534,14 @@ async function fetchIncomingJobs() {
   incomingQueue = (data.items || []).filter((item) => !(item.sourceType === 'custom' && /\.(step|stp)$/i.test(item.customFileName || ''))
     && (!item.isRework || (item.childItems || []).some((part) => !part.isRework))
     && item.stageKey === 'needs_printed' && !item.savedBuild);
-  if (selectedIncoming == null) selectedIncoming = new Set(incomingQueue.map((item) => Number(item.id)));
+  if (selectedIncoming == null) {
+    const draft = readBuildComponentDraft('fill_queue');
+    const scope = draft?.scope;
+    const resumable = scope?.projectId === savedProject?.id && scope?.revision === savedProject?.revision
+      && scope?.sceneKey === activeBuildKey && Array.isArray(scope.queueItemIds)
+      && scope.queueItemIds.every(id => incomingQueue.some(item => Number(item.id) === id));
+    selectedIncoming = new Set(resumable ? scope.queueItemIds : incomingQueue.map((item) => Number(item.id)));
+  }
   else selectedIncoming = new Set(incomingQueue.filter((item) => selectedIncoming.has(Number(item.id))).map((item) => Number(item.id)));
   renderIncomingJobs();
   } catch (err) {
@@ -724,6 +733,102 @@ function openBuildOrientations(requirements) {
   if (typeof window.location.assign === 'function') window.location.assign(href);
   else window.location.href = href;
 }
+function buildComponentScope(operation, extra = {}) {
+  return { operation, ...(operation === 'fill_queue' ? { projectId: savedProject.id, revision: savedProject.revision,
+    sceneKey: activeBuildKey, queueItemIds: [...new Set(extra.queueItemIds || [])].map(Number).sort((a, b) => a - b) } : {}) };
+}
+function readBuildComponentDraft(operation) {
+  try {
+    const value = window.sessionStorage?.getItem(buildComponentDraftKey(operation));
+    if (value && value.length <= 2000000) {
+      const draft = JSON.parse(value);
+      if (draft?.scope?.operation === operation && typeof draft.fingerprint === 'string'
+        && Array.isArray(draft.selectedKeys) && draft.selectedKeys.length <= 10000
+        && draft.selectedKeys.every(key => typeof key === 'string' && key.length <= 1000)) return draft;
+    }
+  } catch (_) { /* The same-page draft remains usable without storage. */ }
+  return buildComponentDrafts.get(operation) || null;
+}
+function rememberBuildComponentDraft(scope, selection) {
+  const draft = { scope, fingerprint: selection.fingerprint, selectedKeys: [...selection.selectedKeys] };
+  buildComponentDrafts.set(scope.operation, draft);
+  try { window.sessionStorage?.setItem(buildComponentDraftKey(scope.operation), JSON.stringify(draft)); }
+  catch (_) { /* A refresh may require choosing again when storage is unavailable. */ }
+}
+function forgetBuildComponentDraft(operation) {
+  buildComponentDrafts.delete(operation);
+  try { window.sessionStorage?.removeItem(buildComponentDraftKey(operation)); } catch (_) {}
+}
+function buildComponentLocations(part) {
+  return `Main: ${escapeHtml(part.primaryLocation || 'Not set')}${part.secondaryLocation
+    ? ` · ${part.isOverstock ? 'Overstock' : 'Secondary'}: ${escapeHtml(part.secondaryLocation)}` : ''}`;
+}
+function confirmBuildComponents(review, scope) {
+  const parts = review.groups.flatMap(group => group.parts);
+  const draft = readBuildComponentDraft(scope.operation);
+  const sameScope = draft && JSON.stringify(draft.scope) === JSON.stringify(scope);
+  const compatible = sameScope && draft.fingerprint === review.fingerprint;
+  const selected = new Set(compatible ? draft.selectedKeys.filter(key => parts.some(part => part.key === key)) : []);
+  const selection = () => ({ fingerprint: review.fingerprint, selectedKeys: [...selected] });
+  if (!parts.length) { rememberBuildComponentDraft(scope, selection()); return Promise.resolve(selection()); }
+  const dialog = $('buildComponentsDialog');
+  if (!dialog?.showModal) throw new Error('This browser cannot show the sub-part choices. Use an up-to-date browser; no file checks or builds were started.');
+  $('buildComponentsChanged').hidden = !sameScope || compatible;
+  $('buildComponentsGroups').innerHTML = review.groups.filter(group => group.parts.length).map(group => `<fieldset class="build-component-group">
+    <legend><strong>${escapeHtml(group.sku || group.title)}</strong><span> × ${escapeHtml(group.quantity)}</span></legend>
+    ${group.title && group.title !== group.sku ? `<p class="build-component-group__title">${escapeHtml(group.title)}</p>` : ''}
+    <p class="build-component-locations">${buildComponentLocations(group)}</p>
+    ${group.parts.map(part => `<label class="build-component-row"><input type="checkbox" data-build-component-key="${escapeHtml(part.key)}" ${selected.has(part.key) ? 'checked' : ''} />
+      <span><strong>${escapeHtml(part.sku || part.title)}</strong>${part.title && part.title !== part.sku ? `<small>${escapeHtml(part.title)}</small>` : ''}<small>${buildComponentLocations(part)}</small></span>
+      <span class="build-component-row__quantity">× ${escapeHtml(part.quantity)}</span></label>`).join('')}
+  </fieldset>`).join('');
+  const update = () => {
+    const chosen = parts.filter(part => selected.has(part.key));
+    const quantity = chosen.reduce((sum, part) => sum + Number(part.quantity), 0);
+    $('buildComponentsSummary').textContent = `${chosen.length} of ${parts.length} sub-part entries selected · ${quantity} parts`;
+    $('buildComponentsContinue').textContent = chosen.length ? `Continue with ${quantity} sub-parts` : 'Continue with top-level files only';
+    rememberBuildComponentDraft(scope, selection());
+  };
+  update();
+  return new Promise(resolve => {
+    const finish = accepted => {
+      $('buildComponentsCancel').removeEventListener('click', cancel);
+      $('buildComponentsContinue').removeEventListener('click', proceed);
+      $('buildComponentsGroups').removeEventListener('change', change);
+      dialog.removeEventListener('cancel', cancel);
+      dialog.close(); resolve(accepted ? selection() : null);
+    };
+    const cancel = event => { event?.preventDefault(); finish(false); };
+    const proceed = () => finish(true);
+    const change = event => {
+      const key = event.target?.dataset?.buildComponentKey;
+      if (!parts.some(part => part.key === key)) return;
+      if (event.target.checked) selected.add(key); else selected.delete(key);
+      update();
+    };
+    $('buildComponentsCancel').addEventListener('click', cancel);
+    $('buildComponentsContinue').addEventListener('click', proceed);
+    $('buildComponentsGroups').addEventListener('change', change);
+    dialog.addEventListener('cancel', cancel);
+    dialog.showModal();
+  });
+}
+async function checkBuildComponents(operation, extra = {}) {
+  setBuildStatus('Choose which sub-parts to include before checking model files…', 'info');
+  const scope = buildComponentScope(operation, extra);
+  const data = await readBuildResponse(await fetch('/api/print-queue/preform-components', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(scope),
+  }));
+  const review = data.componentReview;
+  if (!review?.fingerprint || !Array.isArray(review.groups) || review.groups.some(group => !Array.isArray(group.parts)
+    || group.parts.some(part => typeof part.key !== 'string' || !part.key || !Number.isSafeInteger(part.quantity) || part.quantity < 1))) {
+    throw new Error('The sub-part list was incomplete. No file checks or builds were started. Refresh and try again.');
+  }
+  const selected = await confirmBuildComponents(review, scope);
+  if (!selected) setBuildStatus('Build preparation cancelled. No file checks or PreForm work were started.', 'info');
+  return selected;
+}
+const isBuildComponentSelectionError = error => ['PREFORM_COMPONENT_SELECTION_REQUIRED', 'PREFORM_COMPONENT_SELECTION_STALE'].includes(error?.data?.code);
 function confirmMissingBuildFiles(preflight) {
   const missing = preflight.missingFiles || [];
   const dialog = $('buildPreflightDialog');
@@ -769,7 +874,10 @@ async function checkBuildFiles(operation, extra = {}) {
 }
 function showBuildPreparationError(error, navigate = true) {
   setBuildStatus(error.message, 'error');
-  if (error.data?.code === 'PRINT_ORIENTATION_REQUIRED') {
+  if (isBuildComponentSelectionError(error)) {
+    forgetBuildComponentDraft(activeBuildOperation);
+    setBuildStatus(`${error.message} Review the sub-part choices again using ${activeBuildOperation === 'fill_queue' ? 'Try selected queued jobs' : 'Prepare new builds'}. No PreForm work was started.`, 'warning');
+  } else if (error.data?.code === 'PRINT_ORIENTATION_REQUIRED') {
     if (navigate) openBuildOrientations(error.data.orientationRequired || []);
     else {
       buildOrientationsError = ''; renderBuildOrientations(error.data.orientationRequired);
@@ -787,12 +895,14 @@ async function prepareSlsBuilds(task = null) {
   setBuildStatus('Checking queued parts and saved orientations, then preparing SLS builds…', 'info');
   try {
     if (task && task.status !== 'succeeded') throw buildTaskFailure(task);
-    const preflight = task ? null : await checkBuildFiles('prepare');
+    const componentSelection = task ? null : await checkBuildComponents('prepare');
+    if (!task && !componentSelection) return;
+    const preflight = task ? null : await checkBuildFiles('prepare', { componentSelection });
     if (!task && !preflight) return;
     if (!task) setBuildStatus('Model files checked. Preparing SLS builds…', 'info');
     const data = task ? task.result : await readBuildResponse(await fetch('/api/print-queue/preform-build', {
       method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ queueKey: 'sls', preflight, ...(buildTaskMonitor ? { async: true } : {}) }),
+      body: JSON.stringify({ queueKey: 'sls', componentSelection, preflight, ...(buildTaskMonitor ? { async: true } : {}) }),
     }));
     if (data.task && buildTaskMonitor) {
       rememberPreparedTask(data.task.id);
@@ -800,6 +910,7 @@ async function prepareSlsBuilds(task = null) {
       return;
     }
     if (data.project?.id) {
+      forgetBuildComponentDraft('prepare');
       stockCart = []; selectedIncoming = null; activeBuildKey = ''; buildViewRequested = false;
       setBuildBusy(false);
       await loadSavedBuild(data.project.id);
@@ -891,6 +1002,11 @@ async function actOnBuild(operation, extra = {}, task = null) {
   let submitted = Boolean(task);
   try {
     if (task && task.status !== 'succeeded') throw buildTaskFailure(task);
+    if (!task && operation === 'fill_queue') {
+      const componentSelection = await checkBuildComponents(operation, extra);
+      if (!componentSelection) return;
+      extra = { ...extra, componentSelection };
+    }
     const preflight = !task && ['repack', 'rebuild', 'fill_queue', 'overstock'].includes(operation) ? await checkBuildFiles(operation, extra) : null;
     if (!task && ['repack', 'rebuild', 'fill_queue', 'overstock'].includes(operation) && !preflight) return;
     if (preflight) setBuildStatus('Model files checked. Preparing and packing the build…', 'info');
@@ -902,6 +1018,7 @@ async function actOnBuild(operation, extra = {}, task = null) {
         ...(buildTaskMonitor && !['return_to_queue', 'approve'].includes(operation) ? { async: true } : {}) }),
     }));
     if (data.task && buildTaskMonitor) { rememberBuildActionTask(data.task.id); await buildTaskMonitor.watch(data.task); return; }
+    if (operation === 'fill_queue') forgetBuildComponentDraft('fill_queue');
     savedProject = data.project;
     if (operation === 'approve') {
       savedProjectList = [savedProject, ...savedProjectList.filter(project => project.id !== savedProject.id)];
@@ -949,7 +1066,7 @@ async function actOnBuild(operation, extra = {}, task = null) {
       return;
     }
     if (err.data?.project?.id === savedProject.id) savedProject = err.data.project;
-    else if (submitted && !['PRINT_ORIENTATION_REQUIRED', 'PREFORM_FILES_CONFIRMATION_REQUIRED'].includes(err.data?.code) && !['return_to_queue', 'approve'].includes(operation) && (task || !buildTaskMonitor)) savedProject = { ...savedProject, reviewStatus: { level: 'error', reviewOnly: true,
+    else if (submitted && !isBuildComponentSelectionError(err) && !['PRINT_ORIENTATION_REQUIRED', 'PREFORM_FILES_CONFIRMATION_REQUIRED'].includes(err.data?.code) && !['return_to_queue', 'approve'].includes(operation) && (task || !buildTaskMonitor)) savedProject = { ...savedProject, reviewStatus: { level: 'error', reviewOnly: true,
       message: `The last build update failed: ${err.message}` } };
     renderBuildProject();
     showBuildPreparationError(err, !task || isOwnBuildActionTask(task));

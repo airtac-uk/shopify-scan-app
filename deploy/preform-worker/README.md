@@ -4,6 +4,12 @@ This deploys PreFormServer and the scan app's build worker together in a **new p
 
 The worker downloads the model files it needs from Google Drive into its own storage. PreFormServer reads and writes those local files. There is no FUSE mount, shared disk between Render services, or copy of the scan app's SQLite database in this image.
 
+## Component review before packing
+
+**Prepare new builds** and queued-work top-ups first ask the operator which sub-SKUs need printing. The review groups components by top-level SKU and shows quantities, main pick locations and any overstock/secondary locations for both parent and children. Children start unchecked; top-level model files remain automatic. The same confirmed selection is checked before file/orientation work and before starting the durable build task. Changed jobs, quantities or stock locations require a fresh review.
+
+Excluded children stay recorded in the original source snapshot with `preformBuildExcluded: true`; their quantities are not changed or counted as printed. They are omitted from geometry, file/orientation requirements, repacks, missing-part recovery and put-away choices. Returning a project to the queue restores its original component requirements for another review. The print queue labels excluded children **Not in build**. Deploy the matching worker update before using component exclusions remotely; the client checks the worker's component-selection capability before submitting those jobs.
+
 ## Image and process startup
 
 Build from the repository root with `deploy/preform-worker/Dockerfile`. The Dockerfile pins the official Formlabs Linux/amd64 image and the same Node 20.19.6 runtime currently used by the repository:

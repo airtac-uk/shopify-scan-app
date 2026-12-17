@@ -69,6 +69,7 @@ const {
 const { preparePreformBuildFromQueueItems, updateSavedPreformProject, openDriveModelFileStreamForSku,
   sendPreformArtifact, isRemotePreformManifest, completePreformWorkerRequest } = require('./preformExecutionService');
 const { createPreformProjectRouter, serializePreformProject, prepareAndSavePreformProject } = require('./preformProjectRoutes');
+const { createPreformComponentReview, applyPreformComponentSelection, getPreformComponentScope } = require('./preformComponentSelection');
 const { checkPreformOperationFiles } = require('./preformBuildPreflight');
 const { createPrintUploadRouter } = require('./printUploadRoutes');
 const { createFdmPrinterRouter } = require('./fdmPrinterRoutes');
@@ -2655,11 +2656,22 @@ function collectPrintQueueSkus(item) {
   if (ownSku) skus.push(ownSku);
 
   (Array.isArray(item?.childItems) ? item.childItems : []).forEach((childItem) => {
+    if (childItem.preformBuildExcluded === true) return;
     const childSku = normalizeSku(childItem?.sku);
     if (childSku) skus.push(childSku);
   });
 
   return skus;
+}
+
+function attachPreformQueueComponentSelection(item, selection) {
+  if (!item || !selection) return item;
+  const children = new Map((selection.childItems || []).map(child => [child.index, child]));
+  return { ...item, childItems: (item.childItems || []).map((child, index) => {
+    const saved = children.get(index);
+    return saved && normalizeSku(saved.sku) === normalizeSku(child.sku)
+      ? { ...child, preformBuildExcluded: saved.preformBuildExcluded === true } : child;
+  }) };
 }
 
 function collectPrintQueueCardSkus(items = []) {
@@ -5808,7 +5820,9 @@ router.get('/api/print-queue', async (req, res) => {
     });
     const sheet = await fetchPickListSheet();
     if (queueKey === 'fdm') sessionsStore.syncFdmReworkFlags({ shop: auth.shop, skuMap: sheet.skuMap });
-    const items = applySheetReworkFlags({ items: storedItems, skuMap: sheet.skuMap });
+    const componentSelections = queueKey === 'sls' ? sessionsStore.getPreformQueueItemComponentSelections?.({ shop: auth.shop }) || {} : {};
+    const items = applySheetReworkFlags({ items: storedItems, skuMap: sheet.skuMap })
+      .map(item => attachPreformQueueComponentSelection(item, componentSelections[item.id]));
     const itemsWithAwaitingParts = attachAwaitingPartsMatchesToPrintQueueItems({
       shop: auth.shop,
       items,
@@ -6450,10 +6464,14 @@ router.post('/api/print-queue/preform-build', async function preparePrintQueueBu
       shop: auth.shop,
       queueKey,
     });
-    const sheet = await fetchPickListSheet();
+    const sheet = await fetchPickListSheetWithSecondaryLocations(auth.shop);
     const queueItems = applySheetReworkFlags({ items: storedQueueItems, skuMap: sheet.skuMap });
     const reservations = sessionsStore.getPrintBuildReservations({ shop: auth.shop });
-    const needsPrintedItems = queueItems.filter((item) => isPreformQueueItemEligible(item) && item.stageKey === DEFAULT_PRINT_QUEUE_STAGE && !reservations[item.id]);
+    const eligibleItems = queueItems.filter((item) => isPreformQueueItemEligible(item) && item.stageKey === DEFAULT_PRINT_QUEUE_STAGE && !reservations[item.id]);
+    const componentReview = createPreformComponentReview({ items: eligibleItems, skuMap: sheet.skuMap,
+      scope: getPreformComponentScope({ shop: auth.shop, operation: 'prepare', items: eligibleItems }) });
+    const needsPrintedItems = applyPreformComponentSelection({ items: eligibleItems, review: componentReview,
+      selection: req.body?.componentSelection });
     if (!needsPrintedItems.length) {
       return res.status(400).json({
         success: false,
@@ -6464,13 +6482,14 @@ router.post('/api/print-queue/preform-build', async function preparePrintQueueBu
     const printQueueSettings = sessionsStore.getPrintQueueSettings({ shop: auth.shop });
     await checkPreformOperationFiles({ store: sessionsStore,
       service: { getPreformBuildPreflight, getPrintQueueOrientationKeys }, auth, operation: 'prepare',
-      items: needsPrintedItems, settings: printQueueSettings, input: { queueKey }, acknowledgment: req.body?.preflight,
+      items: needsPrintedItems, settings: printQueueSettings, input: { queueKey, componentSelection: req.body?.componentSelection }, acknowledgment: req.body?.preflight,
       acceptedPreflight: req.preformTaskId && req.preformTaskAuth ? req.body?.acceptedFilePreflight : undefined });
     if (req.body?.async === true) {
       const planning = getPreformPlanningContext({ store: sessionsStore, shop: auth.shop, items: needsPrintedItems,
-        operation: 'prepare', input: { queueKey } });
+        operation: 'prepare', input: { queueKey, componentSelection: req.body?.componentSelection } });
       return await preformTaskRunner.respond({ res, auth, operation: 'prepare',
-        input: { queueKey, planning, preflight: req.body?.preflight, acceptedFilePreflight: printQueueSettings.filePreflight }, handler: preparePrintQueueBuild });
+        input: { queueKey, planning, componentSelection: req.body?.componentSelection,
+          preflight: req.body?.preflight, acceptedFilePreflight: printQueueSettings.filePreflight }, handler: preparePrintQueueBuild });
     }
 
     const orientationSkus = getPrintQueueOrientationKeys(needsPrintedItems);
@@ -6479,7 +6498,7 @@ router.post('/api/print-queue/preform-build', async function preparePrintQueueBu
       skus: orientationSkus,
     });
     printQueueSettings.planning = getPreformPlanningContext({ store: sessionsStore, shop: auth.shop,
-      items: needsPrintedItems, operation: 'prepare', input: { queueKey }, taskId: req.preformTaskId });
+      items: needsPrintedItems, operation: 'prepare', input: { queueKey, componentSelection: req.body?.componentSelection }, taskId: req.preformTaskId });
     const { buildResult, project } = await prepareAndSavePreformProject({
       store: sessionsStore, shop: auth.shop, userId: auth.userId, items: needsPrintedItems,
       settings: printQueueSettings, onProgress: req.preformTaskProgress,
@@ -6517,7 +6536,7 @@ router.post('/api/print-queue/preform-build', async function preparePrintQueueBu
         orientationRequired: flagged,
       });
     }
-    return res.status(err.status === 409 ? 409 : 500).json({
+    return res.status(err.status || 500).json({
       success: false,
       error: err.message || 'Server error',
       ...(err.code ? { code: err.code } : {}),
@@ -6678,7 +6697,8 @@ router.post('/api/print-queue/:id/put-away', async (req, res) => {
       });
     }
 
-    const currentItem = sessionsStore.getPrintQueueItem({ shop: auth.shop, id });
+    const currentItem = attachPreformQueueComponentSelection(sessionsStore.getPrintQueueItem({ shop: auth.shop, id }),
+      sessionsStore.getPreformQueueItemComponentSelection?.({ shop: auth.shop, id }));
     if (!currentItem) return res.status(404).json({ success: false, error: 'Print queue item not found' });
     if (currentItem.stageKey !== 'complete') return res.status(400).json({ success: false, error: 'Only complete print jobs can be put away' });
     const requestedLocations = req.body?.secondaryLocations || [];
@@ -6703,6 +6723,8 @@ router.post('/api/print-queue/:id/put-away', async (req, res) => {
         : sessionsStore.putAwayPrintQueueItem({ shop: auth.shop, id });
     });
     const result = committed.result;
+    result.item = attachPreformQueueComponentSelection(result.item,
+      sessionsStore.getPreformQueueItemComponentSelection?.({ shop: auth.shop, id }));
     // Report where this batch was put, even if a later sheet refresh changes
     // the part's current secondary location.
     const putAwayLocations = committed.locations.map(({ sku, location }) => ({ sku, location, previousLocation: previousLocations.get(sku) || '' }));
@@ -8700,6 +8722,7 @@ router.use(createPreformTaskRouter({ store: sessionsStore, resolveAuth: resolveA
 router.use(createPreformProjectRouter({
   store: sessionsStore, resolveAuth: resolveAuthenticatedRequest, taskRunner: preformTaskRunner,
   fetchSheet: fetchPickListSheet, buildCatalog: buildPrintCatalogFromSheet,
+  fetchComponentSheet: ({ shop }) => fetchPickListSheetWithSecondaryLocations(shop),
   service: { updateSavedPreformProject, getPrintQueueOrientationKeys, getPendingPreformProjectParts, getPreformProjectRecoveryStatus, getPreformBuildPreflight,
     sendPreformArtifact, isRemotePreformManifest, completePreformWorkerRequest },
 }));

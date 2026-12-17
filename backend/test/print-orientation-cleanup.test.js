@@ -137,6 +137,26 @@ test('failed overstock suggestions retain explicit project requirements until ev
   assert.equal(f.flag(['STOCK'], { projectId: foreign.id }).length, 0);
 });
 
+test('skipped build components stop requiring orientations while independent requests and returned cards keep theirs', t => {
+  const f = fixture(t);
+  const card = f.add('PARENT', { childItems: [{ sku: 'NEEDED', quantity: 2 }, { sku: 'STOCKED', quantity: 4 }] });
+  f.flag(['PARENT', 'NEEDED', 'STOCKED']);
+  const snapshot = { ...card, childItems: card.childItems.map(child => ({ ...child,
+    preformBuildExcluded: child.sku === 'STOCKED' })) };
+  const project = f.saveProject('selected-components', { sourceQueueItems: [snapshot] });
+  assert.deepEqual(f.list(), ['NEEDED', 'PARENT']);
+  const separate = f.add('STOCKED');
+  f.flag(['STOCKED']);
+  assert.deepEqual(f.list(), ['NEEDED', 'PARENT', 'STOCKED']);
+  f.remove(separate);
+  assert.deepEqual(f.list(), ['NEEDED', 'PARENT']);
+  const restarted = f.loadStore();
+  assert.equal(restarted.getPreformQueueItemComponentSelection({ shop, id: card.id }).childItems[1].preformBuildExcluded, true);
+  restarted.returnPreformProjectToQueue({ shop, id: project.id, expectedRevision: project.revision, userId: 'Alex' });
+  f.flag(['STOCKED']);
+  assert.deepEqual(f.list(), ['NEEDED', 'PARENT', 'STOCKED']);
+});
+
 test('legacy missing overstock stays urgent without a queue card, while deleted normal source metadata does not', t => {
   const f = fixture(t);
   const source = f.add('DELETED-SOURCE');

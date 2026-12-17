@@ -89,6 +89,17 @@ test('worker requires strong configuration and authenticates all jobs and artifa
   assert.equal(bad.status, 400);
 });
 
+test('component-selection capabilities require authentication and do not create or change worker jobs', async t => {
+  const f = await fixture(t);
+  assert.equal((await f.request('/v1/capabilities', { authorized: false })).status, 401);
+  const capabilities = await f.request('/v1/capabilities');
+  assert.equal(capabilities.status, 200);
+  assert.deepEqual(capabilities.data, { success: true, capabilities: { componentSelection: 1 } });
+  assert.match(capabilities.response.headers.get('cache-control'), /no-store/);
+  assert.deepEqual(f.storage.listJobs(), []);
+  assert.equal(f.service.calls.length, 0);
+});
+
 test('prepare persists a remote manifest and streams original FORM/JSON artifacts without absolute paths', async (t) => {
   const f = await fixture(t);
   const accepted = await f.submit(); assert.equal(accepted.status, 202);
@@ -126,7 +137,10 @@ test('prepared manifests retain the original source queue cards for later app re
     result.manifest.sourceQueueItems = [{ id: 999, sku: 'UNRELATED' }];
     return result;
   } } });
-  const originalItems = [{ id: 42, sku: 'ORIGINAL', quantity: 2, childItems: [{ sku: 'CHILD', quantity: 4 }] }];
+  const originalItems = [{ id: 42, sku: 'ORIGINAL', quantity: 2, childItems: [
+    { sku: 'CHILD', quantity: 4, preformBuildExcluded: false },
+    { sku: 'SKIPPED', quantity: 6, preformBuildExcluded: true },
+  ] }];
   const accepted = await f.submit('prepare', { items: originalItems, settings: {} });
   const completed = await f.finish(accepted.data.job.id);
   assert.equal(completed.status, 'succeeded');

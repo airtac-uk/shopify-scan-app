@@ -584,7 +584,8 @@ test('an error packing a later scene cleans up earlier scenes without exporting 
 test('failed combined export leaves queue cards in place and cleans up every generated scene', async (t) => {
   const f = fixture(t, { failPath: '/v1/scene/save/' });
   const result = await route(f, [item('A', 5)])();
-  assert.equal(result.status, 500);
+  assert.equal(result.status, 400);
+  assert.match(result.data.error, /Packing operation rejected/);
   assert.deepEqual(result.moved, []);
   assert.equal(f.calls.filter((call) => call.path === '/v1/scene/create/').length, 4,
     'one isolated measurement scene and three generated builds');
@@ -1061,9 +1062,10 @@ function route(f, items, settings = f.settings, taskRunner, taskStore) {
     DEFAULT_PRINT_QUEUE_KEY: 'sls', DEFAULT_PRINT_QUEUE_STAGE: 'needs_printed',
     resolveAuthenticatedRequest: () => ({ shop: 'fixture', userId: 'operator' }),
     getPrintQueueKeyFromRequest: () => 'sls',
-    fetchPickListSheet: async () => ({ skuMap: new Map() }),
+    fetchPickListSheetWithSecondaryLocations: async () => ({ skuMap: new Map() }),
     applySheetReworkFlags: require('../printQueueService').applySheetReworkFlags,
     isPreformQueueItemEligible: require('../printQueueService').isPreformQueueItemEligible,
+    ...require('../preformComponentSelection'),
     sessionsStore: {
       ...(taskStore ? { getCurrentPreformTask: args => taskStore.getCurrentPreformTask(args) } : {}),
       getActivePrintQueueItems: () => items,
@@ -1312,6 +1314,34 @@ test('mixed queue cards build only non-rework parent or component parts', async 
   assert.equal(result.manifest.modelInstanceCount, 2);
   assert.deepEqual(clean(result.manifest.parts).map((part) => [part.sku, part.quantity]).sort(), [['A', 1], ['B', 1]]);
   assert.deepEqual(clean(result.manifest.missingFiles), []);
+});
+
+test('explicitly skipped children never require files or orientations and stay excluded from saved-project recovery', async t => {
+  const f = fixture(t), items = [item('A', 2, { childItems: [
+    { sku: 'B', quantity: 2, preformBuildExcluded: false },
+    { sku: 'MISSING', quantity: 6, preformBuildExcluded: true },
+  ] })];
+  assert.deepEqual(clean(f.service.getPrintQueueOrientationKeys(items)), ['A', 'B']);
+  const check = await f.service.getPreformBuildPreflight({ items, settings: f.settings });
+  assert.deepEqual(clean(check.entries.map(part => part.sku)), ['A', 'B']);
+  const result = await f.prepare(items);
+  assert.equal(result.manifest.modelInstanceCount, 4);
+  assert.deepEqual(clean(result.manifest.parts.map(part => [part.sku, part.quantity])), [['A', 2], ['B', 2]]);
+  assert.deepEqual(clean(result.manifest.missingFiles), []);
+  const manifest = JSON.parse(JSON.stringify({ ...result.manifest, sourceQueueItems: items }));
+  assert.deepEqual(clean(f.service.getPendingPreformProjectParts(manifest)), []);
+  const recovery = await f.service.getPreformProjectRecoveryStatus({ manifest, settings: f.settings });
+  assert.equal(recovery.needsRegeneration, false); assert.equal(recovery.orientationRequiredCount, 0);
+  assert.deepEqual(clean(recovery.entries), []);
+  assert.equal(manifest.sourceQueueItems[0].childItems[1].quantity, 6, 'full source quantity remains available for signature validation');
+});
+
+test('skipping every child of a rework root leaves no build work or PreForm calls', async t => {
+  const f = fixture(t);
+  const result = await f.prepare([item('REWORK', 2, { isRework: true,
+    childItems: [{ sku: 'MISSING', quantity: 4, preformBuildExcluded: true }] })]);
+  assert.equal(result.manifest.queueItemCount, 0); assert.equal(result.manifest.modelInstanceCount, 0);
+  assert.equal(f.calls.length, 0);
 });
 
 test('a queue containing only rework needs no file lookup, orientation or PreForm calls', async (t) => {

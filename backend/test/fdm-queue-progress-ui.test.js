@@ -99,6 +99,22 @@ test('SLS manual approval and dragging are unaffected by FDM-only metadata and p
   assert.match(f.card({ ...value, savedBuild: { projectId: 'saved-project', approved: false } }), /draggable="false"/);
 });
 
+test('SLS components skipped during preparation are labelled and excluded from totals and put-away choices', () => {
+  const value = item({ typeRaw: 'SLS', stageKey: 'complete', childItems: [
+    { sku: 'PRINTED-CHILD', quantity: 2, location: 'A-01-B', preformBuildExcluded: false },
+    { sku: 'STOCKED-CHILD', quantity: 20, location: 'A-02-B', preformBuildExcluded: true },
+  ] });
+  const f = fixture('sls', [value]);
+  assert.equal(f.run('getPrintItemTotalQuantity(printQueueItems[0])'), 6);
+  assert.equal(f.run('getPrintItemPartCount(printQueueItems[0])'), 2);
+  assert.deepEqual(JSON.parse(f.run('JSON.stringify(getPutAwayPartsForItem(printQueueItems[0]).map(part => part.sku))')),
+    ['TEST-PART', 'PRINTED-CHILD']);
+  const html = f.card(value);
+  assert.match(html, /STOCKED-CHILD/);
+  assert.match(html, /Not in build/);
+  assert.match(html, />2 parts<\/span>/);
+});
+
 test('mixed printer and rework cards offer explicit completion only when the server confirms rework is all that remains', async () => {
   const value = item({ fdmProgress: { required: 6, good: 4, reserved: 0, remaining: 2,
     manualReworkCompletionAllowed: true }, fdmReservation: { managed: true, completedHistory: true } });

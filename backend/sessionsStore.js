@@ -34,7 +34,8 @@ const printOrientationRequestStore = createPrintOrientationRequestStore(db, {
   getDemand: ({ shop }) => {
     const { getPrintQueueOrientationKeys, getPendingPreformProjectParts } = require('./preformBuildService');
     return getPrintOrientationDemand({ db, shop,
-      getQueueOrientationKeys: getPrintQueueOrientationKeys, getPendingParts: getPendingPreformProjectParts });
+      getQueueOrientationKeys: getPrintQueueOrientationKeys, getPendingParts: getPendingPreformProjectParts,
+      getComponentSelections: args => preformProjectStore.getPreformQueueItemComponentSelections(args) });
   },
 });
 const preformProjectStore = createPreformProjectStore(db);

@@ -81,6 +81,7 @@ function createPreformWorkerClient({ fetchImpl = fetch, env = process.env, sleep
     const error = workerError(redact(message || `PreForm worker request failed (${status}).`, config), status,
       details?.code || data?.code || 'PREFORM_WORKER_ERROR');
     error.retryable = status === 429 || status >= 500;
+    error.responseStatus = Number(response.status);
     return error;
   }
 
@@ -110,6 +111,7 @@ function createPreformWorkerClient({ fetchImpl = fetch, env = process.env, sleep
         catch (_) {
           const error = workerError('The PreForm worker returned an unreadable response.', 502, 'PREFORM_WORKER_INVALID_RESPONSE');
           error.retryable = response.status === 429 || response.status >= 500;
+          error.responseStatus = Number(response.status);
           throw error;
         }
         if (!response.ok || data?.success !== true) throw responseError(data, response, config);
@@ -142,6 +144,27 @@ function createPreformWorkerClient({ fetchImpl = fetch, env = process.env, sleep
       const id = requestedId.toLowerCase();
       const config = configuration();
       const deadline = now() + config.jobTimeoutMs;
+      const snapshot = JSON.parse(encoded);
+      const hasComponentExclusions = [snapshot.items, snapshot.queueItems, snapshot.project?.manifest?.sourceQueueItems]
+        .some(items => Array.isArray(items) && items.some(item => Array.isArray(item?.childItems)
+          && item.childItems.some(child => child?.preformBuildExcluded === true)));
+      async function requireComponentSelectionSupport() {
+        if (!hasComponentExclusions) return;
+        const unsupported = () => {
+          const error = workerError('Update the PreForm worker before preparing builds with excluded sub-SKUs. No build job was submitted.',
+            409, 'PREFORM_COMPONENT_WORKER_UPDATE_REQUIRED');
+          error.mayStillBeRunning = false;
+          return error;
+        };
+        let data;
+        try { data = await request('/v1/capabilities', { config, deadline }); }
+        catch (error) {
+          if (error.status === 404 || error.responseStatus === 404 || error.responseStatus === 200) throw unsupported();
+          error.mayStillBeRunning = false;
+          throw error;
+        }
+        if (!Number.isSafeInteger(data?.capabilities?.componentSelection) || data.capabilities.componentSelection < 1) throw unsupported();
+      }
       const statusPath = `/v1/jobs/${encodeURIComponent(id)}?${new URLSearchParams({ shop: key })}`;
       async function readStatus() {
         let reconnects = 0;
@@ -168,8 +191,9 @@ function createPreformWorkerClient({ fetchImpl = fetch, env = process.env, sleep
           catch (error) { if (error.status !== 404) throw error; }
         }
         if (!data) {
+          await requireComponentSelectionSupport();
           try {
-            data = await request('/v1/jobs', { method: 'POST', body: { id, shop: key, operation, payload: JSON.parse(encoded) }, config, deadline });
+            data = await request('/v1/jobs', { method: 'POST', body: { id, shop: key, operation, payload: snapshot }, config, deadline });
           } catch (error) {
             // Another app request can submit the original payload after our
             // status read returned 404. Recover that UUID instead of packing

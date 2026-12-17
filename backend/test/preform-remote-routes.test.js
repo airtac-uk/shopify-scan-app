@@ -18,7 +18,7 @@ const downloadName = (fixture, kind) => {
   return preformDownloadName({ ...project.manifest, createdAt: project.manifest.createdAt || project.createdAt }, kind);
 };
 function fixture(t, { remote = true, failUpdate = false, failCommit = false, artifactError = false, released = false,
-  sheetRows = [], catalogItems = [], configureManifest = () => {},
+  sheetRows = [], componentSheetRows = null, catalogItems = [], configureManifest = () => {},
   recovery = { entries: [], readyCount: 0, orientationRequiredCount: 0 }, pendingParts = [] } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'preform-route-'));
   const db = new Database(':memory:');
@@ -46,7 +46,7 @@ function fixture(t, { remote = true, failUpdate = false, failCommit = false, art
   configureManifest(manifest);
   const store = { ...createPreformProjectStore(db), ...createPreformTaskStore(db) },
     taskRunner = createPreformTaskRunner({ store }), sent = [], updates = [], flags = [], acknowledgments = [], sheetReads = [],
-    orientationLookups = [], recoveryCalls = [], orientationRequests = new Map();
+    orientationLookups = [], recoveryCalls = [], componentSheetReads = [], orientationRequests = new Map();
   let project = store.savePreformProjectRecord({ shop, id: manifest.buildId, manifest });
   const service = {
     isRemotePreformManifest: value => value.execution?.mode === 'remote',
@@ -98,7 +98,11 @@ function fixture(t, { remote = true, failUpdate = false, failCommit = false, art
       if (req.method === 'POST') assert.equal(options.requireUser, true);
       return req.auth;
     },
-    fetchSheet: async () => { sheetReads.push(true); return { skuMap: new Map(sheetRows) }; }, buildCatalog: () => catalogItems, service, taskRunner,
+    fetchSheet: async () => { sheetReads.push(true); return { skuMap: new Map(sheetRows) }; },
+    ...(componentSheetRows ? { fetchComponentSheet: async args => {
+      componentSheetReads.push(args); return { skuMap: new Map(componentSheetRows) };
+    } } : {}),
+    buildCatalog: () => catalogItems, service, taskRunner,
   });
   async function call(method, endpoint, { auth = { shop, userId: 'operator' }, params = {}, query = {}, body = {} } = {}) {
     const layer = router.stack.find(entry => entry.route?.path === endpoint && entry.route.methods[method.toLowerCase()]);
@@ -119,7 +123,7 @@ function fixture(t, { remote = true, failUpdate = false, failCommit = false, art
     return response;
   }
   return { db, store, taskRunner, files, sent, updates, flags, acknowledgments, sheetReads, service, call,
-    orientationLookups, recoveryCalls, project: () => project };
+    orientationLookups, recoveryCalls, componentSheetReads, project: () => project };
 }
 
 test('remote review and released exports dispatch authenticated tenant artifact handles without touching local files', async t => {
@@ -701,4 +705,160 @@ test('a confirmed download failure remains excluded after its asynchronous task 
   assert.deepEqual(f.updates[0].settings.filePreflight.allowedMissingKeys, retryCheck.data.preflight.missingFiles.map(item => item.key));
   const completed = f.store.getPreformTask({ shop, id: accepted.data.task.id });
   assert.equal(completed.status, 'succeeded');
+});
+
+function addComponentCard(f, { id = 2, sku = 'ADAPTER', rootSku = sku, quantity = 2,
+  stageKey = 'needs_printed', sourceType = 'catalog', customFileName = null,
+  childItems = [{ sku: 'SHIM', parentSku: sku, quantity: 4 }, { sku: 'PIN', parentSku: sku, quantity: 2 }] } = {}) {
+  f.db.prepare(`INSERT INTO print_queue_items
+    (shop,id,sourceType,sku,rootSku,quantity,stageKey,childItemsJson,customFileName)
+    VALUES (?,?,?,?,?,?,?,?,?)`).run(shop, id, sourceType, sku, rootSku, quantity, stageKey, JSON.stringify(childItems), customFileName);
+}
+
+test('component review is authenticated and shows live parent and per-source child stock locations without PreForm activity', async t => {
+  const f = fixture(t, { componentSheetRows: [
+    ['ROOT', { title: 'Adapter assembly', type: 'Adapter', location: 'A-1-1', secondaryLocation: 'B-2-2' }],
+    ['SHIM', { title: 'Small shim', type: 'SLS', location: 'C-3-3', secondaryLocation: 'D-4-4' }],
+    ['PIN', { title: 'Pin', type: 'SLS', location: 'E-5-5' }],
+  ] });
+  addComponentCard(f, { rootSku: 'ROOT' });
+  addComponentCard(f, { id: 3, rootSku: 'ROOT', quantity: 1, childItems: [
+    { sku: 'SHIM', parentSku: 'ADAPTER', quantity: 2 }, { sku: 'PIN', parentSku: 'ADAPTER', quantity: 1 },
+  ] });
+  addComponentCard(f, { id: 4, stageKey: 'printing' });
+  addComponentCard(f, { id: 5, sourceType: 'custom', customFileName: 'manual.step' });
+  f.service.getPreformBuildPreflight = () => assert.fail('Component review must precede file checks');
+  const endpoint = '/api/print-queue/preform-components';
+  assert.equal((await f.call('POST', endpoint, { auth: null })).status, 401);
+  const response = await f.call('POST', endpoint, { body: { operation: 'prepare' } });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers['Cache-Control'], 'private, no-store');
+  const review = response.data.componentReview;
+  assert.match(review.fingerprint, /^[a-f0-9]{64}$/);
+  assert.equal(review.componentCount, 4);
+  assert.equal(review.componentQuantity, 9);
+  assert.equal(review.groups.length, 1);
+  const group = review.groups[0];
+  assert.equal(group.sku, 'ROOT');
+  assert.equal(group.title, 'Adapter assembly');
+  assert.equal(group.quantity, 3);
+  assert.deepEqual(group.queueItemIds, [2, 3]);
+  assert.equal(group.primaryLocation, 'A-1-1');
+  assert.equal(group.secondaryLocation, 'B-2-2');
+  assert.equal(group.isOverstock, true);
+  const shims = group.parts.filter(part => part.sku === 'SHIM');
+  assert.deepEqual(shims.map(part => [part.queueItemId, part.quantity]), [[2, 4], [3, 2]]);
+  assert.equal(new Set(group.parts.map(part => part.key)).size, 4, 'identical SKUs remain selectable by source card');
+  assert.equal(shims[0].primaryLocation, 'C-3-3');
+  assert.equal(shims[0].secondaryLocation, 'D-4-4');
+  assert.equal(shims[0].isOverstock, true);
+  assert.deepEqual(f.componentSheetReads, [{ shop }]);
+  assert.equal(f.sheetReads.length, 0, 'component locations use the tenant merged sheet');
+  assert.equal(f.orientationLookups.length, 0);
+  assert.equal(f.updates.length, 0);
+  assert.equal(f.store.getCurrentPreformTask({ shop }), null);
+});
+
+test('fill-queue component review is scoped to selected unreserved cards and current project revision', async t => {
+  const f = fixture(t);
+  addComponentCard(f);
+  addComponentCard(f, { id: 3, sku: 'OTHER' });
+  const endpoint = '/api/print-queue/preform-components';
+  const body = { operation: 'fill_queue', projectId: f.project().id, revision: 1, queueItemIds: [1, 2] };
+  const reviewed = await f.call('POST', endpoint, { body });
+  assert.equal(reviewed.status, 200);
+  assert.deepEqual(reviewed.data.componentReview.groups.map(group => group.queueItemIds), [[2]],
+    'the existing reserved card and unrelated incoming card are omitted');
+  assert.equal((await f.call('POST', endpoint, { body: { ...body, revision: 0 } })).status, 409);
+  assert.equal((await f.call('POST', endpoint, { auth: { shop: 'another-shop', userId: 'other' }, body })).status, 404);
+  assert.equal((await f.call('POST', endpoint, { body: { operation: 'repack' } })).status, 400);
+  assert.equal(f.updates.length, 0);
+  assert.equal(f.orientationLookups.length, 0);
+});
+
+for (const operation of ['prepare', 'fill_queue']) {
+  test(`${operation} file preflight rejects absent and stale component decisions before file or orientation checks`, async t => {
+    const f = fixture(t);
+    addComponentCard(f);
+    f.service.getPreformBuildPreflight = () => assert.fail('Rejected component review must not look up files');
+    const body = { operation, projectId: f.project().id, revision: 1, queueItemIds: [2] };
+    const missing = await f.call('POST', '/api/print-queue/preform-preflight', { body });
+    assert.equal(missing.status, 409);
+    assert.equal(missing.data.code, 'PREFORM_COMPONENT_SELECTION_REQUIRED');
+    const reviewed = await f.call('POST', '/api/print-queue/preform-components', { body });
+    const review = reviewed.data.componentReview;
+    const componentSelection = { fingerprint: review.fingerprint,
+      selectedKeys: review.groups.flatMap(group => group.parts.map(part => part.key)) };
+    f.db.prepare('UPDATE print_queue_items SET quantity=3 WHERE id=2').run();
+    const stale = await f.call('POST', '/api/print-queue/preform-preflight', { body: { ...body, componentSelection } });
+    assert.equal(stale.status, 409);
+    assert.equal(stale.data.code, 'PREFORM_COMPONENT_SELECTION_STALE');
+    assert.equal(f.orientationLookups.length, 0);
+    assert.equal(f.flags.length, 0);
+    assert.equal(f.updates.length, 0);
+    assert.equal(f.store.getCurrentPreformTask({ shop }), null);
+  });
+}
+
+test('fill-queue action cannot bypass component review by directly requesting an asynchronous build', async t => {
+  const f = fixture(t);
+  addComponentCard(f);
+  f.service.getPreformBuildPreflight = () => assert.fail('Selection must be checked before file preflight');
+  const body = { operation: 'fill_queue', queueItemIds: [2], async: true };
+  const result = await f.call('POST', '/api/preform-projects/:id/actions', { body });
+  assert.equal(result.status, 409);
+  assert.equal(result.data.code, 'PREFORM_COMPONENT_SELECTION_REQUIRED');
+  const response = await f.call('POST', '/api/print-queue/preform-components', {
+    body: { ...body, projectId: f.project().id },
+  });
+  const review = response.data.componentReview;
+  const componentSelection = { fingerprint: review.fingerprint, selectedKeys: [] };
+  f.db.prepare('UPDATE print_queue_items SET quantity=3 WHERE id=2').run();
+  const stale = await f.call('POST', '/api/preform-projects/:id/actions', { body: { ...body, componentSelection } });
+  assert.equal(stale.status, 409);
+  assert.equal(stale.data.code, 'PREFORM_COMPONENT_SELECTION_STALE');
+  assert.equal(f.orientationLookups.length, 0);
+  assert.equal(f.updates.length, 0);
+  assert.equal(f.store.getCurrentPreformTask({ shop }), null);
+  assert.equal(f.project().revision, 1);
+});
+
+test('fill-queue carries selected components through file preflight and durable background execution', async t => {
+  const f = fixture(t);
+  addComponentCard(f);
+  const body = { operation: 'fill_queue', projectId: f.project().id, revision: 1, queueItemIds: [2], async: true };
+  const response = await f.call('POST', '/api/print-queue/preform-components', { body });
+  const review = response.data.componentReview;
+  const componentSelection = { fingerprint: review.fingerprint,
+    selectedKeys: review.groups.flatMap(group => group.parts.filter(part => part.sku === 'SHIM').map(part => part.key)) };
+  const fileChecks = [];
+  f.service.getPreformBuildPreflight = async args => {
+    fileChecks.push(clone(args));
+    const skus = f.service.getPrintQueueOrientationKeys(args.items);
+    return require('../preformFilePreflight').createPreformFileCheck({ scope: args.scope, entries: skus.map(sku => ({
+      sku, quantity: 1, sourceType: 'catalog', status: sku === 'PIN' ? 'orientation_required' : 'ready',
+      driveFile: { id: `file-${sku}`, name: `${sku}.stl`, modifiedTime: 'v1' },
+    })) });
+  };
+  const checked = await f.call('POST', '/api/print-queue/preform-preflight', { body: { ...body, componentSelection } });
+  assert.equal(checked.status, 200);
+  assert.deepEqual(checked.data.preflight.orientationRequired, []);
+  assert.deepEqual(checked.data.preflight.entries.map(part => part.sku).sort(), ['ADAPTER', 'SHIM']);
+  const accepted = await f.call('POST', '/api/preform-projects/:id/actions', { body: { ...body, componentSelection } });
+  assert.equal(accepted.status, 202);
+  await f.taskRunner.waitForIdle();
+  const completed = f.store.getPreformTask({ shop, id: accepted.data.task.id, includeInput: true });
+  assert.equal(completed.status, 'succeeded');
+  assert.deepEqual(completed.input.componentSelection, componentSelection);
+  assert.equal(f.updates.length, 1);
+  const item = f.updates[0].queueItems[0];
+  assert.equal(item.quantity, 2);
+  assert.deepEqual(item.childItems.map(part => [part.sku, part.quantity, part.preformBuildExcluded]),
+    [['SHIM', 4, false], ['PIN', 2, true]]);
+  assert.ok(fileChecks.every(check => check.items[0].childItems[1].preformBuildExcluded === true));
+  assert.ok(f.orientationLookups.every(skus => !skus.includes('PIN')));
+  assert.equal(f.flags.length, 0);
+  assert.deepEqual(JSON.parse(f.db.prepare('SELECT childItemsJson FROM print_queue_items WHERE id=2').get().childItemsJson),
+    [{ sku: 'SHIM', parentSku: 'ADAPTER', quantity: 4 }, { sku: 'PIN', parentSku: 'ADAPTER', quantity: 2 }],
+    'selection is a build decision and does not edit the queued part requirements');
 });

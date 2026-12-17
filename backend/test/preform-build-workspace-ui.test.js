@@ -12,22 +12,25 @@ const project = id => ({ id, revision: 2, createdAt: '2026-12-14T12:00:00Z',
     readiness: { eligible: true, heightRatio: .95, density: .3 } }],
 });
 
-function fixture() {
-  const elements = new Map(), stored = new Map(), calls = [];
+function fixture({ stored = new Map() } = {}) {
+  const elements = new Map(), calls = [];
   const element = id => {
     if (!elements.has(id)) {
       const listeners = new Map();
       elements.set(id, { hidden: false, disabled: false, textContent: '', innerHTML: '', value: '', dataset: {}, style: {},
         classList: { toggle() {} }, addEventListener(type, listener) { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type).add(listener); },
         removeEventListener(type, listener) { listeners.get(type)?.delete(listener); },
-        emit(type) { for (const listener of [...listeners.get(type) || []]) listener({ preventDefault() {} }); },
+        emit(type, event = {}) { for (const listener of [...listeners.get(type) || []]) listener({ preventDefault() {}, ...event }); },
+        showModal() { this.open = true; }, close() { this.open = false; },
         setAttribute() {}, getAttribute() { return null; } });
     }
     return elements.get(id);
   };
   const state = { projects: [], requirements: [], postData: { success: true, project: project('new-project') }, postError: null,
     watched: [], monitorOptions: null, clears: 0, recoveries: {},
-    preflight: { fingerprint: 'checked-files', missingFiles: [], orientationRequired: [] }, confirm: false, confirmations: [] };
+    preflight: { fingerprint: 'checked-files', missingFiles: [], orientationRequired: [] },
+    componentReview: { fingerprint: 'checked-components', groups: [], componentCount: 0, componentQuantity: 0 },
+    componentError: null, incoming: [], confirm: false, confirmations: [] };
   const location = { origin: 'http://workspace.fixture', href: 'http://workspace.fixture/print_build.html', search: '' };
   const context = vm.createContext({ console, URL, URLSearchParams, Map, Set,
     document: { body: { dataset: {} }, hidden: false, getElementById: element, querySelectorAll: () => [], addEventListener() {} },
@@ -42,7 +45,9 @@ function fixture() {
       calls.push({ url, options });
       let data;
       let ok = true;
-      if (url.endsWith('/preform-preflight')) data = { success: true, preflight: state.preflight };
+      if (url.endsWith('/preform-components')) { ok = !state.componentError; data = state.componentError
+        ? { success: false, ...state.componentError } : { success: true, componentReview: state.componentReview }; }
+      else if (url.endsWith('/preform-preflight')) data = { success: true, preflight: state.preflight };
       else if (url.endsWith('/orientation-requests/clear-unused')) {
         state.clears += 1; data = { success: true, removedCount: 1, requirements: state.requirements };
       } else if (url.endsWith('/orientation-requests')) data = { success: true, requirements: state.requirements };
@@ -51,6 +56,7 @@ function fixture() {
       else if (url.includes('/recovery')) data = { success: true, revision: 2,
         recovery: state.recoveries[url.split('/')[3]] || { entries: [] } };
       else if (url.startsWith('/api/preform-projects/')) data = { success: true, project: project(url.split('/').at(-1)) };
+      else if (url.startsWith('/api/print-queue?')) data = { success: true, items: state.incoming };
       else data = { success: true, items: [] };
       return { ok, json: async () => clone(data) };
     },
@@ -60,6 +66,163 @@ function fixture() {
   return { state, calls, stored, element, run, context, location };
 }
 
+const componentKey = (id = 9, child = 0, sku = 'SHIM') => JSON.stringify([id, child, sku]);
+const componentReview = (fingerprint = 'chosen-snapshot') => ({ fingerprint, componentCount: 2, componentQuantity: 7,
+  groups: [{ sku: 'PARENT<&', title: 'Parent adapter', quantity: 2, queueItemIds: [9, 10],
+    primaryLocation: 'A-01-A', secondaryLocation: 'O-02-B', isOverstock: true, hasSecondaryLocation: true,
+    parts: [{ key: componentKey(), sku: 'SHIM', title: 'Small shim', quantity: 3,
+      primaryLocation: 'B-02-C', secondaryLocation: 'S-03-D', isOverstock: true, hasSecondaryLocation: true },
+    { key: componentKey(10), sku: 'SHIM', title: 'Same SKU, separate queue request', quantity: 4,
+      primaryLocation: 'C-03-D', secondaryLocation: 'SPARE<&', isOverstock: false, hasSecondaryLocation: true }] }] });
+const nextTurn = () => new Promise(resolve => setImmediate(resolve));
+const chooseComponent = (f, key, checked = true) => f.element('buildComponentsGroups').emit('change', {
+  target: { dataset: { buildComponentKey: key }, checked },
+});
+
+test('sub-part choices precede all file checks and show grouped parent and child stock locations', async () => {
+  const f = fixture(); f.state.componentReview = componentReview();
+  const pending = f.run('prepareSlsBuilds()'); await nextTurn();
+  assert.equal(f.element('buildComponentsDialog').open, true); assert.equal(f.run('buildBusy'), true);
+  assert.deepEqual(f.calls.filter(call => call.options.method === 'POST').map(call => call.url), ['/api/print-queue/preform-components']);
+  assert.deepEqual(JSON.parse(f.calls[0].options.body), { operation: 'prepare' });
+  const html = f.element('buildComponentsGroups').innerHTML;
+  assert.match(html, /<fieldset[^>]*>[\s\S]*<legend><strong>PARENT&lt;&amp;<\/strong><span> × 2/);
+  assert.match(html, /Main: A-01-A · Overstock: O-02-B/);
+  assert.match(html, /Main: B-02-C · Overstock: S-03-D/);
+  assert.match(html, /Main: C-03-D · Secondary: SPARE&lt;&amp;/);
+  assert.equal((html.match(/data-build-component-key=/g) || []).length, 2, 'only source children get checkboxes');
+  assert.doesNotMatch(html, /\bchecked\b/); assert.equal(f.element('buildComponentsChanged').hidden, true);
+  assert.equal(f.element('buildComponentsContinue').textContent, 'Continue with top-level files only');
+  chooseComponent(f, componentKey());
+  assert.match(f.element('buildComponentsSummary').textContent, /1 of 2.*3 parts/);
+  f.element('buildComponentsContinue').emit('click'); await pending;
+  const selection = { fingerprint: 'chosen-snapshot', selectedKeys: [componentKey()] };
+  for (const endpoint of ['/preform-preflight', '/preform-build']) {
+    assert.deepEqual(JSON.parse(f.calls.find(call => call.url.endsWith(endpoint)).options.body).componentSelection, selection);
+  }
+  assert.equal(f.element('buildComponentsDialog').open, false);
+  assert.equal(f.stored.has('slsBuilds.componentSelection.prepare.v1'), false, 'successful build clears its draft');
+});
+
+test('cancelling sub-parts or continuing with none never silently selects children', async () => {
+  for (const cancel of [true, false]) {
+    const f = fixture(); f.state.componentReview = componentReview();
+    f.run(`savedProject = ${JSON.stringify(project('old-project'))}; activeBuildKey = 'old-project-scene';`);
+    const pending = f.run('prepareSlsBuilds()'); await nextTurn();
+    if (cancel) f.element('buildComponentsDialog').emit('cancel');
+    else f.element('buildComponentsContinue').emit('click');
+    await pending;
+    if (cancel) {
+      assert.equal(f.calls.some(call => call.url.endsWith('/preform-preflight') || call.url.endsWith('/preform-build')), false);
+      assert.equal(f.run('savedProject.id'), 'old-project');
+      assert.match(f.element('buildStatus').textContent, /cancelled.*No file checks or PreForm/);
+    } else assert.deepEqual(JSON.parse(f.calls.find(call => call.url.endsWith('/preform-build')).options.body).componentSelection.selectedKeys, []);
+    assert.equal(f.run('buildBusy'), false);
+  }
+});
+
+test('orientation round trips restore checked sub-parts only for the identical fresh review snapshot', async () => {
+  const first = fixture(); first.state.componentReview = componentReview();
+  first.state.preflight.orientationRequired = [{ sku: 'SHIM' }];
+  const pending = first.run('prepareSlsBuilds()'); await nextTurn();
+  chooseComponent(first, componentKey(10)); first.element('buildComponentsContinue').emit('click'); await pending;
+  assert.match(first.location.href, /print_config\.html.*walkthrough=urgent/);
+  assert.equal(first.calls.some(call => call.url.endsWith('/preform-build')), false);
+  for (const changed of [false, true]) {
+    const restored = fixture({ stored: new Map(first.stored) });
+    restored.state.componentReview = componentReview(changed ? 'changed-quantity-or-location' : 'chosen-snapshot');
+    const retry = restored.run('prepareSlsBuilds()'); await nextTurn();
+    const html = restored.element('buildComponentsGroups').innerHTML;
+    assert.equal((html.match(/\bchecked\b/g) || []).length, changed ? 0 : 1);
+    assert.equal(restored.element('buildComponentsChanged').hidden, !changed);
+    restored.element('buildComponentsContinue').emit('click'); await retry;
+    assert.deepEqual(JSON.parse(restored.calls.find(call => call.url.endsWith('/preform-build')).options.body).componentSelection,
+      { fingerprint: changed ? 'changed-quantity-or-location' : 'chosen-snapshot', selectedKeys: changed ? [] : [componentKey(10)] });
+  }
+});
+
+test('incoming top-ups review only the selected jobs and keep their selection through orientation and refresh', async () => {
+  const first = fixture(); first.state.componentReview = componentReview();
+  first.state.preflight.orientationRequired = [{ sku: 'SHIM' }];
+  first.run(`savedProject = ${JSON.stringify(project('top-up'))}; activeBuildKey = 'top-up-scene';`);
+  const pending = first.run('actOnBuild("fill_queue", {queueItemIds:[9]})'); await nextTurn();
+  const scope = { operation: 'fill_queue', projectId: 'top-up', revision: 2, sceneKey: 'top-up-scene', queueItemIds: [9] };
+  assert.deepEqual(JSON.parse(first.calls[0].options.body), scope);
+  chooseComponent(first, componentKey()); first.element('buildComponentsContinue').emit('click'); await pending;
+  assert.equal(first.calls.some(call => call.url.endsWith('/actions')), false);
+  const restored = fixture({ stored: first.stored }); restored.state.componentReview = componentReview();
+  restored.state.incoming = [9, 10].map(id => ({ id, sku: 'PARENT', stageKey: 'needs_printed', quantity: 2, childItems: [] }));
+  restored.run(`savedProject = ${JSON.stringify(project('top-up'))}; activeBuildKey = 'top-up-scene';`);
+  await restored.run('fetchIncomingJobs()');
+  assert.deepEqual(JSON.parse(restored.run('JSON.stringify([...selectedIncoming])')), [9], 'does not replace the reviewed subset with all incoming jobs');
+  const retry = restored.run('actOnBuild("fill_queue", {queueItemIds:[...selectedIncoming]})'); await nextTurn();
+  assert.match(restored.element('buildComponentsGroups').innerHTML, /\bchecked\b/);
+  restored.element('buildComponentsContinue').emit('click'); await retry;
+  const selection = { fingerprint: 'chosen-snapshot', selectedKeys: [componentKey()] };
+  assert.deepEqual(JSON.parse(restored.calls.find(call => call.url.endsWith('/preform-preflight')).options.body), { ...scope, componentSelection: selection });
+  assert.deepEqual(JSON.parse(restored.calls.find(call => call.url.endsWith('/actions')).options.body).componentSelection, selection);
+  assert.equal(restored.stored.has('slsBuilds.componentSelection.fill_queue.v1'), false);
+});
+
+test('draft choices cannot cross project scopes even when source keys and fingerprints happen to match', async () => {
+  const f = fixture(); f.state.componentReview = componentReview();
+  const draft = { scope: { operation: 'fill_queue', projectId: 'another', revision: 2, sceneKey: 'another-scene', queueItemIds: [9] },
+    fingerprint: 'chosen-snapshot', selectedKeys: [componentKey()] };
+  f.stored.set('slsBuilds.componentSelection.fill_queue.v1', JSON.stringify(draft));
+  f.run(`savedProject = ${JSON.stringify(project('chosen'))}; activeBuildKey = 'chosen-scene';`);
+  const pending = f.run('actOnBuild("fill_queue", {queueItemIds:[9]})'); await nextTurn();
+  assert.doesNotMatch(f.element('buildComponentsGroups').innerHTML, /\bchecked\b/);
+  f.element('buildComponentsDialog').emit('cancel'); await pending;
+});
+
+test('an accepted async preparation keeps its choices through refresh and consumes its result without another review or build request', async () => {
+  const f = fixture(); f.state.componentReview = componentReview();
+  f.state.postData = { success: true, task: { id: 'chosen-task', operation: 'prepare', status: 'queued' } };
+  f.run('initializeBuildTasks()');
+  const pending = f.run('prepareSlsBuilds()'); await nextTurn();
+  chooseComponent(f, componentKey()); f.element('buildComponentsContinue').emit('click'); await pending;
+  assert.equal(f.stored.get('slsBuilds.prepareTask'), 'chosen-task');
+  assert.equal(f.stored.has('slsBuilds.componentSelection.prepare.v1'), true, 'late orientation failures can still restore the draft');
+  const restored = fixture({ stored: f.stored }); restored.run('initializeBuildTasks()');
+  await restored.state.monitorOptions.onFinished({ id: 'chosen-task', operation: 'prepare', status: 'succeeded',
+    result: { success: true, project: project('async-result') } });
+  assert.equal(restored.run('savedProject.id'), 'async-result');
+  assert.equal(restored.calls.some(call => call.options.method === 'POST'), false, 'refresh only reads the saved result');
+  assert.equal(restored.stored.has('slsBuilds.componentSelection.prepare.v1'), false);
+});
+
+test('component errors and unsupported dialogs stop safely before file or build work', async () => {
+  for (const failure of ['unavailable', 'required', 'incomplete']) {
+    const f = fixture(); f.state.componentReview = componentReview();
+    if (failure === 'unavailable') f.element('buildComponentsDialog').showModal = undefined;
+    if (failure === 'required') f.state.componentError = { code: 'PREFORM_COMPONENT_SELECTION_REQUIRED', error: 'Review the choices first.' };
+    if (failure === 'incomplete') f.state.componentReview = {};
+    await f.run('prepareSlsBuilds()');
+    assert.equal(f.calls.some(call => call.url.endsWith('/preform-preflight') || call.url.endsWith('/preform-build')), false);
+    assert.equal(f.element('buildStatus').dataset.type, failure === 'required' ? 'warning' : 'error');
+    assert.equal(f.run('buildBusy'), false);
+  }
+});
+
+test('stale component consent is a recoverable warning and does not mark an existing layout failed', async () => {
+  const f = fixture(); f.run(`savedProject = ${JSON.stringify(project('keep'))}; activeBuildKey = 'keep-scene';`);
+  f.state.postError = { code: 'PREFORM_COMPONENT_SELECTION_STALE', error: 'Queued parts changed.' };
+  await f.run('actOnBuild("fill_queue", {queueItemIds:[9]})');
+  assert.equal(f.element('buildStatus').dataset.type, 'warning');
+  assert.match(f.element('buildStatus').textContent, /Review the sub-part choices again.*No PreForm work/);
+  assert.equal(f.run('savedProject.reviewStatus.level'), 'ok');
+});
+
+test('sub-part dialog uses native keyboard cancellation and labelled scrollable groups with touch-sized rows', () => {
+  const html = fs.readFileSync(path.join(__dirname, '../../frontend/public/print_build.html'), 'utf8');
+  const css = fs.readFileSync(path.join(__dirname, '../../frontend/public/css/style.css'), 'utf8');
+  assert.match(html, /<dialog id="buildComponentsDialog"[^>]*aria-labelledby="buildComponentsTitle"[^>]*aria-describedby="buildComponentsDescription"/);
+  assert.match(html, /id="buildComponentsCancel"[^>]*autofocus/);
+  assert.match(html, /id="buildComponentsSummary"[^>]*role="status"[^>]*aria-live="polite"/);
+  assert.match(css, /\.build-component-groups\s*\{[^}]*overflow-y:\s*auto/);
+  assert.match(css, /\.build-component-row\s*\{[^}]*min-height:\s*44px/);
+});
+
 test('SLS workspace can prepare its first build without a saved project or the print queue page', async () => {
   const f = fixture();
   await f.run('loadSavedBuild()');
@@ -68,7 +231,7 @@ test('SLS workspace can prepare its first build without a saved project or the p
   await f.run('prepareSlsBuilds()');
   const post = f.calls.find(call => call.url === '/api/print-queue/preform-build');
   assert.equal(post.url, '/api/print-queue/preform-build');
-  assert.deepEqual(JSON.parse(post.options.body), { queueKey: 'sls', preflight: { fingerprint: 'checked-files' } });
+  assert.deepEqual(JSON.parse(post.options.body), { queueKey: 'sls', componentSelection: { fingerprint: 'checked-components', selectedKeys: [] }, preflight: { fingerprint: 'checked-files' } });
   assert.equal(f.run('savedProject.id'), 'new-project');
   assert.equal(f.element('buildWorkspace').hidden, false);
   assert.equal(f.element('buildStatus').dataset.type, 'success');
@@ -131,7 +294,7 @@ test('preparation started in this workspace reconnects and opens its new project
   f.run(`savedProject = ${JSON.stringify(project('old-project'))}; activeBuildKey = 'old-project-scene'; stockCart = [{sku:'OLD',quantity:5}]; initializeBuildTasks();`);
   f.state.postData = { success: true, task: { id: 'prepare-task', operation: 'prepare', status: 'queued' } };
   await f.run('prepareSlsBuilds()');
-  assert.deepEqual(JSON.parse(f.calls.find(call => call.url === '/api/print-queue/preform-build').options.body), { queueKey: 'sls', preflight: { fingerprint: 'checked-files' }, async: true });
+  assert.deepEqual(JSON.parse(f.calls.find(call => call.url === '/api/print-queue/preform-build').options.body), { queueKey: 'sls', componentSelection: { fingerprint: 'checked-components', selectedKeys: [] }, preflight: { fingerprint: 'checked-files' }, async: true });
   assert.equal(f.state.watched[0].id, 'prepare-task');
   assert.equal(f.stored.get('slsBuilds.prepareTask'), 'prepare-task');
   // Reconstruct the in-memory marker as a refresh would; session storage owns
@@ -200,7 +363,7 @@ test('file preflight is completed before creating any preparation task', async (
   const check = f.calls.findIndex(call => call.url.endsWith('/preform-preflight'));
   const action = f.calls.findIndex(call => call.url.endsWith('/preform-build'));
   assert.ok(check >= 0 && check < action);
-  assert.deepEqual(JSON.parse(f.calls[check].options.body), { operation: 'prepare' });
+  assert.deepEqual(JSON.parse(f.calls[check].options.body), { operation: 'prepare', componentSelection: { fingerprint: 'checked-components', selectedKeys: [] } });
   assert.equal(f.state.confirmations.length, 0);
 });
 
@@ -263,7 +426,8 @@ test('overstock and incoming queued top-ups check the exact selected project and
     await f.run(`actOnBuild(${JSON.stringify(operation)}, { parts: [{sku:'EXTRA',quantity:2}], queueItemIds:[9] })`);
     const check = f.calls.find(call => call.url.endsWith('/preform-preflight'));
     assert.deepEqual(JSON.parse(check.options.body), { operation, projectId: 'top-up', revision: 2,
-      sceneKey: 'top-up-scene', parts: [{ sku: 'EXTRA', quantity: 2 }], queueItemIds: [9] });
+      sceneKey: 'top-up-scene', parts: [{ sku: 'EXTRA', quantity: 2 }], queueItemIds: [9],
+      ...(operation === 'fill_queue' ? { componentSelection: { fingerprint: 'checked-components', selectedKeys: [] } } : {}) });
     assert.deepEqual(JSON.parse(f.calls.find(call => call.url.endsWith('/actions')).options.body).preflight,
       { fingerprint: 'checked-files' });
   }

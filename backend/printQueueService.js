@@ -347,7 +347,8 @@ function canCageSheetRow(row) {
 }
 
 function isPreformQueueItemEligible(item) {
-  return !isManualCadQueueItem(item) && (!item?.isRework || (item.childItems || []).some((child) => !child.isRework));
+  return !isManualCadQueueItem(item) && (!item?.isRework
+    || (item.childItems || []).some((child) => !child.isRework && child.preformBuildExcluded !== true));
 }
 
 function isManualCadQueueItem(item) {

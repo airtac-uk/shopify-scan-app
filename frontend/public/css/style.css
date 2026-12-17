@@ -13068,6 +13068,20 @@ html.theme-light .print-file-drop-hint { color: #38526b; }
 .build-preflight-dialog__actions button { width: auto; min-height: 44px; padding: 10px 14px; border-radius: 7px; font-size: 14px; }
 .build-preflight-dialog__actions button:first-child { background: #324257; }
 html.theme-light .build-preflight-dialog { background: #fff; color: #172c41; }
+.build-components-dialog { width: min(800px, calc(100vw - 32px)); border-color: #4477a9; }
+.build-component-groups { display: grid; gap: 14px; max-height: 50vh; overflow-y: auto; padding-right: 4px; }
+.build-component-group { min-width: 0; margin: 0; padding: 10px 12px; border: 1px solid #3a4c62; border-radius: 8px; }
+.build-component-group legend { max-width: 100%; padding: 0 6px; overflow-wrap: anywhere; }
+.build-component-group__title, .build-component-locations { margin: 3px 0 8px; font-size: 13px; overflow-wrap: anywhere; }
+.build-component-row { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; align-items: center; gap: 9px; min-height: 44px; padding: 8px 0; cursor: pointer; }
+.build-component-row + .build-component-row { border-top: 1px solid #3a4c62; }
+.build-component-row input { width: 18px; height: 18px; margin: 0; accent-color: #2a7dff; }
+.build-component-row strong, .build-component-row small { display: block; overflow-wrap: anywhere; }
+.build-component-row small { margin-top: 4px; line-height: 1.4; }
+.build-component-row__quantity { white-space: nowrap; font-weight: 700; }
+.build-components-summary { margin-bottom: 0; font-size: 14px; }
+.build-components-changed { color: #f0bc76; }
+html.theme-light .build-components-changed { color: #78501b; }
 .print-build-selectors label { display: grid; gap: 5px; min-width: 240px; }
 .print-build-selectors select { width: 100%; padding: 9px; border-radius: 6px; }
 .print-build-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin: 16px 0; }
