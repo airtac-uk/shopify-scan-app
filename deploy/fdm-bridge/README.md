@@ -17,6 +17,7 @@ flowchart LR
 
 1. Open `/fdm_printers.html` in the app. Create a local bridge and save its one-time token privately. Register each printer's public ID, model, bridge ID, nozzle size and material. Use 0.4 mm and PLA Basic for the workshop defaults. The cloud never needs a printer IP, serial or LAN access code.
 2. On one **idle** printer, enable **LAN Only → Developer Mode** on its touchscreen. USB printing remains available. LAN-only mode disables Bambu Handy/cloud access. Do not change mode during a print.
+   This controller uses direct MQTT/FTPS rather than Bambu Connect. On firmware with authorization controls, standard LAN mode does not provide the direct command access required to start prints; use LAN Only with Developer Mode. Receiving status alone does not establish print-control access. See [Bambu's integration guidance](https://blog.bambulab.com/updates-and-third-party-integration-with-bambu-connect/).
 3. Install Node 20.18 or later and Python 3 on the Mac. Run `npm ci --ignore-scripts` in this directory.
 4. Run `node setup.js --config /absolute/private/path/config.json`. The wizard checks the app bridge, discovers or accepts a printer address, verifies its certificate identity, and asks you to trust its fingerprint. It can use Bambu Studio's saved access code for that exact serial. Credentials are never printed or uploaded.
 5. Configure the fitted nozzle and saved printer profiles. Load and identify the actual filament on the printer. The app uses fresh reported spool information; H2D recipes retain explicit physical extruder assignments.

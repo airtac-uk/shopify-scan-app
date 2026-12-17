@@ -7,6 +7,24 @@
 .fdm-printers-status[data-type="success"] { color: #7ee2b8; }
 .fdm-printer-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; margin: 18px 0; }
 .fdm-printer-card { display: flex; flex-direction: column; min-width: 0; padding: 22px; background: #161b22; border: 1px solid #35475a; border-radius: 12px; }
+.fdm-printer-grid > .fdm-printer-card.fdm-printer-card--compact { grid-column: 1 / -1; padding: 0; overflow: hidden; }
+.fdm-printer-panel { min-width: 0; }
+.fdm-printer-panel__summary { display: flex; align-items: center; gap: 14px; min-height: 48px; padding: 12px 18px; cursor: pointer; list-style: none; }
+.fdm-printer-panel__summary::-webkit-details-marker { display: none; }
+.fdm-printer-panel__summary::marker { content: ''; }
+.fdm-printer-panel__summary:focus-visible { outline: 3px solid #78aeff; outline-offset: -3px; border-radius: 11px; }
+.fdm-printer-panel__identity { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.fdm-printer-panel__identity strong { font-size: 17px; }
+.fdm-printer-panel__identity small { display: block; margin-top: 4px; color: #a7b6c6; font-size: 12px; }
+.fdm-printer-panel__status { padding: 5px 8px; border-radius: 5px; background: #303944; color: #d4dae2; font-size: 12px; font-weight: 700; }
+.fdm-printer-panel__state { color: #a7b6c6; font-size: 12px; text-transform: capitalize; }
+.fdm-printer-panel__hint { display: inline-flex; align-items: center; gap: 9px; color: #b7c5d3; font-size: 12px; }
+.fdm-printer-panel__hint::after { content: '›'; font-size: 22px; line-height: 1; }
+.fdm-printer-panel[open] .fdm-printer-panel__hint::after { transform: rotate(90deg); }
+.fdm-printer-panel__body { padding: 20px; border-top: 1px solid #465362; }
+html.theme-light .fdm-printer-panel__identity small, html.theme-light .fdm-printer-panel__state, html.theme-light .fdm-printer-panel__hint { color: #536070; }
+html.theme-light .fdm-printer-panel__status { background: #e8ecf0; color: #46596d; }
+@media (max-width: 650px) { .fdm-printer-panel__summary { flex-wrap: wrap; gap: 8px 12px; } .fdm-printer-panel__identity { flex-basis: 100%; } .fdm-printer-panel__hint { margin-left: auto; } .fdm-printer-panel__body { padding: 16px; } }
 .fdm-printer-card h2, .fdm-recipes-panel h2 { margin: 0; color: inherit; }
 .fdm-printer-card h2 { font-size: 25px; overflow-wrap: anywhere; }
 .fdm-printer-model { margin: 7px 0 0; color: #a7b6c6; overflow-wrap: anywhere; }

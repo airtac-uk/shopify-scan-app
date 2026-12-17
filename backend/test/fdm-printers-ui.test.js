@@ -198,6 +198,66 @@ test('busy, offline, unknown, stale and unconfigured printer states cannot dispa
   }
 });
 
+test('unavailable printers follow controllable printers as compact native disclosure rows', async () => {
+  const available = { state: 'idle', observedAt: timestamp, lanConnected: true, developerModeConfirmed: true,
+    printingEnabled: true, dispatchEnabled: true, controllerAvailable: true };
+  const rows = [
+    printer({ id: 'off-a', name: 'Off A', enabled: false, activeRun: null, status: { ...available, developerModeConfirmed: false, dispatchEnabled: false } }),
+    printer({ id: 'ready-b', name: 'Ready B', activeRun: null, status: available }),
+    printer({ id: 'busy-c', name: 'Busy C', activeRun: null, status: { ...available, state: 'printing' } }),
+    printer({ id: 'off-d', name: 'Off D', enabled: false, activeRun: null, status: available }),
+  ];
+  const f = fixture({ mode: 'summary', printers: rows }); await f.refresh();
+  const html = f.element('fdmPrinterCards').innerHTML;
+  assert.deepEqual([...html.matchAll(/data-fdm-printer="([^"]+)"/g)].map(match => match[1]), ['ready-b', 'busy-c', 'off-a', 'off-d']);
+  assert.deepEqual(f.run('fdmPrinterUi.printers.map(printer => printer.id)').join(','), 'off-a,ready-b,busy-c,off-d', 'display sorting leaves queue data unchanged');
+  assert.match(html, /<details[^>]*data-fdm-printer-panel="off-a"><summary/);
+  assert.match(html, /<details[^>]*data-fdm-printer-panel="off-d"><summary/);
+  assert.doesNotMatch(html, /data-fdm-printer-panel="(?:ready-b|busy-c)"/);
+  assert.doesNotMatch(html, /data-fdm-printer-panel="off-a"[^>]* open/);
+  assert.match(html, /fdm-printer-panel__identity"><strong>Off A<\/strong>/);
+  assert.match(html, /Disabled in this queue/);
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+});
+
+test('operator expansion and collapse of an unavailable printer survives status polling', async () => {
+  const f = fixture({ printers: [printer({ enabled: false, activeRun: null })] }); await f.refresh();
+  f.run('fdmRememberPrinterPanel({ target: { tagName: "DETAILS", dataset: { fdmPrinterPanel: "test-h2s" }, open: true } })');
+  await f.refresh(); await f.refresh();
+  assert.match(f.element('fdmPrinterCards').innerHTML, /<details[^>]*data-fdm-printer-panel="test-h2s" open><summary/);
+  assert.match(f.element('fdmPrinterCards').innerHTML, /Printer settings|Current job/);
+  f.run('fdmRememberPrinterPanel({ target: { tagName: "DETAILS", dataset: { fdmPrinterPanel: "test-h2s" }, open: false } })');
+  await f.refresh();
+  assert.match(f.element('fdmPrinterCards').innerHTML, /<details[^>]*data-fdm-printer-panel="test-h2s"><summary/);
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+});
+
+test('unavailable printers with app jobs, failures or unresolved requests stay fully visible', async () => {
+  for (const state of ['queued', 'preparing', 'sent', 'running', 'paused', 'unknown', 'finished', 'failed', 'awaiting_start']) {
+    const f = fixture({ printers: [printer({ enabled: false, activeRun: { id: 'active-job', state, recipe: recipe() } })] });
+    await f.refresh();
+    assert.doesNotMatch(f.element('fdmPrinterCards').innerHTML, /data-fdm-printer-panel="test-h2s"/, state);
+    assert.match(f.element('fdmPrinterCards').innerHTML, /Current job/);
+    assert.ok(f.calls.every(call => call.method === 'GET'));
+  }
+  const f = fixture({ printers: [printer({ enabled: false, activeRun: null })] }); await f.refresh();
+  f.run('fdmPrinterUi.receipts.set(fdmCycleKey(fdmPrinterUi.printers[0]), { printerId:"test-h2s",cycleId:"test-cycle-1",phase:"uncertain" }); fdmRenderPrinters()');
+  assert.doesNotMatch(f.element('fdmPrinterCards').innerHTML, /data-fdm-printer-panel="test-h2s"/);
+  f.run('fdmPrinterUi.receipts.clear(); fdmPrinterUi.printers[0].status.state="failed"; fdmRenderPrinters()');
+  assert.doesNotMatch(f.element('fdmPrinterCards').innerHTML, /data-fdm-printer-panel="test-h2s"/);
+  f.run('fdmPrinterUi.printers[0].status.state="idle"; fdmPrinterUi.reviews.set("test-h2s", { error:"Read failed" }); fdmRenderPrinters()');
+  assert.doesNotMatch(f.element('fdmPrinterCards').innerHTML, /data-fdm-printer-panel="test-h2s"/);
+});
+
+test('compact unavailable rows keep native keyboard disclosure semantics and escape their labels', async () => {
+  const f = fixture({ mode: 'summary', printers: [printer({ enabled: false, activeRun: null, name: '<img src=x onerror=alert(1)>' })] });
+  await f.refresh(); const html = f.element('fdmPrinterCards').innerHTML;
+  assert.match(html, /<details[^>]*><summary class="fdm-printer-panel__summary">/);
+  assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/);
+  assert.doesNotMatch(html, /<img|tabindex="-1"|role="button"|data-fdm-clear-next/);
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+});
+
 test('printer cards distinguish live LAN/developer access from queue enablement', async () => {
   const status = { state: 'idle', observedAt: timestamp, lanConnected: true, developerModeConfirmed: true,
     printingEnabled: true, dispatchEnabled: true, controllerAvailable: true };

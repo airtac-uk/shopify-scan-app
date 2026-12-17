@@ -5,6 +5,7 @@ const fdmPrinterUi = {
   editingMappings: {}, routingRows: [], printerSaveBusy: false, bridgeSaveBusy: false, reconcileQuantities: new Map(),
   reviews: new Map(), reviewLoads: new Set(), reviewSaves: new Set(), reviewInspections: new Set(), recipeReviewPrinter: null,
   failureForms: new Map(), recipeIdentity: null, recipeMappingModel: null, setupSelectionLoaded: false,
+  printerPanels: new Map(),
 };
 const fdmReceiptStorage = 'fdmPrinters.clearNext.v1';
 const fdmKnownStates = new Set(['idle', 'printing', 'paused', 'finished', 'failed', 'offline']);
@@ -163,6 +164,21 @@ function fdmRenderCapabilities(printer) {
   return `<div class="fdm-printer-modes" aria-label="LAN and developer access">${[
     ['lan', lan], ['developer', developer], ['control', control],
   ].map(([name, state]) => `<span class="fdm-printer-mode" data-fdm-mode="${name}" data-tone="${state.tone}">${fdmEscape(state.label)}</span>`).join('')}</div>${control.reason ? `<p class="fdm-printer-access-note">${fdmEscape(control.reason)}</p>` : ''}`;
+}
+
+function fdmPrinterNeedsAttention(printer) {
+  const id = String(printer.id), run = printer.activeRun, review = fdmPrinterUi.reviews.get(id);
+  return Boolean(run?.state && run.state !== 'cleared'
+    || fdmPrinterState(printer) === 'failed' || review?.error || fdmFailureOpen(printer)
+    || fdmPrinterUi.busyPrinters.has(id) || fdmPrinterUi.reviewSaves.has(id) || fdmPrinterUi.reviewInspections.has(id)
+    || fdmPrinterUi.receipts.get(fdmCycleKey(printer)) || fdmPrinterUi.receipts.get(fdmUploadedStartKey(printer))
+    || fdmFailureReceipt(printer));
+}
+
+function fdmRememberPrinterPanel(event) {
+  const panel = event.target;
+  if (String(panel?.tagName || '').toUpperCase() !== 'DETAILS' || !panel.dataset?.fdmPrinterPanel) return;
+  fdmPrinterUi.printerPanels.set(String(panel.dataset.fdmPrinterPanel), panel.open === true);
 }
 
 function fdmPrinterControl(printer) {
@@ -952,7 +968,10 @@ function fdmRenderPrinters({ background = false } = {}) {
     container.innerHTML = '<div class="fdm-printers-empty">No printers are connected yet. Set up the workshop bridge for your H2S, H2D and X1C. Printer controls appear when their status is available. <a href="/fdm_printer_setup.html">Set up printers</a></div>';
     return;
   }
-  container.innerHTML = fdmPrinterUi.printers.map(printer => {
+  const orderedPrinters = fdmPrinterUi.printers.map(printer => ({ printer,
+    available: fdmPrinterCapabilities(printer).control.tone === 'ready' }))
+    .sort((left, right) => Number(right.available) - Number(left.available));
+  container.innerHTML = orderedPrinters.map(({ printer, available }) => {
     const state = fdmPrinterState(printer), control = fdmPrinterControl(printer);
     const receipt = fdmPrinterUi.receipts.get(fdmCycleKey(printer));
     const run = printer.activeRun;
@@ -975,7 +994,11 @@ function fdmRenderPrinters({ background = false } = {}) {
       : owner ? `Controlled by ${owner}` : '';
     const partial = printer.activeRun?.state === 'failed' && dashboard ? `<label class="fdm-printer-partial">Good parts from the failed plate (enter 0 if none)<input type="number" min="0" step="1" inputmode="numeric" required placeholder="Enter a quantity" data-fdm-good-quantity="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}" value="${fdmEscape(fdmGoodQuantityValue(printer))}" ${receipt ? 'disabled' : ''} /></label>` : '';
     const reconcile = run?.state === 'unknown' && dashboard ? `<fieldset class="fdm-printer-reconcile"><legend>Check uncertain print</legend><p>Check the actual printer and bed. Confirm whether this job ran; resolving the record will not start another print.</p><label class="fdm-printer-partial">Good parts if the job printed<input type="number" min="0" step="1" inputmode="numeric" data-fdm-reconcile-good="${fdmEscape(id)}" data-fdm-run="${fdmEscape(run.id)}" value="${fdmEscape(fdmPrinterUi.reconcileQuantities.get(run.id) || '')}" placeholder="Enter quantity, including zero" /></label><div class="fdm-reconcile-actions"><button type="button" data-fdm-reconcile="not_started" data-fdm-printer-id="${fdmEscape(id)}" data-fdm-run="${fdmEscape(run.id)}" ${fdmCanReconcile(printer) ? '' : 'disabled'}>It did not start</button><button type="button" data-fdm-reconcile="printed" data-fdm-printer-id="${fdmEscape(id)}" data-fdm-run="${fdmEscape(run.id)}" ${fdmCanReconcile(printer) ? '' : 'disabled'}>It printed</button></div>${fdmCanReconcile(printer) ? '' : '<p>Wait for fresh idle status or the stopped job matching this run before confirming an outcome.</p>'}</fieldset>` : '';
-    return `<article class="fdm-printer-card" data-fdm-printer="${fdmEscape(id)}" data-control="${fdmPrinterCapabilities(printer).control.tone}">
+    const capability = fdmPrinterCapabilities(printer);
+    const compact = !available && !fdmPrinterNeedsAttention(printer);
+    const panelStart = compact ? `<details class="fdm-printer-panel" data-fdm-printer-panel="${fdmEscape(id)}"${fdmPrinterUi.printerPanels.get(id) === true ? ' open' : ''}><summary class="fdm-printer-panel__summary"><span class="fdm-printer-panel__identity"><strong>${fdmEscape(printer.name || printer.model || 'Printer')}</strong><small>${fdmEscape(printer.model || 'Model not configured')} · ${fdmEscape(capability.developer.label)}</small></span><span class="fdm-printer-panel__status">${fdmEscape(capability.control.label)}</span><span class="fdm-printer-panel__state">${fdmEscape(displayStateLabel)}</span><span class="fdm-printer-panel__hint">Details</span></summary><div class="fdm-printer-panel__body">` : '';
+    return `<article class="fdm-printer-card${compact ? ' fdm-printer-card--compact' : ''}" data-fdm-printer="${fdmEscape(id)}" data-control="${capability.control.tone}">
+      ${panelStart}
       <div class="fdm-printer-card__head"><h2>${fdmEscape(printer.name || printer.model || 'Printer')}</h2><span class="fdm-printer-state" data-state="${displayState}">${fdmEscape(displayStateLabel)}</span></div>
       <p class="fdm-printer-model">${fdmEscape(printer.model || 'Model not configured')} · ${Number(printer.nozzleMm) > 0 ? `${fdmEscape(printer.nozzleMm)} mm` : 'Nozzle not set'} · ${fdmEscape(printer.material || 'Material not set')}</p>${dashboard ? `<div><a class="fdm-printer-settings" href="/fdm_printer_setup.html?printer=${encodeURIComponent(id)}">Printer settings</a></div>` : ''}
       ${fdmRenderCapabilities(printer)}
@@ -984,6 +1007,7 @@ function fdmRenderPrinters({ background = false } = {}) {
       ${(state === 'printing' || state === 'paused') && !['unknown', 'sent'].includes(run?.state) ? `<progress class="fdm-printer-progress" max="100" ${hasProgress ? `value="${progress}"` : ''} aria-label="${fdmEscape(printer.name || printer.model)} print progress"></progress><p class="fdm-printer-progress-text">${fdmEscape(progressLabel)}</p>` : ''}
       ${dashboard ? fdmFailureOpen(printer) ? fdmRenderFailure(printer) : (fdmCompactFlow() ? `${fdmRenderSendNext(printer, partial)}${reconcile}` : `${fdmRenderNextReview(printer)}<div class="fdm-printer-action">${partial}${canClearOnly ? `<label class="fdm-next-review__check"><input type="checkbox" data-fdm-review-field="bedClear" data-fdm-review-printer="${fdmEscape(id)}" ${review?.bedClear ? 'checked' : ''} /> I removed the finished parts and checked the bed is clear.</label><button type="button" data-fdm-clear-finished="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}" ${control.enabled && review?.bedClear && (!receipt || receipt.clearOnly) ? '' : 'disabled'}>${receipt?.clearOnly ? 'RETRY CLEAR FINISHED PLATE' : 'Clear finished plate'}</button><p class="fdm-printer-block">Records the parts from this plate. No next print starts.</p>` : ''}<button type="button" data-fdm-clear-next="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}" ${control.enabled && reviewReady ? '' : 'disabled'}>${control.label}</button><p class="fdm-printer-block">${fdmEscape(dispatchReason)}</p><p class="fdm-printer-request" data-type="${receipt?.phase === 'uncertain' || receipt?.phase === 'retry' ? 'error' : 'info'}" role="status">${fdmEscape(receipt?.phase === 'uncertain' || receipt?.phase === 'retry' ? receipt.message || '' : '')}</p></div>${reconcile}`) + fdmRenderFailure(printer) : ''}
       ${dashboard ? fdmRenderFailureHistory(printer) : ''}
+      ${compact ? '</div></details>' : ''}
     </article>`;
   }).join('');
 }
@@ -1508,6 +1532,7 @@ function fdmInitializePrinters() {
   if (!fdmElement('fdmPrinterCards')) return;
   fdmReadReceipts();
   fdmElement('fdmPrintersRefresh')?.addEventListener('click', () => fdmRefreshPrinters());
+  fdmElement('fdmPrinterCards').addEventListener('toggle', fdmRememberPrinterPanel, true);
   fdmElement('fdmPrinterCards').addEventListener('click', event => {
     const failureAction = event.target.closest('[data-fdm-failure-action]');
     if (failureAction && !failureAction.disabled) { fdmReportFailure(failureAction.dataset.fdmFailurePrinter, failureAction.dataset.fdmCycle, failureAction.dataset.fdmFailureAction); return; }
