@@ -91,3 +91,40 @@ test('scope, source changes and current stock locations invalidate the component
   assert.deepEqual(getPreformComponentScope({ shop: 'shop', operation: 'fill_queue', project: { id: 'project', revision: 3 }, items: [{ id: 7 }, { id: 2 }] }),
     { shop: 'shop', operation: 'fill_queue', projectId: 'project', revision: 3, queueItemIds: [2, 7] });
 });
+
+test('selected sub-SKU quantities remain per source and preserve original manufacturing signatures', () => {
+  const items = [item(1, 'A', [child('B', 6), child('C', 4)]), item(2, 'A', [child('B', 6)])];
+  const review = reviewFor(items), parts = review.groups[0].parts;
+  const first = parts.find(part => part.queueItemId === 1 && part.sku === 'B');
+  const second = parts.find(part => part.queueItemId === 2);
+  const zero = parts.find(part => part.sku === 'C');
+  const result = applyPreformComponentSelection({ items, review, selection: { fingerprint: review.fingerprint,
+    selectedKeys: [first.key, second.key], quantities: [{ key: first.key, quantity: 2 }, { key: second.key, quantity: 5 }, { key: zero.key, quantity: 0 }] } });
+  assert.deepEqual(result.map(card => card.childItems.map(part => [part.quantity, part.preformBuildQuantity, part.preformBuildExcluded])),
+    [[[6, 2, false], [4, 0, true]], [[6, 5, false]]]);
+  const { getPreformComponentSourceSignature } = require('../preformComponentSelection');
+  assert.equal(getPreformComponentSourceSignature(items[0]), getPreformComponentSourceSignature(result[0]));
+  assert.equal(select(items, review, [first.key])[0].childItems[0].preformBuildQuantity, 6, 'legacy selection retains the full quantity');
+});
+
+test('quantity selection rejects fractional, overflowing, duplicate and selected-zero choices', () => {
+  const items = [item(1, 'A', [child('B', 4)])], review = reviewFor(items), key = review.groups[0].parts[0].key;
+  for (const quantities of [[{ key, quantity: -1 }], [{ key, quantity: 1.5 }], [{ key, quantity: 5 }],
+    [{ key, quantity: '2' }], [{ key, quantity: 0 }], [{ key, quantity: 2 }, { key, quantity: 3 }],
+    [{ key: 'unknown', quantity: 1 }], {}]) {
+    assert.throws(() => applyPreformComponentSelection({ items, review, selection: { fingerprint: review.fingerprint,
+      selectedKeys: [key], quantities } }), { status: 400, code: 'PREFORM_COMPONENT_QUANTITY_INVALID' });
+  }
+  assert.throws(() => applyPreformComponentSelection({ items, review, selection: { fingerprint: review.fingerprint,
+    selectedKeys: [], quantities: [{ key, quantity: 1 }] } }), { code: 'PREFORM_COMPONENT_QUANTITY_INVALID' });
+});
+
+test('saved suggestions include zero and never change the source review receipt or new-part stock defaults', () => {
+  const items = [item(1, 'A', [child('B', 4), child('C', 6)])], original = reviewFor(items);
+  const [b, c] = original.groups[0].parts;
+  assert.equal(Object.hasOwn(b, 'suggestedQuantity'), false);
+  const changed = createPreformComponentReview({ items, scope: getPreformComponentScope({ shop: 'test-shop', items }),
+    choices: { [b.key]: 0, [c.key]: 2 } });
+  assert.deepEqual(changed.groups[0].parts.map(part => part.suggestedQuantity), [0, 2]);
+  assert.equal(changed.fingerprint, original.fingerprint, 'confirmation cannot invalidate the next preflight receipt');
+});

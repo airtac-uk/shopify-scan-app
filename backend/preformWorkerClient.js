@@ -148,10 +148,15 @@ function createPreformWorkerClient({ fetchImpl = fetch, env = process.env, sleep
       const hasComponentExclusions = [snapshot.items, snapshot.queueItems, snapshot.project?.manifest?.sourceQueueItems]
         .some(items => Array.isArray(items) && items.some(item => Array.isArray(item?.childItems)
           && item.childItems.some(child => child?.preformBuildExcluded === true)));
+      const hasComponentQuantityReductions = [snapshot.items, snapshot.queueItems, snapshot.project?.manifest?.sourceQueueItems]
+        .some(items => Array.isArray(items) && items.some(item => Array.isArray(item?.childItems)
+          && item.childItems.some(child => child && Object.prototype.hasOwnProperty.call(child, 'preformBuildQuantity')
+            && Number(child.preformBuildQuantity) !== Number(child.quantity))));
       async function requireComponentSelectionSupport() {
-        if (!hasComponentExclusions) return;
+        if (!hasComponentExclusions && !hasComponentQuantityReductions) return;
+        const requiredVersion = hasComponentQuantityReductions ? 2 : 1;
         const unsupported = () => {
-          const error = workerError('Update the PreForm worker before preparing builds with excluded sub-SKUs. No build job was submitted.',
+          const error = workerError('Update the PreForm worker before preparing builds with selected sub-SKU quantities. No build job was submitted.',
             409, 'PREFORM_COMPONENT_WORKER_UPDATE_REQUIRED');
           error.mayStillBeRunning = false;
           return error;
@@ -163,7 +168,7 @@ function createPreformWorkerClient({ fetchImpl = fetch, env = process.env, sleep
           error.mayStillBeRunning = false;
           throw error;
         }
-        if (!Number.isSafeInteger(data?.capabilities?.componentSelection) || data.capabilities.componentSelection < 1) throw unsupported();
+        if (!Number.isSafeInteger(data?.capabilities?.componentSelection) || data.capabilities.componentSelection < requiredVersion) throw unsupported();
       }
       const statusPath = `/v1/jobs/${encodeURIComponent(id)}?${new URLSearchParams({ shop: key })}`;
       async function readStatus() {

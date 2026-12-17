@@ -94,11 +94,49 @@ test('supported workers accept exclusions from new items, queue top-ups and save
   }
 });
 
+test('version-one workers cannot receive positive partial component quantities in any build operation', async () => {
+  const partial = { id: 1, sku: 'A', quantity: 2,
+    childItems: [{ sku: 'B', quantity: 4, preformBuildExcluded: false, preformBuildQuantity: 1 }] };
+  for (const payload of [{ items: [partial] }, { queueItems: [partial] },
+    { project: { manifest: { sourceQueueItems: [partial] } } }]) {
+    const f = fixture([json({ success: true, capabilities: { componentSelection: 1 } })]);
+    await assert.rejects(f.client.runJob({ ...input, payload }), error => {
+      assert.equal(error.status, 409);
+      assert.equal(error.code, 'PREFORM_COMPONENT_WORKER_UPDATE_REQUIRED');
+      assert.equal(error.mayStillBeRunning, false);
+      return true;
+    });
+    assert.deepEqual(f.requests.map(request => request.method), ['GET']);
+    assert.equal(new URL(f.requests[0].url).pathname, '/v1/capabilities');
+  }
+});
+
+test('version-two workers receive exact partial component quantities with full source quantities retained', async () => {
+  const partial = { id: 1, sku: 'A', quantity: 2,
+    childItems: [{ sku: 'B', quantity: 4, preformBuildExcluded: false, preformBuildQuantity: 1 }] };
+  for (const payload of [{ items: [partial] }, { queueItems: [partial] },
+    { project: { manifest: { sourceQueueItems: [partial] } } }]) {
+    const f = fixture([json({ success: true, capabilities: { componentSelection: 2 } }),
+      job('succeeded', { result: { ready: true } })]);
+    assert.deepEqual(await f.client.runJob({ ...input, payload }), { ready: true });
+    assert.deepEqual(f.requests.map(request => request.method), ['GET', 'POST']);
+    assert.deepEqual(JSON.parse(f.requests[1].body).payload, payload);
+  }
+});
+
 test('ordinary jobs and explicitly included children require no capability request', async () => {
   const payload = { items: [{ id: 1, sku: 'A', childItems: [{ sku: 'B', preformBuildExcluded: false }] }] };
   const f = fixture([job('succeeded', { result: { ready: true } })]);
   assert.deepEqual(await f.client.runJob({ ...input, payload }), { ready: true });
   assert.equal(f.requests.length, 1); assert.equal(f.requests[0].method, 'POST');
+});
+
+test('an explicit full component quantity needs no new worker capability', async () => {
+  const payload = { items: [{ id: 1, sku: 'A', quantity: 2,
+    childItems: [{ sku: 'B', quantity: 4, preformBuildExcluded: false, preformBuildQuantity: 4 }] }] };
+  const f = fixture([job('succeeded', { result: { ready: true } })]);
+  assert.deepEqual(await f.client.runJob({ ...input, payload }), { ready: true });
+  assert.deepEqual(f.requests.map(request => request.method), ['POST']);
 });
 
 test('capability checks preserve the exact JSON payload and distinguish an unsubmitted job from a lost POST response', async () => {

@@ -346,9 +346,20 @@ function canCageSheetRow(row) {
   return /^(?:yes|true)$/i.test(String(row?.cage ?? '').trim());
 }
 
+function getPreformChildBuildQuantity(child) {
+  if (child?.preformBuildExcluded === true) return 0;
+  const required = Math.max(1, Number(child?.quantity) || 1);
+  if (!Object.prototype.hasOwnProperty.call(child || {}, 'preformBuildQuantity')) return required;
+  if (!Number.isSafeInteger(child.preformBuildQuantity) || child.preformBuildQuantity < 0 || child.preformBuildQuantity > required) {
+    throw Object.assign(new Error('A saved sub-SKU print quantity is invalid. Review its requested quantity again.'),
+      { status: 400, code: 'PREFORM_COMPONENT_QUANTITY_INVALID' });
+  }
+  return child.preformBuildQuantity;
+}
+
 function isPreformQueueItemEligible(item) {
   return !isManualCadQueueItem(item) && (!item?.isRework
-    || (item.childItems || []).some((child) => !child.isRework && child.preformBuildExcluded !== true));
+    || (item.childItems || []).some((child) => !child.isRework && getPreformChildBuildQuantity(child) > 0));
 }
 
 function isManualCadQueueItem(item) {
@@ -382,6 +393,7 @@ module.exports = {
   canReworkSheetRow,
   canCageSheetRow,
   isPreformQueueItemEligible,
+  getPreformChildBuildQuantity,
   isManualCadQueueItem,
   applySheetReworkFlags,
   applySheetPackingFlags: applySheetReworkFlags,

@@ -17,19 +17,19 @@ function fixture({ stored = new Map() } = {}) {
   const element = id => {
     if (!elements.has(id)) {
       const listeners = new Map();
-      elements.set(id, { hidden: false, disabled: false, textContent: '', innerHTML: '', value: '', dataset: {}, style: {},
+      elements.set(id, { hidden: false, disabled: false, textContent: '', innerHTML: '', value: '', dataset: {}, style: {}, attributes: {},
         classList: { toggle() {} }, addEventListener(type, listener) { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type).add(listener); },
         removeEventListener(type, listener) { listeners.get(type)?.delete(listener); },
         emit(type, event = {}) { for (const listener of [...listeners.get(type) || []]) listener({ preventDefault() {}, ...event }); },
         showModal() { this.open = true; }, close() { this.open = false; },
-        setAttribute() {}, getAttribute() { return null; } });
+        setAttribute(name, value) { this.attributes[name] = value; }, getAttribute(name) { return this.attributes[name] || null; } });
     }
     return elements.get(id);
   };
   const state = { projects: [], requirements: [], postData: { success: true, project: project('new-project') }, postError: null,
     watched: [], monitorOptions: null, clears: 0, recoveries: {},
     preflight: { fingerprint: 'checked-files', missingFiles: [], orientationRequired: [] },
-    componentReview: { fingerprint: 'checked-components', groups: [], componentCount: 0, componentQuantity: 0 },
+    componentReview: { quantitySelectionVersion: 1, fingerprint: 'checked-components', groups: [], componentCount: 0, componentQuantity: 0 },
     componentError: null, incoming: [], confirm: false, confirmations: [] };
   const location = { origin: 'http://workspace.fixture', href: 'http://workspace.fixture/print_build.html', search: '' };
   const context = vm.createContext({ console, URL, URLSearchParams, Map, Set,
@@ -67,7 +67,7 @@ function fixture({ stored = new Map() } = {}) {
 }
 
 const componentKey = (id = 9, child = 0, sku = 'SHIM') => JSON.stringify([id, child, sku]);
-const componentReview = (fingerprint = 'chosen-snapshot') => ({ fingerprint, componentCount: 2, componentQuantity: 7,
+const componentReview = (fingerprint = 'chosen-snapshot') => ({ quantitySelectionVersion: 1, fingerprint, componentCount: 2, componentQuantity: 7,
   groups: [{ sku: 'PARENT<&', title: 'Parent adapter', quantity: 2, queueItemIds: [9, 10],
     primaryLocation: 'A-01-A', secondaryLocation: 'O-02-B', isOverstock: true, hasSecondaryLocation: true,
     parts: [{ key: componentKey(), sku: 'SHIM', title: 'Small shim', quantity: 3,
@@ -78,7 +78,110 @@ const nextTurn = () => new Promise(resolve => setImmediate(resolve));
 const chooseComponent = (f, key, checked = true) => f.element('buildComponentsGroups').emit('change', {
   target: { dataset: { buildComponentKey: key }, checked },
 });
-const selectedComponentKeys = (f, operation = 'prepare') => JSON.parse(f.stored.get(`slsBuilds.componentSelection.${operation}.v2`)).selectedKeys;
+const selectedComponentKeys = (f, operation = 'prepare') => JSON.parse(f.stored.get(`slsBuilds.componentSelection.${operation}.v3`)).selectedKeys;
+const setComponentQuantity = (f, key, value) => f.element('buildComponentsGroups').emit('input', {
+  target: { dataset: { buildComponentQuantity: key }, value: String(value) },
+});
+
+test('per-entry print quantities are bounded by required amounts and the same partial receipt reaches preflight and preparation', async () => {
+  const f = fixture(); f.state.componentReview = componentReview();
+  const pending = f.run('prepareSlsBuilds()'); await nextTurn();
+  const html = f.element('buildComponentsGroups').innerHTML;
+  assert.match(html, /<label class="build-component-row__choice"[^>]*>[\s\S]*?<\/label>\s*<label class="build-component-row__quantity"/,
+    'quantity controls are outside the checkbox label');
+  assert.match(html, /id="buildComponentQuantity-0"[^>]*type="number"[^>]*min="0"[^>]*max="3"[^>]*step="1"/);
+  assert.match(html, /id="buildComponentQuantity-0"[^>]*aria-label="Print quantity for SHIM"/);
+  assert.match(html, /id="buildComponentRequired-0">Required: 3/);
+  setComponentQuantity(f, componentKey(), 1);
+  assert.equal(f.element('buildComponentCheck-0').checked, true);
+  assert.match(f.element('buildComponentsSummary').textContent, /2 of 2.*5 parts/);
+  f.element('buildComponentsContinue').emit('click'); await pending;
+  const expected = { fingerprint: 'chosen-snapshot', selectedKeys: [componentKey(), componentKey(10)],
+    quantities: [{ key: componentKey(), quantity: 1 }, { key: componentKey(10), quantity: 4 }] };
+  for (const endpoint of ['/preform-preflight', '/preform-build']) {
+    assert.deepEqual(JSON.parse(f.calls.find(call => call.url.endsWith(endpoint)).options.body).componentSelection, expected,
+      'different instances of the same sub-SKU retain their own chosen quantities');
+  }
+});
+
+test('zero unchecks a child and checking it restores its previous positive quantity or its full required amount', async () => {
+  const f = fixture(); f.state.componentReview = componentReview();
+  const pending = f.run('prepareSlsBuilds()'); await nextTurn();
+  chooseComponent(f, componentKey());
+  assert.equal(f.element('buildComponentQuantity-0').value, '3', 'first check uses the full required amount');
+  setComponentQuantity(f, componentKey(), 2); chooseComponent(f, componentKey(), false);
+  assert.equal(f.element('buildComponentQuantity-0').value, '0');
+  chooseComponent(f, componentKey()); assert.equal(f.element('buildComponentQuantity-0').value, '2');
+  setComponentQuantity(f, componentKey(), 0);
+  assert.equal(f.element('buildComponentCheck-0').checked, false);
+  chooseComponent(f, componentKey()); assert.equal(f.element('buildComponentQuantity-0').value, '2');
+  setComponentQuantity(f, componentKey(), 0); setComponentQuantity(f, componentKey(10), 0);
+  assert.equal(f.element('buildComponentsContinue').textContent, 'Continue with top-level files only');
+  f.element('buildComponentsContinue').emit('click'); await pending;
+  assert.deepEqual(JSON.parse(f.calls.find(call => call.url.endsWith('/preform-build')).options.body).componentSelection.selectedKeys, []);
+});
+
+test('invalid child quantities remain visible, disable Continue and cannot start a file check through a synthetic click', async () => {
+  const f = fixture(); f.state.componentReview = componentReview();
+  const pending = f.run('prepareSlsBuilds()'); await nextTurn();
+  for (const value of ['', '-1', '1.5', '4', 'Infinity', '9007199254740992']) {
+    setComponentQuantity(f, componentKey(), value);
+    assert.equal(f.element('buildComponentQuantity-0').value, value, 'does not silently replace an invalid value');
+    assert.equal(f.element('buildComponentQuantity-0').attributes['aria-invalid'], 'true');
+    assert.equal(f.element('buildComponentError-0').hidden, false);
+    assert.equal(f.element('buildComponentsContinue').disabled, true);
+    f.element('buildComponentsContinue').emit('click'); await nextTurn();
+    assert.equal(f.element('buildComponentsDialog').open, true);
+    assert.equal(f.calls.some(call => call.url.endsWith('/preform-preflight') || call.url.endsWith('/preform-build')), false);
+  }
+  setComponentQuantity(f, componentKey(), 2);
+  assert.equal(f.element('buildComponentsContinue').disabled, false);
+  assert.equal(f.element('buildComponentError-0').hidden, true);
+  f.element('buildComponentsContinue').emit('click'); await pending;
+  const selection = JSON.parse(f.calls.find(call => call.url.endsWith('/preform-build')).options.body).componentSelection;
+  assert.equal(selection.quantities.find(entry => entry.key === componentKey()).quantity, 2);
+});
+
+test('saved per-job suggestions override stock defaults but are not copied to a new queue instance of the same SKU', async () => {
+  const f = fixture(); f.state.componentReview = componentReview();
+  f.state.componentReview.groups[0].parts[0].suggestedQuantity = 1;
+  f.state.componentReview.groups[0].parts[1].suggestedQuantity = 0;
+  const pending = f.run('prepareSlsBuilds()'); await nextTurn();
+  assert.equal(f.element('buildComponentCheck-0').checked, true, 'an explicit saved overstock choice is kept');
+  assert.equal(f.element('buildComponentQuantity-0').value, '1');
+  assert.equal(f.element('buildComponentCheck-1').checked, false, 'an explicit saved zero is kept');
+  assert.equal(f.element('buildComponentQuantity-1').value, '0');
+  f.element('buildComponentsDialog').emit('cancel'); await pending;
+  const next = fixture({ stored: f.stored }); next.state.componentReview = componentReview('another-queue-instance');
+  next.state.componentReview.groups[0].parts = [{ key: componentKey(99), sku: 'SHIM', title: 'New request', quantity: 4,
+    primaryLocation: 'A-01-A', secondaryLocation: '', isOverstock: false }];
+  const fresh = next.run('prepareSlsBuilds()'); await nextTurn();
+  assert.equal(next.element('buildComponentQuantity-0').value, '4', 'fresh queue instance uses its own required quantity');
+  assert.deepEqual(selectedComponentKeys(next), [componentKey(99)]);
+  next.element('buildComponentsDialog').emit('cancel'); await fresh;
+});
+
+test('partial quantities survive orientation refresh and changed snapshots use current per-job suggestions', async () => {
+  const first = fixture(); first.state.componentReview = componentReview(); first.state.preflight.orientationRequired = [{ sku: 'SHIM' }];
+  const pending = first.run('prepareSlsBuilds()'); await nextTurn();
+  setComponentQuantity(first, componentKey(), 2); setComponentQuantity(first, componentKey(10), 0);
+  first.element('buildComponentsContinue').emit('click'); await pending;
+  const saved = JSON.parse(first.stored.get('slsBuilds.componentSelection.prepare.v3'));
+  assert.deepEqual(saved.quantities, [{ key: componentKey(), quantity: 2 }]);
+  for (const changed of [false, true]) {
+    const restored = fixture({ stored: new Map(first.stored) }); restored.state.componentReview = componentReview(changed ? 'changed-request' : 'chosen-snapshot');
+    if (changed) {
+      restored.state.componentReview.groups[0].parts[0].suggestedQuantity = 1;
+      restored.state.componentReview.groups[0].parts[1].suggestedQuantity = 0;
+    }
+    const retry = restored.run('prepareSlsBuilds()'); await nextTurn();
+    assert.equal(restored.element('buildComponentQuantity-0').value, changed ? '1' : '2');
+    assert.equal(restored.element('buildComponentQuantity-1').value, '0');
+    restored.element('buildComponentsContinue').emit('click'); await retry;
+    assert.deepEqual(JSON.parse(restored.calls.find(call => call.url.endsWith('/preform-build')).options.body).componentSelection.quantities,
+      [{ key: componentKey(), quantity: changed ? 1 : 2 }]);
+  }
+});
 
 test('sub-part choices precede all file checks and show grouped parent and child stock locations', async () => {
   const f = fixture(); f.state.componentReview = componentReview();
@@ -105,7 +208,7 @@ test('sub-part choices precede all file checks and show grouped parent and child
     assert.deepEqual(JSON.parse(f.calls.find(call => call.url.endsWith(endpoint)).options.body).componentSelection, selection);
   }
   assert.equal(f.element('buildComponentsDialog').open, false);
-  assert.equal(f.stored.has('slsBuilds.componentSelection.prepare.v2'), false, 'successful build clears its draft');
+  assert.equal(f.stored.has('slsBuilds.componentSelection.prepare.v3'), false, 'successful build clears its draft');
 });
 
 test('fresh child defaults exclude only their own nonempty overstock location and ignore old unchecked drafts', async () => {
@@ -193,14 +296,14 @@ test('incoming top-ups review only the selected jobs and keep their selection th
   const selection = { fingerprint: 'chosen-snapshot', selectedKeys: [componentKey()] };
   assert.deepEqual(JSON.parse(restored.calls.find(call => call.url.endsWith('/preform-preflight')).options.body), { ...scope, componentSelection: selection });
   assert.deepEqual(JSON.parse(restored.calls.find(call => call.url.endsWith('/actions')).options.body).componentSelection, selection);
-  assert.equal(restored.stored.has('slsBuilds.componentSelection.fill_queue.v2'), false);
+  assert.equal(restored.stored.has('slsBuilds.componentSelection.fill_queue.v3'), false);
 });
 
 test('draft choices cannot cross project scopes even when source keys and fingerprints happen to match', async () => {
   const f = fixture(); f.state.componentReview = componentReview();
   const draft = { scope: { operation: 'fill_queue', projectId: 'another', revision: 2, sceneKey: 'another-scene', queueItemIds: [9] },
     fingerprint: 'chosen-snapshot', selectedKeys: [componentKey()] };
-  f.stored.set('slsBuilds.componentSelection.fill_queue.v2', JSON.stringify(draft));
+  f.stored.set('slsBuilds.componentSelection.fill_queue.v3', JSON.stringify(draft));
   f.run(`savedProject = ${JSON.stringify(project('chosen'))}; activeBuildKey = 'chosen-scene';`);
   const pending = f.run('actOnBuild("fill_queue", {queueItemIds:[9]})'); await nextTurn();
   assert.deepEqual(selectedComponentKeys(f, 'fill_queue'), [componentKey(10)], 'new project uses fresh defaults, not the other project’s explicit choice');
@@ -215,13 +318,13 @@ test('an accepted async preparation keeps its choices through refresh and consum
   chooseComponent(f, componentKey()); chooseComponent(f, componentKey(10), false);
   f.element('buildComponentsContinue').emit('click'); await pending;
   assert.equal(f.stored.get('slsBuilds.prepareTask'), 'chosen-task');
-  assert.equal(f.stored.has('slsBuilds.componentSelection.prepare.v2'), true, 'late orientation failures can still restore the draft');
+  assert.equal(f.stored.has('slsBuilds.componentSelection.prepare.v3'), true, 'late orientation failures can still restore the draft');
   const restored = fixture({ stored: f.stored }); restored.run('initializeBuildTasks()');
   await restored.state.monitorOptions.onFinished({ id: 'chosen-task', operation: 'prepare', status: 'succeeded',
     result: { success: true, project: project('async-result') } });
   assert.equal(restored.run('savedProject.id'), 'async-result');
   assert.equal(restored.calls.some(call => call.options.method === 'POST'), false, 'refresh only reads the saved result');
-  assert.equal(restored.stored.has('slsBuilds.componentSelection.prepare.v2'), false);
+  assert.equal(restored.stored.has('slsBuilds.componentSelection.prepare.v3'), false);
 });
 
 test('component errors and unsupported dialogs stop safely before file or build work', async () => {
@@ -237,6 +340,19 @@ test('component errors and unsupported dialogs stop safely before file or build 
   }
 });
 
+test('old backend reviews cannot offer quantities or start file checks when quantity selection is unsupported', async () => {
+  for (const version of [undefined, 0, 2, '1']) {
+    const f = fixture(); f.state.componentReview = componentReview();
+    if (version === undefined) delete f.state.componentReview.quantitySelectionVersion;
+    else f.state.componentReview.quantitySelectionVersion = version;
+    await f.run('prepareSlsBuilds()');
+    assert.equal(f.element('buildComponentsDialog').open, undefined, 'does not show unsupported quantity controls');
+    assert.equal(f.calls.some(call => call.url.endsWith('/preform-preflight') || call.url.endsWith('/preform-build')), false);
+    assert.match(f.element('buildStatus').textContent, /server needs the sub-part quantity update.*no file checks or builds/i);
+    assert.equal(f.run('buildBusy'), false);
+  }
+});
+
 test('stale component consent is a recoverable warning and does not mark an existing layout failed', async () => {
   const f = fixture(); f.run(`savedProject = ${JSON.stringify(project('keep'))}; activeBuildKey = 'keep-scene';`);
   f.state.postError = { code: 'PREFORM_COMPONENT_SELECTION_STALE', error: 'Queued parts changed.' };
@@ -244,6 +360,19 @@ test('stale component consent is a recoverable warning and does not mark an exis
   assert.equal(f.element('buildStatus').dataset.type, 'warning');
   assert.match(f.element('buildStatus').textContent, /Review the sub-part choices again.*No PreForm work/);
   assert.equal(f.run('savedProject.reviewStatus.level'), 'ok');
+});
+
+test('a server quantity rejection keeps the valid per-job draft and the saved layout available for correction', async () => {
+  const f = fixture(); f.state.componentReview = componentReview();
+  f.run(`savedProject = ${JSON.stringify(project('keep'))}; activeBuildKey = 'keep-scene';`);
+  f.state.postError = { code: 'PREFORM_COMPONENT_QUANTITY_INVALID', error: 'Check the requested print quantities.' };
+  const pending = f.run('actOnBuild("fill_queue", {queueItemIds:[9]})'); await nextTurn();
+  setComponentQuantity(f, componentKey(), 2); setComponentQuantity(f, componentKey(10), 0);
+  f.element('buildComponentsContinue').emit('click'); await pending;
+  assert.equal(f.element('buildStatus').dataset.type, 'warning');
+  assert.equal(f.run('savedProject.reviewStatus.level'), 'ok');
+  assert.deepEqual(JSON.parse(f.stored.get('slsBuilds.componentSelection.fill_queue.v3')).quantities,
+    [{ key: componentKey(), quantity: 2 }]);
 });
 
 test('sub-part dialog uses native keyboard cancellation and labelled scrollable groups with touch-sized rows', () => {

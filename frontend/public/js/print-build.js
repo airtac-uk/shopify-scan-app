@@ -25,7 +25,7 @@ let buildRecovery = null;
 let buildRecoverySequence = 0;
 let otherBuildRecoverySequence = 0;
 const buildComponentDrafts = new Map();
-const buildComponentDraftKey = operation => `slsBuilds.componentSelection.${operation}.v2`;
+const buildComponentDraftKey = operation => `slsBuilds.componentSelection.${operation}.v3`;
 const $ = (id) => document.getElementById(id);
 const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
 const percent = (value) => `${Math.round((Number(value) || 0) * 100)}%`;
@@ -744,13 +744,17 @@ function readBuildComponentDraft(operation) {
       const draft = JSON.parse(value);
       if (draft?.scope?.operation === operation && typeof draft.fingerprint === 'string'
         && Array.isArray(draft.selectedKeys) && draft.selectedKeys.length <= 10000
-        && draft.selectedKeys.every(key => typeof key === 'string' && key.length <= 1000)) return draft;
+        && draft.selectedKeys.every(key => typeof key === 'string' && key.length <= 1000)
+        && (draft.quantities === undefined || Array.isArray(draft.quantities) && draft.quantities.length <= 10000
+          && draft.quantities.every(entry => typeof entry?.key === 'string' && entry.key.length <= 1000
+            && Number.isSafeInteger(entry.quantity) && entry.quantity > 0))) return draft;
     }
   } catch (_) { /* The same-page draft remains usable without storage. */ }
   return buildComponentDrafts.get(operation) || null;
 }
 function rememberBuildComponentDraft(scope, selection) {
-  const draft = { scope, fingerprint: selection.fingerprint, selectedKeys: [...selection.selectedKeys] };
+  const draft = { scope, fingerprint: selection.fingerprint, selectedKeys: [...selection.selectedKeys],
+    ...(selection.quantities ? { quantities: selection.quantities.map(entry => ({ ...entry })) } : {}) };
   buildComponentDrafts.set(scope.operation, draft);
   try { window.sessionStorage?.setItem(buildComponentDraftKey(scope.operation), JSON.stringify(draft)); }
   catch (_) { /* A refresh may require choosing again when storage is unavailable. */ }
@@ -768,9 +772,27 @@ function confirmBuildComponents(review, scope) {
   const draft = readBuildComponentDraft(scope.operation);
   const sameScope = draft && JSON.stringify(draft.scope) === JSON.stringify(scope);
   const compatible = sameScope && draft.fingerprint === review.fingerprint;
-  const selected = new Set(compatible ? draft.selectedKeys.filter(key => parts.some(part => part.key === key))
-    : parts.filter(part => !(part.isOverstock === true && String(part.secondaryLocation || '').trim())).map(part => part.key));
-  const selection = () => ({ fingerprint: review.fingerprint, selectedKeys: [...selected] });
+  const savedQuantities = new Map((compatible ? draft.quantities || [] : []).map(entry => [entry.key, entry.quantity]));
+  const quantities = new Map(), previousPositive = new Map(), indexes = new Map();
+  const readQuantity = part => {
+    const raw = quantities.get(part.key), value = Number(raw);
+    return /^\d+$/.test(raw) && Number.isSafeInteger(value) && value >= 0 && value <= part.quantity ? value : null;
+  };
+  parts.forEach((part, index) => {
+    const suggested = Number.isSafeInteger(part.suggestedQuantity) && part.suggestedQuantity >= 0
+      && part.suggestedQuantity <= part.quantity ? part.suggestedQuantity
+      : part.isOverstock === true && String(part.secondaryLocation || '').trim() ? 0 : part.quantity;
+    const saved = savedQuantities.get(part.key);
+    const quantity = compatible ? draft.selectedKeys.includes(part.key)
+      ? Number.isSafeInteger(saved) && saved > 0 && saved <= part.quantity ? saved : part.quantity : 0 : suggested;
+    quantities.set(part.key, String(quantity)); previousPositive.set(part.key, quantity || part.quantity); indexes.set(part.key, index);
+  });
+  const selection = (includeFullQuantities = false) => {
+    const chosen = parts.filter(part => readQuantity(part) > 0);
+    return { fingerprint: review.fingerprint, selectedKeys: chosen.map(part => part.key),
+      ...(includeFullQuantities || chosen.some(part => readQuantity(part) !== part.quantity)
+        ? { quantities: chosen.map(part => ({ key: part.key, quantity: readQuantity(part) })) } : {}) };
+  };
   if (!parts.length) { rememberBuildComponentDraft(scope, selection()); return Promise.resolve(selection()); }
   const dialog = $('buildComponentsDialog');
   if (!dialog?.showModal) throw new Error('This browser cannot show the sub-part choices. Use an up-to-date browser; no file checks or builds were started.');
@@ -779,16 +801,31 @@ function confirmBuildComponents(review, scope) {
     <legend><strong>${escapeHtml(group.sku || group.title)}</strong><span> × ${escapeHtml(group.quantity)}</span></legend>
     ${group.title && group.title !== group.sku ? `<p class="build-component-group__title">${escapeHtml(group.title)}</p>` : ''}
     <p class="build-component-locations">${buildComponentLocations(group)}</p>
-    ${group.parts.map(part => `<label class="build-component-row"><input type="checkbox" data-build-component-key="${escapeHtml(part.key)}" ${selected.has(part.key) ? 'checked' : ''} />
-      <span><strong>${escapeHtml(part.sku || part.title)}</strong>${part.title && part.title !== part.sku ? `<small>${escapeHtml(part.title)}</small>` : ''}<small>${buildComponentLocations(part)}</small></span>
-      <span class="build-component-row__quantity">× ${escapeHtml(part.quantity)}</span></label>`).join('')}
+    ${group.parts.map(part => {
+      const index = indexes.get(part.key);
+      return `<div class="build-component-row"><label class="build-component-row__choice" for="buildComponentCheck-${index}"><input id="buildComponentCheck-${index}" type="checkbox" data-build-component-key="${escapeHtml(part.key)}" ${readQuantity(part) > 0 ? 'checked' : ''} />
+        <span><strong>${escapeHtml(part.sku || part.title)}</strong>${part.title && part.title !== part.sku ? `<small>${escapeHtml(part.title)}</small>` : ''}<small>${buildComponentLocations(part)}</small></span></label>
+        <label class="build-component-row__quantity" for="buildComponentQuantity-${index}"><span>Print quantity</span><input id="buildComponentQuantity-${index}" type="number" min="0" max="${part.quantity}" step="1" inputmode="numeric" value="${escapeHtml(quantities.get(part.key))}" data-build-component-quantity="${escapeHtml(part.key)}" aria-label="Print quantity for ${escapeHtml(part.sku || part.title)}" aria-describedby="buildComponentRequired-${index} buildComponentError-${index}" /><small id="buildComponentRequired-${index}">Required: ${part.quantity}</small></label>
+        <p id="buildComponentError-${index}" class="build-component-error" hidden>Enter a whole number from 0 to ${part.quantity}.</p></div>`;
+    }).join('')}
   </fieldset>`).join('');
   const update = () => {
-    const chosen = parts.filter(part => selected.has(part.key));
-    const quantity = chosen.reduce((sum, part) => sum + Number(part.quantity), 0);
-    $('buildComponentsSummary').textContent = `${chosen.length} of ${parts.length} sub-part entries selected · ${quantity} parts`;
+    const chosen = parts.filter(part => readQuantity(part) > 0);
+    const quantity = chosen.reduce((sum, part) => sum + readQuantity(part), 0);
+    const invalid = parts.filter(part => readQuantity(part) === null);
+    for (const part of parts) {
+      const index = indexes.get(part.key), invalid = readQuantity(part) === null;
+      $(`buildComponentCheck-${index}`).checked = invalid || readQuantity(part) > 0;
+      $(`buildComponentQuantity-${index}`).value = quantities.get(part.key);
+      $(`buildComponentQuantity-${index}`).setAttribute('aria-invalid', String(invalid));
+      $(`buildComponentError-${index}`).hidden = !invalid;
+    }
+    $('buildComponentsContinue').disabled = invalid.length > 0;
+    $('buildComponentsSummary').textContent = invalid.length ? 'Check the highlighted print quantities. Use whole numbers between 0 and the required quantity.'
+      : `${chosen.length} of ${parts.length} sub-part entries selected · ${quantity} parts`;
     $('buildComponentsContinue').textContent = chosen.length ? `Continue with ${quantity} sub-parts` : 'Continue with top-level files only';
-    rememberBuildComponentDraft(scope, selection());
+    if (!invalid.length) rememberBuildComponentDraft(scope, selection(true));
+    return invalid.length === 0;
   };
   update();
   return new Promise(resolve => {
@@ -796,20 +833,34 @@ function confirmBuildComponents(review, scope) {
       $('buildComponentsCancel').removeEventListener('click', cancel);
       $('buildComponentsContinue').removeEventListener('click', proceed);
       $('buildComponentsGroups').removeEventListener('change', change);
+      $('buildComponentsGroups').removeEventListener('input', input);
       dialog.removeEventListener('cancel', cancel);
       dialog.close(); resolve(accepted ? selection() : null);
     };
     const cancel = event => { event?.preventDefault(); finish(false); };
-    const proceed = () => finish(true);
+    const proceed = () => { if (update()) finish(true); };
     const change = event => {
       const key = event.target?.dataset?.buildComponentKey;
-      if (!parts.some(part => part.key === key)) return;
-      if (event.target.checked) selected.add(key); else selected.delete(key);
+      const part = parts.find(part => part.key === key);
+      if (!part) return;
+      const quantity = readQuantity(part);
+      if (quantity > 0) previousPositive.set(key, quantity);
+      quantities.set(key, String(event.target.checked ? previousPositive.get(key) || part.quantity : 0));
+      update();
+    };
+    const input = event => {
+      const key = event.target?.dataset?.buildComponentQuantity;
+      const part = parts.find(part => part.key === key);
+      if (!part) return;
+      quantities.set(key, event.target.value);
+      const quantity = readQuantity(part);
+      if (quantity > 0) previousPositive.set(key, quantity);
       update();
     };
     $('buildComponentsCancel').addEventListener('click', cancel);
     $('buildComponentsContinue').addEventListener('click', proceed);
     $('buildComponentsGroups').addEventListener('change', change);
+    $('buildComponentsGroups').addEventListener('input', input);
     dialog.addEventListener('cancel', cancel);
     dialog.showModal();
   });
@@ -821,15 +872,20 @@ async function checkBuildComponents(operation, extra = {}) {
     method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(scope),
   }));
   const review = data.componentReview;
+  if (review?.quantitySelectionVersion !== 1) {
+    throw new Error('This server needs the sub-part quantity update before preparing builds. Refresh after the update; no file checks or builds were started.');
+  }
   if (!review?.fingerprint || !Array.isArray(review.groups) || review.groups.some(group => !Array.isArray(group.parts)
-    || group.parts.some(part => typeof part.key !== 'string' || !part.key || !Number.isSafeInteger(part.quantity) || part.quantity < 1))) {
+    || group.parts.some(part => typeof part.key !== 'string' || !part.key || !Number.isSafeInteger(part.quantity) || part.quantity < 1
+      || part.suggestedQuantity !== undefined && (!Number.isSafeInteger(part.suggestedQuantity)
+        || part.suggestedQuantity < 0 || part.suggestedQuantity > part.quantity)))) {
     throw new Error('The sub-part list was incomplete. No file checks or builds were started. Refresh and try again.');
   }
   const selected = await confirmBuildComponents(review, scope);
   if (!selected) setBuildStatus('Build preparation cancelled. No file checks or PreForm work were started.', 'info');
   return selected;
 }
-const isBuildComponentSelectionError = error => ['PREFORM_COMPONENT_SELECTION_REQUIRED', 'PREFORM_COMPONENT_SELECTION_STALE'].includes(error?.data?.code);
+const isBuildComponentSelectionError = error => ['PREFORM_COMPONENT_SELECTION_REQUIRED', 'PREFORM_COMPONENT_SELECTION_STALE', 'PREFORM_COMPONENT_QUANTITY_INVALID'].includes(error?.data?.code);
 function confirmMissingBuildFiles(preflight) {
   const missing = preflight.missingFiles || [];
   const dialog = $('buildPreflightDialog');
@@ -876,7 +932,7 @@ async function checkBuildFiles(operation, extra = {}) {
 function showBuildPreparationError(error, navigate = true) {
   setBuildStatus(error.message, 'error');
   if (isBuildComponentSelectionError(error)) {
-    forgetBuildComponentDraft(activeBuildOperation);
+    if (error.data.code !== 'PREFORM_COMPONENT_QUANTITY_INVALID') forgetBuildComponentDraft(activeBuildOperation);
     setBuildStatus(`${error.message} Review the sub-part choices again using ${activeBuildOperation === 'fill_queue' ? 'Try selected queued jobs' : 'Prepare new builds'}. No PreForm work was started.`, 'warning');
   } else if (error.data?.code === 'PRINT_ORIENTATION_REQUIRED') {
     if (navigate) openBuildOrientations(error.data.orientationRequired || []);

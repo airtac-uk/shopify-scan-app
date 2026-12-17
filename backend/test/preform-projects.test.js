@@ -252,6 +252,23 @@ test('legacy projects without explicit child selection return no component exclu
   assert.deepEqual(f.store.getPreformQueueItemComponentSelections({ shop: 'shop-a' }), {});
 });
 
+test('component selection lookup exposes partial and zero quantities while retaining the original saved source signature', t => {
+  const source = { ...card(1), childItems: [{ sku: 'B', quantity: 4, preformBuildQuantity: 2, preformBuildExcluded: false },
+    { sku: 'SMALL', quantity: 6, preformBuildQuantity: 0, preformBuildExcluded: true }] };
+  const f = fixture(t, { queueItems: [source] });
+  const original = source.childItems.map(({ preformBuildExcluded, preformBuildQuantity, ...child }) => child);
+  f.db.prepare('UPDATE print_queue_items SET childItemsJson=? WHERE shop=? AND id=?').run(JSON.stringify(original), 'shop-a', 1);
+  const snapshot = f.store.getPreformProject({ shop: 'shop-a', id: f.project.id });
+  const saved = f.store.savePreformProjectRecord({ shop: 'shop-a', id: snapshot.id,
+    manifest: snapshot.manifest, expectedRevision: snapshot.revision });
+  const expected = { projectId: saved.id, childItems: [{ index: 0, sku: 'B', preformBuildQuantity: 2, preformBuildExcluded: false },
+    { index: 1, sku: 'SMALL', preformBuildQuantity: 0, preformBuildExcluded: true }] };
+  assert.deepEqual(f.store.getPreformQueueItemComponentSelection({ shop: 'shop-a', id: 1 }), expected);
+  assert.deepEqual(f.store.getPreformQueueItemComponentSelections({ shop: 'shop-a' }), { 1: expected });
+  assert.equal(saved.manifest.sourceQueueItems[0].childItems[0].quantity, 4);
+  assert.deepEqual(JSON.parse(f.db.prepare('SELECT childItemsJson FROM print_queue_items WHERE id=1').get().childItemsJson), original);
+});
+
 test('a partial build cannot be released or downloaded as ready', async (t) => {
   const f = fixture(t);
   await assert.rejects(f.act('release'), /90% height and 20%/);

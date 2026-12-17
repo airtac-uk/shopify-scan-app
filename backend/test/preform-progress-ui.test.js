@@ -34,7 +34,7 @@ function fixture({ stored = new Map(), script } = {}) {
       calls.push({ url, options });
       if (state.error && url.startsWith('/api/preform-tasks/')) throw new Error(state.error);
       let data;
-      if (url.endsWith('/preform-components')) data = { success: true, componentReview: { fingerprint: 'checked-components', groups: [], componentCount: 0, componentQuantity: 0 } };
+      if (url.endsWith('/preform-components')) data = { success: true, componentReview: { quantitySelectionVersion: 1, fingerprint: 'checked-components', groups: [], componentCount: 0, componentQuantity: 0 } };
       else if (url.endsWith('/preform-preflight')) data = { success: true, preflight: { fingerprint: 'checked-files', missingFiles: [], orientationRequired: [] } };
       else if (url.startsWith('/api/preform-tasks/')) data = { success: true, task: state.current };
       else if (options.method === 'POST') data = state.postError ? { success: false, ...state.postError } : { success: true, task: state.postTask };

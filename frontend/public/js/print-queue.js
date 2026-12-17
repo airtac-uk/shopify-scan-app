@@ -311,16 +311,23 @@ function getItemLabel(item) {
   return sku || String(item?.title || '').trim() || `Print item ${item?.id || ''}`;
 }
 
+function getPrintComponentQuantity(part) {
+  const requested = Math.max(1, Number(part?.quantity) || 1);
+  return Number.isSafeInteger(part?.preformBuildQuantity) && part.preformBuildQuantity >= 0 && part.preformBuildQuantity <= requested
+    ? part.preformBuildQuantity : requested;
+}
+
 function getPrintItemTotalQuantity(item) {
   const ownQuantity = Math.max(1, Number(item?.quantity) || 1);
   const childQuantity = (Array.isArray(item?.childItems) ? item.childItems : [])
     .filter(childItem => childItem.preformBuildExcluded !== true)
-    .reduce((sum, childItem) => sum + Math.max(1, Number(childItem?.quantity) || 1), 0);
+    .reduce((sum, childItem) => sum + getPrintComponentQuantity(childItem), 0);
   return ownQuantity + childQuantity;
 }
 
 function getPrintItemPartCount(item) {
-  return 1 + (Array.isArray(item?.childItems) ? item.childItems : []).filter(child => child.preformBuildExcluded !== true).length;
+  return 1 + (Array.isArray(item?.childItems) ? item.childItems : [])
+    .filter(child => child.preformBuildExcluded !== true && getPrintComponentQuantity(child) > 0).length;
 }
 
 function formatPartQuantity(count) {
@@ -732,7 +739,7 @@ function getPutAwayPartsForItem(item) {
   }
 
   childItems.forEach((childItem, index) => {
-    if (childItem.preformBuildExcluded === true) return;
+    if (childItem.preformBuildExcluded === true || getPrintComponentQuantity(childItem) === 0) return;
     const childSku = String(childItem?.sku || '').trim();
     if (!childSku) return;
     parts.push({
@@ -741,7 +748,7 @@ function getPutAwayPartsForItem(item) {
       sku: childSku,
       title: String(childItem.title || childSku).trim(),
       typeRaw: String(childItem.typeRaw || 'UNKNOWN').trim().toUpperCase(),
-      quantity: Math.max(1, Number(childItem.quantity) || 1),
+      quantity: getPrintComponentQuantity(childItem),
       location: getPrintPartLocation(childSku, childItem.location),
       customFileUrl: '',
     });
@@ -1493,9 +1500,10 @@ function renderQueueCard(item) {
           >
             ${childItems.map((childItem) => {
               const childLocation = String(childItem.location || getCatalogLocationForSku(childItem.sku)).trim();
+              const printQuantity = getPrintComponentQuantity(childItem);
               const childRightLabel = childItem.preformBuildExcluded === true ? 'Not in build' : isComplete
                 ? (childLocation || '-')
-                : `x${childItem.quantity}`;
+                : `x${printQuantity}${printQuantity !== Number(childItem.quantity) ? ` of ${childItem.quantity}` : ''}`;
               const childRightClass = isComplete || childItem.preformBuildExcluded === true
                 ? 'print-queue-card__child-location'
                 : 'print-queue-card__child-qty';

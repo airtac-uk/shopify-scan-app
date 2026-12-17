@@ -8,6 +8,7 @@ const Database = require('better-sqlite3');
 const { createPreformProjectStore } = require('../preformProjects');
 const { createPreformTaskStore } = require('../preformTasks');
 const { createPreformTaskRunner } = require('../preformTaskRunner');
+const { createPreformComponentChoicesStore } = require('../preformComponentChoicesStore');
 const { createPreformProjectRouter, savePreparedPreformProject, prepareAndSavePreformProject } = require('../preformProjectRoutes');
 const { preformDownloadName } = require('../preformBuildNames');
 
@@ -44,7 +45,7 @@ function fixture(t, { remote = true, failUpdate = false, failCommit = false, art
       parts: [{ sku: 'A', quantity: 1, queueItemIds: [1] }], previews: { queued: files.queued, overstock: files.overstock } }],
   };
   configureManifest(manifest);
-  const store = { ...createPreformProjectStore(db), ...createPreformTaskStore(db) },
+  const store = { ...createPreformProjectStore(db), ...createPreformTaskStore(db), ...createPreformComponentChoicesStore(db) },
     taskRunner = createPreformTaskRunner({ store }), sent = [], updates = [], flags = [], acknowledgments = [], sheetReads = [],
     orientationLookups = [], recoveryCalls = [], componentSheetReads = [], orientationRequests = new Map();
   let project = store.savePreformProjectRecord({ shop, id: manifest.buildId, manifest });
@@ -735,6 +736,7 @@ test('component review is authenticated and shows live parent and per-source chi
   assert.equal(response.headers['Cache-Control'], 'private, no-store');
   const review = response.data.componentReview;
   assert.match(review.fingerprint, /^[a-f0-9]{64}$/);
+  assert.equal(review.quantitySelectionVersion, 1);
   assert.equal(review.componentCount, 4);
   assert.equal(review.componentQuantity, 9);
   assert.equal(review.groups.length, 1);
@@ -798,6 +800,28 @@ for (const operation of ['prepare', 'fill_queue']) {
     assert.equal(f.updates.length, 0);
     assert.equal(f.store.getCurrentPreformTask({ shop }), null);
   });
+
+  test(`${operation} rejects an excessive component quantity before checking files or accepting a task`, async t => {
+    const f = fixture(t);
+    addComponentCard(f);
+    f.service.getPreformBuildPreflight = () => assert.fail('Invalid quantities must precede file checks');
+    const body = { operation, projectId: f.project().id, revision: 1, queueItemIds: [2], async: true };
+    const response = await f.call('POST', '/api/print-queue/preform-components', { body });
+    const review = response.data.componentReview, part = review.groups[0].parts.find(part => part.sku === 'SHIM');
+    const componentSelection = { fingerprint: review.fingerprint, selectedKeys: [part.key],
+      quantities: [{ key: part.key, quantity: part.quantity + 1 }] };
+    const checked = await f.call('POST', '/api/print-queue/preform-preflight', { body: { ...body, componentSelection } });
+    assert.equal(checked.status, 400);
+    assert.equal(checked.data.code, 'PREFORM_COMPONENT_QUANTITY_INVALID');
+    if (operation === 'fill_queue') {
+      const action = await f.call('POST', '/api/preform-projects/:id/actions', { body: { ...body, componentSelection } });
+      assert.equal(action.status, 400);
+      assert.equal(action.data.code, 'PREFORM_COMPONENT_QUANTITY_INVALID');
+    }
+    assert.equal(f.orientationLookups.length, 0);
+    assert.equal(f.updates.length, 0);
+    assert.equal(f.store.getCurrentPreformTask({ shop }), null);
+  });
 }
 
 test('fill-queue action cannot bypass component review by directly requesting an asynchronous build', async t => {
@@ -831,6 +855,8 @@ test('fill-queue carries selected components through file preflight and durable 
   const review = response.data.componentReview;
   const componentSelection = { fingerprint: review.fingerprint,
     selectedKeys: review.groups.flatMap(group => group.parts.filter(part => part.sku === 'SHIM').map(part => part.key)) };
+  componentSelection.quantities = [{ key: componentSelection.selectedKeys[0], quantity: 1 },
+    { key: review.groups[0].parts.find(part => part.sku === 'PIN').key, quantity: 0 }];
   const fileChecks = [];
   f.service.getPreformBuildPreflight = async args => {
     fileChecks.push(clone(args));
@@ -855,10 +881,104 @@ test('fill-queue carries selected components through file preflight and durable 
   assert.equal(item.quantity, 2);
   assert.deepEqual(item.childItems.map(part => [part.sku, part.quantity, part.preformBuildExcluded]),
     [['SHIM', 4, false], ['PIN', 2, true]]);
+  assert.equal(item.childItems[0].preformBuildQuantity, 1);
+  assert.equal(item.childItems[1].preformBuildQuantity, 0);
+  assert.ok(fileChecks.every(check => check.items[0].childItems[0].preformBuildQuantity === 1));
   assert.ok(fileChecks.every(check => check.items[0].childItems[1].preformBuildExcluded === true));
   assert.ok(f.orientationLookups.every(skus => !skus.includes('PIN')));
   assert.equal(f.flags.length, 0);
   assert.deepEqual(JSON.parse(f.db.prepare('SELECT childItemsJson FROM print_queue_items WHERE id=2').get().childItemsJson),
     [{ sku: 'SHIM', parentSku: 'ADAPTER', quantity: 4 }, { sku: 'PIN', parentSku: 'ADAPTER', quantity: 2 }],
     'selection is a build decision and does not edit the queued part requirements');
+});
+
+test('loading a component review and rejecting invalid quantities do not remember an unconfirmed choice', async t => {
+  const f = fixture(t);
+  addComponentCard(f);
+  const body = { operation: 'prepare' };
+  const first = await f.call('POST', '/api/print-queue/preform-components', { body });
+  const second = await f.call('POST', '/api/print-queue/preform-components', { body });
+  assert.equal(first.status, 200);
+  assert.deepEqual(second.data.componentReview, first.data.componentReview);
+  assert.ok(first.data.componentReview.groups[0].parts.every(part => part.suggestedQuantity === undefined));
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM preform_component_choices').get().count, 0);
+  const review = first.data.componentReview, part = review.groups[0].parts.find(part => part.sku === 'SHIM');
+  const rejected = await f.call('POST', '/api/print-queue/preform-preflight', { body: { ...body,
+    componentSelection: { fingerprint: review.fingerprint, selectedKeys: [part.key],
+      quantities: [{ key: part.key, quantity: part.quantity + 1 }] },
+  } });
+  assert.equal(rejected.status, 400);
+  assert.equal(rejected.data.code, 'PREFORM_COMPONENT_QUANTITY_INVALID');
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM preform_component_choices').get().count, 0);
+});
+
+test('confirmed component quantities survive an orientation failure and subsequent review is read-only', async t => {
+  const f = fixture(t);
+  addComponentCard(f);
+  const body = { operation: 'fill_queue', projectId: f.project().id, revision: 1, queueItemIds: [2], async: true };
+  const response = await f.call('POST', '/api/print-queue/preform-components', { body });
+  const review = response.data.componentReview, shim = review.groups[0].parts.find(part => part.sku === 'SHIM');
+  const componentSelection = { fingerprint: review.fingerprint, selectedKeys: [shim.key],
+    quantities: [{ key: shim.key, quantity: 1 }] };
+  f.service.getPreformBuildPreflight = async ({ scope }) => require('../preformFilePreflight').createPreformFileCheck({ scope,
+    entries: [{ sku: 'SHIM', sourceType: 'catalog', quantity: 1, status: 'orientation_required',
+      driveFile: { id: 'test-shim', name: 'SHIM.stl', modifiedTime: 'v1' } }] });
+  const failed = await f.call('POST', '/api/preform-projects/:id/actions', { body: { ...body, componentSelection } });
+  assert.equal(failed.status, 409);
+  assert.equal(failed.data.code, 'PRINT_ORIENTATION_REQUIRED');
+  assert.equal(f.updates.length, 0);
+  assert.equal(f.store.getCurrentPreformTask({ shop }), null);
+  const remembered = f.db.prepare('SELECT * FROM preform_component_choices WHERE shop=? AND queueItemId=2').get(shop);
+  assert.ok(remembered);
+  const retried = await f.call('POST', '/api/print-queue/preform-components', { body });
+  assert.equal(retried.status, 200);
+  assert.equal(retried.data.componentReview.fingerprint, review.fingerprint,
+    'suggestions cannot invalidate the receipt that saved them');
+  assert.deepEqual(retried.data.componentReview.groups[0].parts.map(part => [part.sku, part.quantity, part.suggestedQuantity]),
+    [['PIN', 2, 0], ['SHIM', 4, 1]]);
+  assert.deepEqual(f.db.prepare('SELECT * FROM preform_component_choices WHERE shop=? AND queueItemId=2').get(shop), remembered,
+    'simply reopening the review must not update confirmation metadata');
+});
+
+test('confirmed preflight quantities are suggested after returning the same queue card but never inherited by a new card', async t => {
+  const f = fixture(t);
+  addComponentCard(f);
+  const body = { operation: 'prepare' };
+  const response = await f.call('POST', '/api/print-queue/preform-components', { body });
+  const review = response.data.componentReview, shim = review.groups[0].parts.find(part => part.sku === 'SHIM');
+  const componentSelection = { fingerprint: review.fingerprint, selectedKeys: [shim.key],
+    quantities: [{ key: shim.key, quantity: 1 }] };
+  const checked = await f.call('POST', '/api/print-queue/preform-preflight', { body: { ...body, componentSelection } });
+  assert.equal(checked.status, 200);
+  const confirmed = await f.call('POST', '/api/print-queue/preform-components', { body });
+  assert.deepEqual(confirmed.data.componentReview.groups[0].parts.map(part => [part.sku, part.suggestedQuantity]),
+    [['PIN', 0], ['SHIM', 1]]);
+  assert.equal(confirmed.data.componentReview.fingerprint, review.fingerprint);
+
+  const fillBody = { operation: 'fill_queue', projectId: f.project().id, queueItemIds: [2] };
+  const fillReview = (await f.call('POST', '/api/print-queue/preform-components', { body: fillBody })).data.componentReview;
+  const fillSelection = { ...componentSelection, fingerprint: fillReview.fingerprint };
+  f.service.updateSavedPreformProject = async args => {
+    f.updates.push(args);
+    const manifest = clone(args.project.manifest);
+    manifest.sourceQueueItems.push(...clone(args.queueItems));
+    manifest.preformBuilds[0].parts.push({ sku: 'ADAPTER', quantity: 2, queueItemIds: [2] },
+      { sku: 'SHIM', quantity: 1, queueItemIds: [2] });
+    manifest.preformBuilds[0].importedCount += 3;
+    return { manifest };
+  };
+  const filled = await f.call('POST', '/api/preform-projects/:id/actions', { body: { ...fillBody, componentSelection: fillSelection } });
+  assert.equal(filled.status, 200);
+  assert.ok(f.store.getPrintBuildReservations({ shop })[2]);
+  const returned = await f.call('POST', '/api/preform-projects/:id/actions', { body: { operation: 'return_to_queue' } });
+  assert.equal(returned.status, 200);
+  assert.equal(f.store.getPrintBuildReservations({ shop })[2], undefined);
+  addComponentCard(f, { id: 3 });
+  const fresh = await f.call('POST', '/api/print-queue/preform-components', { body });
+  assert.equal(fresh.status, 200);
+  const parts = fresh.data.componentReview.groups.find(group => group.sku === 'ADAPTER').parts;
+  assert.deepEqual(parts.filter(part => part.queueItemId === 2).map(part => [part.sku, part.suggestedQuantity]),
+    [['PIN', 0], ['SHIM', 1]]);
+  assert.ok(parts.filter(part => part.queueItemId === 3).every(part => part.suggestedQuantity === undefined),
+    'a new request for the same SKUs needs its own operator decision');
 });

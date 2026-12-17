@@ -20,7 +20,7 @@ function fixture() {
       { sku: 'SHIM', parentSku: 'ADAPTER', quantity: 4 },
       { sku: 'PIN', parentSku: 'ADAPTER', quantity: 2 },
     ] }], sheet: { skuMap: new Map() }, fileChecks: [], orientationLookups: [], flags: [],
-    workerCalls: [], saved: [], tasks: [], badFile: null };
+    workerCalls: [], saved: [], tasks: [], choiceSaves: [], badFile: null };
   let handler;
   const store = {
     getActivePrintQueueItems: () => clone(f.items), getPrintBuildReservations: () => ({}),
@@ -28,6 +28,7 @@ function fixture() {
     getPrintPartOrientationsForSkus: ({ skus }) => { f.orientationLookups.push([...skus]); return {}; },
     flagPrintOrientationRequests: args => { f.flags.push(args); return args.requirements; },
     getOpenAwaitingPartsItemsForSkus: () => [],
+    savePreformComponentChoices: args => { f.choiceSaves.push(clone(args)); },
     savePreformProjectRecord: args => {
       f.saved.push(clone(args));
       return { id: args.id, revision: 1, manifest: args.manifest, createdAt: '2026-12-17T12:00:00Z' };
@@ -127,6 +128,8 @@ for (const status of ['missing', 'orientation_required']) {
     assert.deepEqual(f.orientationLookups.map(skus => [...skus].sort()), [['ADAPTER', 'SHIM'], ['ADAPTER', 'SHIM']]);
     assert.deepEqual(f.fileChecks[0].items[0].childItems.map(part => [part.sku, part.preformBuildExcluded]),
       [['SHIM', false], ['PIN', true]]);
+    assert.equal(f.workerCalls[0].items[0].childItems[0].preformBuildQuantity, 4,
+      'legacy selected-key receipts still print the full component requirement');
     assert.equal(f.flags.length, 0);
     const source = f.saved[0].manifest.sourceQueueItems[0];
     assert.equal(source.quantity, 2);
@@ -139,18 +142,57 @@ for (const status of ['missing', 'orientation_required']) {
 test('prepare keeps its selected receipt through async dispatch and revalidates it before execution', async () => {
   const f = fixture();
   const componentSelection = f.selection(['SHIM']);
+  componentSelection.quantities = [{ key: componentSelection.selectedKeys[0], quantity: 1 }];
   const accepted = await f.call({ componentSelection, async: true });
   assert.equal(accepted.status, 202);
   assert.deepEqual(f.tasks[0].componentSelection, componentSelection);
   assert.equal(f.workerCalls.length, 0);
   const completed = await f.call({ ...f.tasks[0], async: false }, true);
   assert.equal(completed.status, 200);
+  assert.equal(f.workerCalls[0].items[0].childItems[0].quantity, 4);
+  assert.equal(f.workerCalls[0].items[0].childItems[0].preformBuildQuantity, 1);
   assert.equal(f.workerCalls[0].items[0].childItems[1].preformBuildExcluded, true);
+  assert.equal(f.saved[0].manifest.sourceQueueItems[0].childItems[0].quantity, 4);
+  assert.equal(f.saved[0].manifest.sourceQueueItems[0].childItems[0].preformBuildQuantity, 1);
   f.items[0].quantity += 1;
   const stale = await f.call({ ...f.tasks[0], async: false }, true);
   assert.equal(stale.status, 409);
   assert.equal(stale.data.code, 'PREFORM_COMPONENT_SELECTION_STALE');
   assert.equal(f.workerCalls.length, 1);
+});
+
+for (const quantity of [-1, 0, 1.5, 5, '2', null]) {
+  test(`prepare rejects component quantity ${JSON.stringify(quantity)} before files, tasks or worker calls`, async () => {
+    const f = fixture();
+    const componentSelection = f.selection(['SHIM']);
+    componentSelection.quantities = [{ key: componentSelection.selectedKeys[0], quantity }];
+    const result = await f.call({ componentSelection, async: true });
+    assert.equal(result.status, 400);
+    assert.equal(result.data.code, 'PREFORM_COMPONENT_QUANTITY_INVALID');
+    assert.equal(f.fileChecks.length, 0);
+    assert.equal(f.orientationLookups.length, 0);
+    assert.equal(f.tasks.length, 0);
+    assert.equal(f.workerCalls.length, 0);
+    assert.equal(f.saved.length, 0);
+    assert.equal(f.choiceSaves.length, 0);
+  });
+}
+
+test('a valid prepare quantity is remembered even when orientation requirements stop the build', async () => {
+  const f = fixture();
+  f.badFile = { sku: 'SHIM', status: 'orientation_required' };
+  const componentSelection = f.selection(['SHIM']);
+  componentSelection.quantities = [{ key: componentSelection.selectedKeys[0], quantity: 1 }];
+  const result = await f.call({ componentSelection, async: true });
+  assert.equal(result.status, 409);
+  assert.equal(result.data.code, 'PRINT_ORIENTATION_REQUIRED');
+  assert.equal(f.choiceSaves.length, 1);
+  assert.deepEqual(f.choiceSaves[0].selection, componentSelection);
+  assert.equal(f.choiceSaves[0].items[0].childItems[0].quantity, 4);
+  assert.equal(f.choiceSaves[0].items[0].childItems[0].preformBuildQuantity, undefined,
+    'the remembered choice is validated against the original queue source');
+  assert.equal(f.tasks.length, 0);
+  assert.equal(f.workerCalls.length, 0);
 });
 
 test('prepare still starts automatically when queued work has no child components', async () => {

@@ -136,9 +136,11 @@ function createPreformProjectStore(db) {
     for (const record of records) {
       const source = projects.get(record.projectId)?.get(Number(record.queueItemId));
       const children = source?.childItems || [];
-      if (!children.some(child => Object.prototype.hasOwnProperty.call(child, 'preformBuildExcluded'))) continue;
+      if (!children.some(child => Object.prototype.hasOwnProperty.call(child, 'preformBuildExcluded')
+        || Object.prototype.hasOwnProperty.call(child, 'preformBuildQuantity'))) continue;
       result[record.queueItemId] = { projectId: record.projectId, childItems: children.map((child, index) => ({ index,
-        sku: String(child.sku || '').trim().toUpperCase(), preformBuildExcluded: child.preformBuildExcluded === true })) };
+        sku: String(child.sku || '').trim().toUpperCase(), preformBuildExcluded: child.preformBuildExcluded === true,
+        ...(Object.prototype.hasOwnProperty.call(child, 'preformBuildQuantity') ? { preformBuildQuantity: child.preformBuildQuantity } : {}) })) };
     }
     return result;
   }

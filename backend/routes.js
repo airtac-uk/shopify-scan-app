@@ -2670,7 +2670,9 @@ function attachPreformQueueComponentSelection(item, selection) {
   return { ...item, childItems: (item.childItems || []).map((child, index) => {
     const saved = children.get(index);
     return saved && normalizeSku(saved.sku) === normalizeSku(child.sku)
-      ? { ...child, preformBuildExcluded: saved.preformBuildExcluded === true } : child;
+      ? { ...child, preformBuildExcluded: saved.preformBuildExcluded === true,
+        ...(Object.prototype.hasOwnProperty.call(saved, 'preformBuildQuantity')
+          ? { preformBuildQuantity: saved.preformBuildQuantity } : {}) } : child;
   }) };
 }
 
@@ -6469,9 +6471,12 @@ router.post('/api/print-queue/preform-build', async function preparePrintQueueBu
     const reservations = sessionsStore.getPrintBuildReservations({ shop: auth.shop });
     const eligibleItems = queueItems.filter((item) => isPreformQueueItemEligible(item) && item.stageKey === DEFAULT_PRINT_QUEUE_STAGE && !reservations[item.id]);
     const componentReview = createPreformComponentReview({ items: eligibleItems, skuMap: sheet.skuMap,
+      choices: sessionsStore.getPreformComponentChoices?.({ shop: auth.shop, items: eligibleItems }) || {},
       scope: getPreformComponentScope({ shop: auth.shop, operation: 'prepare', items: eligibleItems }) });
     const needsPrintedItems = applyPreformComponentSelection({ items: eligibleItems, review: componentReview,
       selection: req.body?.componentSelection });
+    sessionsStore.savePreformComponentChoices?.({ shop: auth.shop, items: eligibleItems, review: componentReview,
+      selection: req.body?.componentSelection, userId: auth.userId });
     if (!needsPrintedItems.length) {
       return res.status(400).json({
         success: false,

@@ -3,7 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const fetch = require('node-fetch');
 const { normalizeSku } = require('./pickListService');
-const { isPreformQueueItemEligible, isManualCadQueueItem } = require('./printQueueService');
+const { isPreformQueueItemEligible, isManualCadQueueItem, getPreformChildBuildQuantity } = require('./printQueueService');
 const { getBuildReadiness, projectError } = require('./preformProjects');
 const { createPreformCaging, cleanCageJob } = require('./preformCaging');
 const { rebuildCagedTopUp } = require('./preformCageTopUp');
@@ -835,18 +835,20 @@ function expandQueueItemToBuildParts(item) {
   (Array.isArray(item?.childItems) ? item.childItems : []).forEach((childItem) => {
     const sku = normalizeSku(childItem?.sku);
     if (!sku || childItem.isRework || childItem.preformBuildExcluded === true) return;
+    const buildQuantity = getPreformChildBuildQuantity(childItem);
+    if (!buildQuantity) return;
     parts.push({
       sourceType: 'catalog',
       sku,
       title: String(childItem.title || sku).trim(),
       typeRaw: String(childItem.typeRaw || '').trim(),
       requiresCage: childItem.requiresCage === true,
-      quantity: Math.max(1, Number(childItem.quantity) || 1),
+      quantity: buildQuantity,
       queueItemIds: Number.isFinite(queueItemId) ? [queueItemId] : [],
-      planningSources: [{ queueItemId, quantity: Math.max(1, Number(childItem.quantity) || 1),
+      planningSources: [{ queueItemId, quantity: buildQuantity,
         familyKey: normalizeSku(item.rootSku || item.sku || childItem.parentSku || sku), queuedAt: item.createdAt || null,
         rootSku: normalizeSku(item.rootSku || item.sku), parentSku: normalizeSku(childItem.parentSku || item.sku),
-        bundleMultiplier: Number(childItem.quantity) / Math.max(1, Number(item.quantity) || 1) }],
+        bundleMultiplier: buildQuantity / Math.max(1, Number(item.quantity) || 1) }],
     });
   });
 

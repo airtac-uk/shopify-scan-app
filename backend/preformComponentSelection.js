@@ -25,13 +25,18 @@ function sourceSnapshot(item) {
     stageKey: item.stageKey, customFileName: item.customFileName, customFileUrl: item.customFileUrl,
     childItems: (item.childItems || []).map(part) };
 }
+function getPreformComponentSourceSignature(item) {
+  const part = value => ({ sku: skuKey(value.sku), parentSku: skuKey(value.parentSku), quantity: quantity(value.quantity) });
+  return crypto.createHash('sha256').update(JSON.stringify(stable({ id: Number(item.id), ...part(item),
+    rootSku: skuKey(item.rootSku), childItems: (item.childItems || []).map(part) }))).digest('hex');
+}
 
 function getPreformComponentScope({ shop, operation = 'prepare', project = null, items = [] } = {}) {
   return { shop, operation, projectId: project?.id || null, revision: project?.revision || null,
     queueItemIds: items.map(item => Number(item.id)).sort((a, b) => a - b) };
 }
 
-function createPreformComponentReview({ items = [], skuMap = new Map(), scope = {} } = {}) {
+function createPreformComponentReview({ items = [], skuMap = new Map(), scope = {}, choices = {} } = {}) {
   const groups = new Map();
   for (const item of items) {
     if (isManualCadQueueItem(item)) continue;
@@ -41,6 +46,8 @@ function createPreformComponentReview({ items = [], skuMap = new Map(), scope = 
       if (!childSku || (row ? canReworkSheetRow(row) : child.isRework)) return [];
       return [{ key: componentKey(item, childIndex, child), queueItemId: Number(item.id), childIndex,
         sku: childSku, title: String(row?.title || child.title || childSku).trim(), quantity: quantity(child.quantity),
+        ...(Object.prototype.hasOwnProperty.call(choices, componentKey(item, childIndex, child))
+          ? { suggestedQuantity: choices[componentKey(item, childIndex, child)] } : {}),
         ...locations(row, child) }];
     });
     if (!parts.length) continue;
@@ -56,16 +63,18 @@ function createPreformComponentReview({ items = [], skuMap = new Map(), scope = 
     group.parts.sort((a, b) => a.sku.localeCompare(b.sku) || a.queueItemId - b.queueItemId || a.childIndex - b.childIndex);
   }
   const sources = items.map(sourceSnapshot).sort((a, b) => a.id - b.id);
-  const fingerprint = crypto.createHash('sha256').update(JSON.stringify(stable({ version: 1, scope, sources, groups: grouped }))).digest('hex');
-  return { fingerprint, groups: grouped, componentCount: grouped.reduce((sum, group) => sum + group.parts.length, 0),
+  const receiptGroups = grouped.map(group => ({ ...group,
+    parts: group.parts.map(({ suggestedQuantity, ...part }) => part) }));
+  const fingerprint = crypto.createHash('sha256').update(JSON.stringify(stable({ version: 1, scope, sources, groups: receiptGroups }))).digest('hex');
+  return { fingerprint, quantitySelectionVersion: 1, groups: grouped, componentCount: grouped.reduce((sum, group) => sum + group.parts.length, 0),
     componentQuantity: grouped.reduce((sum, group) => sum + group.parts.reduce((total, part) => total + part.quantity, 0), 0) };
 }
 
-function applyPreformComponentSelection({ items = [], review, selection } = {}) {
+function resolvePreformComponentQuantities({ review, selection } = {}) {
   if (!review || !/^[a-f0-9]{64}$/.test(review.fingerprint || '') || !Array.isArray(review.groups)) {
     throw selectionError('Review the sub-SKUs before preparing builds.', 'PREFORM_COMPONENT_SELECTION_REQUIRED');
   }
-  const candidates = new Set((review?.groups || []).flatMap(group => group.parts || []).map(part => part.key));
+  const candidates = new Map((review?.groups || []).flatMap(group => group.parts || []).map(part => [part.key, part]));
   if (candidates.size && (!selection || !Array.isArray(selection.selectedKeys) || !selection.fingerprint)) {
     throw selectionError('Review the sub-SKUs and choose which parts to print before preparing builds.', 'PREFORM_COMPONENT_SELECTION_REQUIRED');
   }
@@ -75,10 +84,29 @@ function applyPreformComponentSelection({ items = [], review, selection } = {}) 
     throw selectionError('The parts review changed. Refresh the review and choose the sub-SKUs again.', 'PREFORM_COMPONENT_SELECTION_STALE');
   }
   const selected = new Set(selection?.selectedKeys || []);
+  const result = new Map([...candidates].map(([key, part]) => [key, selected.has(key) ? part.quantity : 0]));
+  if (selection?.quantities !== undefined) {
+    const invalid = () => Object.assign(new Error('Enter a whole print quantity between zero and the requested quantity for each sub-SKU. Selected parts must have a positive quantity.'),
+      { status: 400, code: 'PREFORM_COMPONENT_QUANTITY_INVALID' });
+    if (!Array.isArray(selection.quantities) || selection.quantities.length > candidates.size) throw invalid();
+    const seen = new Set();
+    for (const entry of selection.quantities) {
+      if (!entry || typeof entry.key !== 'string' || !candidates.has(entry.key) || seen.has(entry.key)
+        || !Number.isSafeInteger(entry.quantity) || entry.quantity < 0 || entry.quantity > candidates.get(entry.key).quantity
+        || selected.has(entry.key) !== (entry.quantity > 0)) throw invalid();
+      seen.add(entry.key); result.set(entry.key, entry.quantity);
+    }
+  }
+  return result;
+}
+
+function applyPreformComponentSelection({ items = [], review, selection } = {}) {
+  const chosen = resolvePreformComponentQuantities({ review, selection });
   return items.map(item => ({ ...item, childItems: (item.childItems || []).map((child, index) => {
-    const key = componentKey(item, index, child);
-    return { ...child, preformBuildExcluded: !candidates.has(key) || !selected.has(key) };
+    const preformBuildQuantity = chosen.get(componentKey(item, index, child)) || 0;
+    return { ...child, preformBuildQuantity, preformBuildExcluded: preformBuildQuantity === 0 };
   }) })).filter(isPreformQueueItemEligible);
 }
 
-module.exports = { getPreformComponentScope, createPreformComponentReview, applyPreformComponentSelection };
+module.exports = { getPreformComponentScope, createPreformComponentReview, applyPreformComponentSelection,
+  getPreformComponentSourceSignature, resolvePreformComponentQuantities };

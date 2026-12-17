@@ -1336,6 +1336,28 @@ test('explicitly skipped children never require files or orientations and stay e
   assert.equal(manifest.sourceQueueItems[0].childItems[1].quantity, 6, 'full source quantity remains available for signature validation');
 });
 
+test('partial child quantities drive geometry, file checks, planning contributions and pending recovery independently per source', async t => {
+  const f = fixture(t, { files: [file('A'), file('B'), file('SMALL')], capacity: 3 });
+  const items = [item('A', 1, { childItems: [{ sku: 'SMALL', quantity: 6, preformBuildQuantity: 2, preformBuildExcluded: false }] }),
+    item('B', 1, { id: 2, childItems: [{ sku: 'SMALL', quantity: 4, preformBuildQuantity: 1, preformBuildExcluded: false }] })];
+  const check = await f.service.getPreformBuildPreflight({ items, settings: f.settings });
+  assert.equal(check.entries.find(part => part.sku === 'SMALL').quantity, 3);
+  const result = await f.prepare(items);
+  assert.equal(result.manifest.modelInstanceCount, 5);
+  const children = result.manifest.preformBuilds.flatMap(build => build.jobs).filter(job => job.sku === 'SMALL');
+  assert.deepEqual(clean(children.map(job => job.queueItemIds)), [[1], [1], [2]]);
+  const manifest = clean({ ...result.manifest, sourceQueueItems: items });
+  assert.deepEqual(clean(f.service.getPendingPreformProjectParts(manifest)), []);
+  for (const build of manifest.preformBuilds) build.jobs = build.jobs.filter(job => !(job.sku === 'SMALL' && job.queueItemIds[0] === 2));
+  const [pending] = clean(f.service.getPendingPreformProjectParts(manifest));
+  assert.equal(pending.sku, 'SMALL'); assert.equal(pending.quantity, 1);
+  assert.deepEqual(pending.queueItemIds, [2]); assert.equal(pending.planningSources[0].quantity, 1);
+  assert.equal(pending.planningSources[0].queueItemId, 2);
+  const recovery = await f.service.getPreformProjectRecoveryStatus({ manifest, settings: f.settings });
+  assert.deepEqual(clean(recovery.entries.map(part => [part.sku, part.quantity])), [['SMALL', 1]]);
+  assert.deepEqual(items.map(card => card.childItems[0].quantity), [6, 4], 'original source requirements are never resized');
+});
+
 test('skipping every child of a rework root leaves no build work or PreForm calls', async t => {
   const f = fixture(t);
   const result = await f.prepare([item('REWORK', 2, { isRework: true,

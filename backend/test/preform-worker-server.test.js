@@ -94,7 +94,7 @@ test('component-selection capabilities require authentication and do not create 
   assert.equal((await f.request('/v1/capabilities', { authorized: false })).status, 401);
   const capabilities = await f.request('/v1/capabilities');
   assert.equal(capabilities.status, 200);
-  assert.deepEqual(capabilities.data, { success: true, capabilities: { componentSelection: 1 } });
+  assert.deepEqual(capabilities.data, { success: true, capabilities: { componentSelection: 2 } });
   assert.match(capabilities.response.headers.get('cache-control'), /no-store/);
   assert.deepEqual(f.storage.listJobs(), []);
   assert.equal(f.service.calls.length, 0);
@@ -138,7 +138,7 @@ test('prepared manifests retain the original source queue cards for later app re
     return result;
   } } });
   const originalItems = [{ id: 42, sku: 'ORIGINAL', quantity: 2, childItems: [
-    { sku: 'CHILD', quantity: 4, preformBuildExcluded: false },
+    { sku: 'CHILD', quantity: 4, preformBuildExcluded: false, preformBuildQuantity: 1 },
     { sku: 'SKIPPED', quantity: 6, preformBuildExcluded: true },
   ] }];
   const accepted = await f.submit('prepare', { items: originalItems, settings: {} });
@@ -148,6 +148,7 @@ test('prepared manifests retain the original source queue cards for later app re
   assert.deepEqual(f.storage.readJob(accepted.data.job.id).result.manifest.sourceQueueItems, originalItems);
   const replay = await f.request(`/v1/jobs/${accepted.data.job.id}?shop=${shop}`);
   assert.deepEqual(replay.data.job.result.manifest.sourceQueueItems, originalItems);
+  assert.deepEqual(f.service.calls[0].payload.items, originalItems);
   assert.equal(f.service.calls.length, 1);
 });
 

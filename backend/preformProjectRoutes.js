@@ -124,6 +124,7 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, fetchCompo
   const componentSheet = shop => fetchComponentSheet ? fetchComponentSheet({ shop }) : fetchSheet();
   function queueComponentReview(auth, operation, project, items, sheet) {
     return createPreformComponentReview({ items, skuMap: sheet.skuMap,
+      choices: store.getPreformComponentChoices?.({ shop: auth.shop, items }) || {},
       scope: getPreformComponentScope({ shop: auth.shop, operation, project, items }) });
   }
   function load(shop, id) {
@@ -264,7 +265,10 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, fetchCompo
             && !reservations[item.id] && (!requestedIds || requestedIds.has(Number(item.id)))) : [];
       if (['prepare', 'fill_queue'].includes(operation)) {
         const review = queueComponentReview(auth, operation, project, items, sheet);
+        const sourceItems = items;
         items = applyPreformComponentSelection({ items, review, selection: req.body?.componentSelection });
+        store.savePreformComponentChoices?.({ shop: auth.shop, items: sourceItems, review,
+          selection: req.body?.componentSelection, userId: auth.userId });
         if (!items.length) throw projectError('No printable parts were selected. Select the sub-parts you need before continuing.', 400);
       }
       let parts = [];
@@ -473,7 +477,10 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, fetchCompo
           .filter((item) => isPreformQueueItemEligible(item) && item.stageKey === 'needs_printed' && !reservations[item.id] && (!requestedIds || requestedIds.has(Number(item.id))));
         if (!queueItems.length) throw projectError('There are no unallocated queued jobs to add to this build.', 400);
         const review = queueComponentReview(auth, operation, project, queueItems, sheet);
+        const sourceItems = queueItems;
         queueItems = applyPreformComponentSelection({ items: queueItems, review, selection: req.body?.componentSelection });
+        store.savePreformComponentChoices?.({ shop: auth.shop, items: sourceItems, review,
+          selection: req.body?.componentSelection, userId: auth.userId });
         if (!queueItems.length) throw projectError('No printable parts were selected. Select the sub-parts you need before continuing.', 400);
       } else if (!['release', 'rebuild', 'repack'].includes(operation)) throw projectError('Unknown build operation.', 400);
       if (operation === 'release' && getPreformReviewStatus(project).issues.some(issue => issue.code === 'PACKING_INVALID')) {

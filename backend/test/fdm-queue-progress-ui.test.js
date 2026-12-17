@@ -101,7 +101,7 @@ test('SLS manual approval and dragging are unaffected by FDM-only metadata and p
 
 test('SLS components skipped during preparation are labelled and excluded from totals and put-away choices', () => {
   const value = item({ typeRaw: 'SLS', stageKey: 'complete', childItems: [
-    { sku: 'PRINTED-CHILD', quantity: 2, location: 'A-01-B', preformBuildExcluded: false },
+    { sku: 'PRINTED-CHILD', quantity: 6, location: 'A-01-B', preformBuildExcluded: false, preformBuildQuantity: 2 },
     { sku: 'STOCKED-CHILD', quantity: 20, location: 'A-02-B', preformBuildExcluded: true },
   ] });
   const f = fixture('sls', [value]);
@@ -109,10 +109,12 @@ test('SLS components skipped during preparation are labelled and excluded from t
   assert.equal(f.run('getPrintItemPartCount(printQueueItems[0])'), 2);
   assert.deepEqual(JSON.parse(f.run('JSON.stringify(getPutAwayPartsForItem(printQueueItems[0]).map(part => part.sku))')),
     ['TEST-PART', 'PRINTED-CHILD']);
+  assert.equal(f.run('getPutAwayPartsForItem(printQueueItems[0])[1].quantity'), 2);
   const html = f.card(value);
   assert.match(html, /STOCKED-CHILD/);
   assert.match(html, /Not in build/);
   assert.match(html, />2 parts<\/span>/);
+  assert.match(f.card({ ...value, stageKey: 'in_build' }), /x2 of 6/);
 });
 
 test('mixed printer and rework cards offer explicit completion only when the server confirms rework is all that remains', async () => {

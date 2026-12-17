@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SLS Builds</title>
-  <link rel="stylesheet" href="css/style.css?v=build-component-choices-20261217" />
+  <link rel="stylesheet" href="css/style.css?v=build-component-quantities-20261217" />
   <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.164.1/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.164.1/examples/jsm/"}}</script>
   <script src="/js/theme-secret.js" defer></script>
 </head>
@@ -115,7 +115,7 @@
 </main>
 <dialog id="buildComponentsDialog" class="build-preflight-dialog build-components-dialog" aria-labelledby="buildComponentsTitle" aria-describedby="buildComponentsDescription">
   <h2 id="buildComponentsTitle">Choose sub-parts for these builds</h2>
-  <p id="buildComponentsDescription">Check stock, then select only the sub-parts you need to print. Parts with a recorded overstock location start unchecked. Top-level model files are included automatically.</p>
+  <p id="buildComponentsDescription">Check stock, then choose how many of each sub-part to print. Use 0 to skip a part. Parts with a recorded overstock location start unchecked; saved choices apply only to this queued job. Top-level model files are included automatically.</p>
   <p id="buildComponentsChanged" class="build-components-changed" role="status" hidden>The queued parts or their stock information changed. Check the choices again.</p>
   <div id="buildComponentsGroups" class="build-component-groups"></div>
   <p id="buildComponentsSummary" class="build-components-summary" role="status" aria-live="polite"></p>
@@ -136,6 +136,6 @@
 <script src="/js/auth-guard.js"></script>
 <script src="/js/employee-shell.js"></script>
 <script src="/js/preform-task-progress.js?v=cage-review-20261214-2"></script>
-<script src="/js/print-build.js?v=build-component-defaults-20261217"></script>
+<script src="/js/print-build.js?v=build-component-quantities-2-20261217"></script>
 </body>
 </html>
