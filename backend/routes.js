@@ -59,6 +59,7 @@ const {
   getPreformProjectRecoveryStatus,
   getPreformBuildPreflight,
   getDriveModelFileForSku,
+  getDriveFileMetadata,
   getPrintQueueOrientationKeys,
   getPrintPartOrientationStatus: getOrientationFileStatus,
   openDriveQcPdfStreamForSku,
@@ -8703,6 +8704,7 @@ router.get('/track/:token', (req, res) => {
 
 router.use(createPrintUploadRouter({ store: sessionsStore, resolveAuth: resolveAuthenticatedRequest, service: { getPrintUploadFolders, uploadPrintModelToDrive } }));
 router.use(createFdmPrinterRouter({ store: sessionsStore, resolveAuth: resolveAuthenticatedRequest, openFile: openFdmDriveFile,
+  resolveDriveFileMetadata: ({ fileId }) => getDriveFileMetadata(fileId, { fields: 'id,name,mimeType,trashed,capabilities(canDownload)' }),
   findPreparedFiles: findFdmSlicedCandidates,
   lookahead: fdmLookaheadService,
   validateRecipeTarget: async ({ shop, sku, queueItemId, existingRecipe }) => {

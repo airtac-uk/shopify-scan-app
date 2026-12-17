@@ -3025,6 +3025,7 @@ module.exports = {
   getPreformBuildPreflight,
   updateSavedPreformProject: (args) => withPreformProgress(args?.onProgress, () => updateSavedPreformProject(args)),
   getDriveModelFileForSku,
+  getDriveFileMetadata,
   getPrintQueueOrientationKeys,
   getPrintPartOrientationStatus,
   openDriveModelFileStreamForSku,

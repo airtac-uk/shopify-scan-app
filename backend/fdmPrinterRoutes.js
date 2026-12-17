@@ -6,12 +6,13 @@ function driveFileId(value) {
   try { url = new URL(value); } catch (_) { return null; }
   if (url.protocol !== 'https:' || url.username || url.password
     || !['drive.google.com', 'docs.google.com'].includes(url.hostname)) return null;
+  if ([...url.searchParams.keys()].some(key => /^(?:access_token|refresh_token|token|api_?key|password|secret|authorization|x-amz-signature|x-goog-signature)$/i.test(key))) return null;
   const id = url.pathname.match(/^\/file\/d\/([A-Za-z0-9_-]+)(?:\/|$)/)?.[1] || url.searchParams.get('id');
   return /^[A-Za-z0-9_-]{10,200}$/.test(id || '') ? id : null;
 }
 
 function createFdmPrinterRouter({ store, resolveAuth, openFile, refreshQueue = async () => {}, lookahead = null,
-  inspectRecipe = inspectFdmRecipeFile, validateRecipeTarget = null, findPreparedFiles = null }) {
+  inspectRecipe = inspectFdmRecipeFile, validateRecipeTarget = null, findPreparedFiles = null, resolveDriveFileMetadata = null }) {
   const router = express.Router();
   const fail = (res, error) => {
     const status = Number.isInteger(error.status) && error.status >= 400 && error.status <= 599 ? error.status : 500;
@@ -42,6 +43,30 @@ function createFdmPrinterRouter({ store, resolveAuth, openFile, refreshQueue = a
     } catch (error) { fail(res, error); }
   }
   const wrap = callback => async (req, res) => { try { await callback(req, res); } catch (error) { fail(res, error); } };
+  async function sourceFile(shop, sourceFileUrl) {
+    const fileId = driveFileId(sourceFileUrl);
+    if (!fileId) throw Object.assign(invalid('Choose a permanent Google Drive model file link without credentials.'), { code: 'FDM_SOURCE_FILE_INVALID' });
+    if (typeof resolveDriveFileMetadata !== 'function') {
+      throw Object.assign(invalid('Google Drive file lookup is unavailable. Try again after the app connection is configured.', 503), { code: 'FDM_SOURCE_FILE_UNAVAILABLE' });
+    }
+    let file;
+    try { file = await resolveDriveFileMetadata({ fileId, shop }); }
+    catch (_) {
+      throw Object.assign(invalid('The app cannot read this Google Drive file. Check the link and grant the app access to the file or its shared folder, then try again.', 422),
+        { code: 'FDM_SOURCE_FILE_UNAVAILABLE' });
+    }
+    if (!file || file.id !== fileId || file.trashed || file.capabilities?.canDownload === false) {
+      throw Object.assign(invalid('This Google Drive file is unavailable for download. Restore it if needed and grant the app access to the file or its shared folder.', 422),
+        { code: 'FDM_SOURCE_FILE_UNAVAILABLE' });
+    }
+    const name = typeof file.name === 'string' ? file.name.trim() : '';
+    if (String(file.mimeType || '').startsWith('application/vnd.google-apps.') || !name || name.length > 255
+      || /[\\/\x00-\x1f\x7f]/.test(name) || !/\.(?:stl|3mf)$/i.test(name)) {
+      throw Object.assign(invalid('Choose an STL or 3MF model file in Google Drive, rather than a folder or document.', 422),
+        { code: 'FDM_SOURCE_FILE_INVALID' });
+    }
+    return { name };
+  }
   async function inspectSource(shop, recipe) {
     const fileId = driveFileId(recipe.sourceFileUrl);
     if (!fileId) throw invalid('Choose a Google Drive model file link.');
@@ -81,6 +106,11 @@ function createFdmPrinterRouter({ store, resolveAuth, openFile, refreshQueue = a
     const printer = store.saveFdmPrinter({ ...req.body, shop: req.fdmAuth.shop });
     res.json({ success: true, printer });
   }));
+  router.post('/api/fdm/recipes/source-file', employee, wrap(async (req, res) => {
+    const file = await sourceFile(req.fdmAuth.shop, req.body?.sourceFileUrl);
+    res.set('Cache-Control', 'no-store');
+    res.json({ success: true, file });
+  }));
   router.post('/api/fdm/recipes', employee, wrap(async (req, res) => {
     if (!driveFileId(req.body?.sourceFileUrl)) throw invalid('Choose a Google Drive model file link.');
     if (validateRecipeTarget) {
@@ -89,7 +119,8 @@ function createFdmPrinterRouter({ store, resolveAuth, openFile, refreshQueue = a
         queueItemId: req.body?.queueItemId, existingRecipe });
       if (accepted === false) throw invalid('Choose an FDM part from the queue or sheet catalogue before setting up its recipe.');
     }
-    const recipe = store.saveFdmRecipe({ ...req.body, shop: req.fdmAuth.shop });
+    const file = await sourceFile(req.fdmAuth.shop, req.body?.sourceFileUrl);
+    const recipe = store.saveFdmRecipe({ ...req.body, sourceFileName: file.name, shop: req.fdmAuth.shop });
     res.json({ success: true, recipe });
   }));
   router.post('/api/fdm/recipes/:id/inspect', employee, wrap(async (req, res) => {

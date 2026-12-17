@@ -5,6 +5,7 @@ const fdmPrinterUi = {
   editingMappings: {}, routingRows: [], printerSaveBusy: false, bridgeSaveBusy: false, reconcileQuantities: new Map(),
   reviews: new Map(), reviewLoads: new Set(), reviewSaves: new Set(), reviewInspections: new Set(), recipeReviewPrinter: null,
   failureForms: new Map(), recipeIdentity: null, recipeMappingModel: null, setupSelectionLoaded: false,
+  recipeSourceVersion: 0, recipeSourceLookup: null,
   printerPanels: new Map(), debug: false, debugLoaded: false, debugBound: false,
 };
 const fdmReceiptStorage = 'fdmPrinters.clearNext.v1';
@@ -134,6 +135,11 @@ function fdmRefreshedStatus() {
   const failed = printers.filter(printer => printer.activeRun?.state === 'failed');
   if (failed.length) return { type: 'error', message: `${names(failed)}: ${failed[0].activeRun.error
     || 'The print failed. Record the recovered parts before continuing.'}` };
+  const rejected = printers.find(printer => {
+    const review = fdmPrinterUi.reviews.get(String(printer.id));
+    return review?.stale && review.error;
+  });
+  if (rejected) return { type: 'error', message: `${rejected.name || rejected.model || 'Printer'}: ${fdmPrinterUi.reviews.get(String(rejected.id)).error}` };
   const sent = printers.filter(printer => printer.activeRun?.state === 'sent');
   if (sent.length) return { type: 'info', message: `Waiting for printer confirmation: ${names(sent)}. The start request was sent; the printer has not confirmed this job yet.` };
   const preparing = printers.filter(printer => ['queued', 'claimed', 'preparing'].includes(printer.activeRun?.state));
@@ -956,8 +962,12 @@ async function fdmLoadNextReview(printerId, { preserve = false, background = fal
     const oldFingerprint = (fdmAutomaticStart() ? previous?.data?.startNext?.fingerprint : previous?.data?.sendNext?.fingerprint) || previous?.data?.fingerprint;
     const newFingerprint = (fdmAutomaticStart() ? result.review.startNext?.fingerprint : result.review.sendNext?.fingerprint) || result.review.fingerprint;
     if (preserve && previous?.data && oldFingerprint === newFingerprint) {
-      previous.data = result.review; previous.error = '';
-      if (fdmAutomaticStart()) previous.stale = false;
+      const rejected = previous.stale && previous.error;
+      previous.data = result.review;
+      if (!rejected) {
+        previous.error = '';
+        if (fdmAutomaticStart()) previous.stale = false;
+      }
       return;
     }
     const editing = document.activeElement;
@@ -971,8 +981,17 @@ async function fdmLoadNextReview(printerId, { preserve = false, background = fal
     fdmApplySoleReviewChoices(review);
     fdmPrinterUi.reviews.set(id, review);
   } catch (error) {
-    fdmPrinterUi.reviews.set(id, { error: error.message, bedClear: false });
-  } finally { fdmPrinterUi.reviewLoads.delete(id); fdmRenderPrinters({ background }); }
+    const previous = fdmPrinterUi.reviews.get(id);
+    if (!(preserve && previous?.data && previous.stale && previous.error)) {
+      fdmPrinterUi.reviews.set(id, { error: error.message, bedClear: false });
+    }
+  } finally {
+    fdmPrinterUi.reviewLoads.delete(id); fdmRenderPrinters({ background });
+    if (!background) {
+      const status = fdmRefreshedStatus();
+      fdmSetMessage('fdmPrintersStatus', status.message, status.type);
+    }
+  }
 }
 
 function fdmChangeReview(printerId, field, value) {
@@ -1362,6 +1381,52 @@ const fdmRecipeFields = {
   filamentProfile: 'fdmRecipeFilament', plateIndex: 'fdmRecipePlate',
 };
 
+function fdmRecipeSourceChanged() {
+  const input = fdmElement('fdmRecipeSourceUrl');
+  if (!input) return;
+  const sourceFileUrl = String(input.value || '').trim();
+  if (fdmPrinterUi.recipeSourceLookup?.sourceFileUrl === sourceFileUrl) return;
+  fdmPrinterUi.recipeSourceVersion += 1;
+  fdmPrinterUi.recipeSourceLookup = { sourceFileUrl, status: 'idle' };
+  fdmElement('fdmRecipeSourceName').value = '';
+  fdmSetMessage('fdmRecipeSourceStatus', sourceFileUrl ? 'File name will be read from Google Drive.' : 'Paste a Google Drive file link.', 'info');
+}
+
+async function fdmLookupRecipeSource() {
+  fdmRecipeSourceChanged();
+  const lookup = fdmPrinterUi.recipeSourceLookup;
+  if (!lookup?.sourceFileUrl || ['loading', 'ready'].includes(lookup.status)) return;
+  let source;
+  try { source = new URL(lookup.sourceFileUrl); } catch (_) { /* Show the same useful link error below. */ }
+  if (!source || source.protocol !== 'https:' || source.username || source.password
+    || !['drive.google.com', 'docs.google.com'].includes(source.hostname)) {
+    lookup.status = 'error';
+    fdmSetMessage('fdmRecipeSourceStatus', 'Paste an HTTPS Google Drive file link.', 'error');
+    return;
+  }
+  const version = fdmPrinterUi.recipeSourceVersion;
+  const current = () => version === fdmPrinterUi.recipeSourceVersion
+    && lookup === fdmPrinterUi.recipeSourceLookup
+    && String(fdmElement('fdmRecipeSourceUrl')?.value || '').trim() === lookup.sourceFileUrl;
+  lookup.status = 'loading';
+  fdmSetMessage('fdmRecipeSourceStatus', 'Reading file name from Google Drive…', 'info');
+  try {
+    const result = await fdmReadResponse(await fetch('/api/fdm/recipes/source-file', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ sourceFileUrl: lookup.sourceFileUrl }),
+    }));
+    if (typeof result.file?.name !== 'string' || !result.file.name.trim()) throw new Error('Google Drive did not return a file name. Check the link and app access.');
+    if (!current()) return;
+    fdmElement('fdmRecipeSourceName').value = result.file.name;
+    lookup.status = 'ready';
+    fdmSetMessage('fdmRecipeSourceStatus', 'File name read from Google Drive.', 'success');
+  } catch (error) {
+    if (!current()) return;
+    lookup.status = 'error';
+    fdmSetMessage('fdmRecipeSourceStatus', error.message, 'error');
+  }
+}
+
 function fdmOpenRecipe(recipe = {}, item = null, reviewPrinterId = null) {
   if (fdmPrinterUi.recipeBusy || !fdmElement('fdmRecipeForm')) return;
   const custom = Boolean(item && (item.sourceType === 'custom' || (!item.sku && (item.queueItemId || item.id))));
@@ -1394,6 +1459,13 @@ function fdmOpenRecipe(recipe = {}, item = null, reviewPrinterId = null) {
   for (const [field, id] of Object.entries(fdmRecipeFields)) fdmElement(id).value = values[field]
     ?? (field === 'plateIndex' ? '1' : field === 'nozzleMm' ? '.4' : field === 'material' ? 'PLA Basic'
       : ['processProfile', 'filamentProfile'].includes(field) ? '@workshop-default' : '');
+  fdmPrinterUi.recipeSourceVersion += 1;
+  fdmPrinterUi.recipeSourceLookup = { sourceFileUrl: String(values.sourceFileUrl || '').trim(), status: 'idle' };
+  fdmElement('fdmRecipeSourceName').readOnly = true;
+  fdmElement('fdmRecipeSourceName').required = false;
+  fdmElement('fdmRecipeSourceName').setAttribute('aria-readonly', 'true');
+  fdmSetMessage('fdmRecipeSourceStatus', values.sourceFileUrl
+    ? 'File name will be checked in Google Drive when saved.' : 'Paste a Google Drive file link.', 'info');
   if (fdmElement('fdmRecipeAdvanced')) fdmElement('fdmRecipeAdvanced').open = ['processProfile', 'filamentProfile']
     .some(field => values[field] && values[field] !== '@workshop-default');
   fdmElement('fdmRecipeSku').value = display;
@@ -1457,6 +1529,7 @@ function fdmRoutingPayload(models) {
 }
 
 function fdmRecipePayload() {
+  fdmRecipeSourceChanged();
   const values = Object.fromEntries(Object.entries(fdmRecipeFields).map(([field, id]) => [field, String(fdmElement(id).value || '').trim()]));
   const compatibleModels = [...document.querySelectorAll('[name="fdmRecipeModel"]')].filter(element => element.checked).map(element => element.value);
   const queueItemId = values.queueItemId ? Number(values.queueItemId) : null;
@@ -1464,7 +1537,7 @@ function fdmRecipePayload() {
   const quantityPerPlate = Number(values.quantityPerPlate), nozzleMm = Number(values.nozzleMm), plateIndex = Number(values.plateIndex);
   if (!identity || (!identity.sku && !identity.queueItemId)) throw new Error('Choose a queued SKU or uploaded file job to set up its recipe.');
   if (values.id !== identity.id || queueItemId !== identity.queueItemId || values.sku !== identity.display) throw new Error('The selected recipe part cannot be changed. Choose the part from the queue instead.');
-  if (!values.title || !values.sourceFileUrl || !values.sourceFileName) throw new Error('Enter the recipe title, prepared file link and file name.');
+  if (!values.title || !values.sourceFileUrl) throw new Error('Enter the recipe title and prepared file link.');
   let source;
   try { source = new URL(values.sourceFileUrl); } catch (_) { throw new Error('Enter a valid HTTPS link to the prepared file.'); }
   if (source.protocol !== 'https:' || source.username || source.password) throw new Error('Use an HTTPS file link without sign-in credentials in the address.');
@@ -1475,7 +1548,8 @@ function fdmRecipePayload() {
   if (!values.processProfile || !values.filamentProfile) throw new Error('Enter the process and filament profiles to apply.');
   if (!Number.isSafeInteger(plateIndex) || plateIndex < 1 || plateIndex > 100) throw new Error('Choose a plate number from 1 to 100 in the prepared file.');
   const layoutMode = fdmElement('fdmRecipeRepeatOriented')?.checked ? 'repeat_oriented' : 'saved_plate';
-  if (layoutMode === 'repeat_oriented' && (!/\.3mf$/i.test(values.sourceFileName) || /\.gcode\.3mf$/i.test(values.sourceFileName) || plateIndex !== 1)) {
+  if (layoutMode === 'repeat_oriented' && (plateIndex !== 1 || values.sourceFileName
+    && (!/\.3mf$/i.test(values.sourceFileName) || /\.gcode\.3mf$/i.test(values.sourceFileName)))) {
     throw new Error('Arranged copies need an unsliced oriented 3MF on plate 1. Use the saved layout for sliced files.');
   }
   return { ...(identity.id ? { id: identity.id } : {}), ...(identity.queueItemId ? { queueItemId: identity.queueItemId } : { sku: identity.sku }),
@@ -1497,8 +1571,15 @@ async function fdmSaveRecipe(event) {
   fdmElement('fdmRecipeSave').disabled = true;
   fdmElement('fdmRecipeForm').setAttribute('aria-busy', 'true');
   try {
-    await fdmReadResponse(await fetch('/api/fdm/recipes', { method: 'POST',
+    const saved = await fdmReadResponse(await fetch('/api/fdm/recipes', { method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(payload) }));
+    if (typeof saved.recipe?.sourceFileName === 'string'
+      && String(fdmElement('fdmRecipeSourceUrl').value || '').trim() === payload.sourceFileUrl) {
+      fdmElement('fdmRecipeSourceName').value = saved.recipe.sourceFileName;
+      fdmPrinterUi.recipeSourceVersion += 1;
+      fdmPrinterUi.recipeSourceLookup = { sourceFileUrl: payload.sourceFileUrl, status: 'ready' };
+      fdmSetMessage('fdmRecipeSourceStatus', 'File name read from Google Drive.', 'success');
+    }
     for (const review of fdmPrinterUi.reviews.values()) {
       const offered = [...(review.data?.recipes || []), ...(review.data?.sendNext?.recipes || []), ...(review.data?.startNext?.recipes || [])];
       if (String(review.recipeId || '') !== String(payload.id) && !offered.some(recipe => String(recipe.id) === String(payload.id))) continue;
@@ -1723,8 +1804,14 @@ function fdmInitializePrinters() {
     if (event.target.closest('[data-fdm-good-quantity], [data-fdm-failure-field]')) window.setTimeout(fdmRenderPrinters, 0);
   });
   fdmElement('fdmRecipeCancel')?.addEventListener('click', () => {
-    if (!fdmPrinterUi.recipeBusy) { fdmElement('fdmRecipeEditor').open = false; fdmElement('fdmRecipeEditor').hidden = true; fdmPrinterUi.recipeIdentity = null; }
+    if (!fdmPrinterUi.recipeBusy) {
+      fdmElement('fdmRecipeEditor').open = false; fdmElement('fdmRecipeEditor').hidden = true;
+      fdmPrinterUi.recipeIdentity = null; fdmPrinterUi.recipeSourceVersion += 1; fdmPrinterUi.recipeSourceLookup = null;
+    }
   });
+  fdmElement('fdmRecipeSourceUrl')?.addEventListener('input', fdmRecipeSourceChanged);
+  fdmElement('fdmRecipeSourceUrl')?.addEventListener('change', () => fdmLookupRecipeSource());
+  fdmElement('fdmRecipeSourceUrl')?.addEventListener('blur', () => fdmLookupRecipeSource());
   fdmElement('fdmRecipeForm')?.addEventListener('submit', fdmSaveRecipe);
   fdmElement('fdmRecipeForm')?.addEventListener('change', event => {
     if (event.target.name === 'fdmRecipeModel') { fdmSyncRecipeModel(); fdmRenderRouting(); }

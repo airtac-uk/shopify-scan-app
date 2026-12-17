@@ -516,6 +516,100 @@ test('recipe setup uses agreed workshop defaults but still requires a printer ty
   assert.match(f.element('fdmRecipeStatus').textContent, /Recipe saved.*waits for an operator/);
 });
 
+test('recipe filenames are read-only and a pasted Drive link supplies the name without changing recipe edits', async () => {
+  const f = fixture(); f.fillRecipe();
+  assert.equal(f.element('fdmRecipeSourceName').readOnly, true);
+  assert.equal(f.element('fdmRecipeSourceName').required, false);
+  assert.equal(f.element('fdmRecipeSourceName').attributes['aria-readonly'], 'true');
+  const html = fs.readFileSync(path.join(__dirname, '../../frontend/public/fdm_printers.html'), 'utf8');
+  assert.match(html, /id="fdmRecipeSourceName"[^>]*\breadonly\b/);
+  assert.match(html, /id="fdmRecipeSourceStatus"[^>]*aria-live="polite"/);
+  f.run('fdmInitializePrinters()');
+  const input = f.element('fdmRecipeSourceUrl');
+  input.value = 'https://drive.google.com/file/d/new-source-file/view';
+  f.element('fdmRecipeTitle').value = 'Operator title';
+  f.element('fdmRecipeQuantity').value = '3';
+  input.listeners.get('input')();
+  assert.equal(f.element('fdmRecipeSourceName').value, '', 'a changed link cannot retain an old name');
+  let finish;
+  f.state.postHandler = (_call, response) => new Promise(resolve => { finish = () => resolve(response({ success: true,
+    file: { name: 'Actual Drive file.3mf' } })); });
+  const pending = input.listeners.get('change')();
+  await input.listeners.get('blur')();
+  assert.match(f.element('fdmRecipeSourceStatus').textContent, /Reading file name from Google Drive/);
+  assert.equal(f.calls.filter(call => call.method === 'POST').length, 1, 'change and blur share an active lookup');
+  finish(); await pending;
+  assert.equal(f.element('fdmRecipeSourceName').value, 'Actual Drive file.3mf');
+  assert.equal(f.element('fdmRecipeSourceStatus').dataset.type, 'success');
+  await f.refresh();
+  assert.equal(f.element('fdmRecipeTitle').value, 'Operator title');
+  assert.equal(f.element('fdmRecipeQuantity').value, '3');
+  assert.equal(f.models.find(model => model.value === 'H2S').checked, true);
+  const post = f.calls.find(call => call.method === 'POST');
+  assert.equal(post.url, '/api/fdm/recipes/source-file');
+  assert.deepEqual(post.body, { sourceFileUrl: input.value });
+  assert.ok(f.calls.every(call => call.method === 'GET' || call.url === '/api/fdm/recipes/source-file'));
+});
+
+test('a late filename lookup cannot overwrite a newer link or a different open recipe', async () => {
+  const f = fixture(); f.fillRecipe();
+  const finish = new Map();
+  f.state.postHandler = (call, response) => new Promise(resolve => {
+    finish.set(call.body.sourceFileUrl, name => resolve(response({ success: true, file: { name } })));
+  });
+  const firstUrl = 'https://drive.google.com/file/d/first-source-file/view';
+  const secondUrl = 'https://drive.google.com/file/d/second-source-file/view';
+  f.element('fdmRecipeSourceUrl').value = firstUrl;
+  const first = f.run('fdmLookupRecipeSource()');
+  f.element('fdmRecipeSourceUrl').value = secondUrl;
+  const second = f.run('fdmLookupRecipeSource()');
+  finish.get(secondUrl)('Second actual.3mf'); await second;
+  finish.get(firstUrl)('First outdated.3mf'); await first;
+  assert.equal(f.element('fdmRecipeSourceName').value, 'Second actual.3mf');
+  f.element('fdmRecipeSourceUrl').value = firstUrl;
+  const oldEditor = f.run('fdmLookupRecipeSource()');
+  f.fillRecipe(recipe({ id: 'other-recipe', sourceFileName: 'Other recipe.3mf' }));
+  finish.get(firstUrl)('Old editor.3mf'); await oldEditor;
+  assert.equal(f.element('fdmRecipeSourceName').value, 'Other recipe.3mf');
+  assert.equal(f.element('fdmRecipeSourceUrl').value, recipe().sourceFileUrl);
+});
+
+test('filename lookup shows Drive permission errors and rejects a non-Drive link without requesting a print', async () => {
+  const f = fixture(); f.fillRecipe();
+  f.element('fdmRecipeSourceUrl').value = 'https://drive.google.com/file/d/private-source-file/view';
+  f.state.postHandler = (_call, response) => response({ success: false, code: 'FDM_SOURCE_FILE_UNAVAILABLE',
+    error: 'The app cannot read this Google Drive file. Share it with the app.' }, 422);
+  await f.run('fdmLookupRecipeSource()');
+  assert.equal(f.element('fdmRecipeSourceName').value, '');
+  assert.match(f.element('fdmRecipeSourceStatus').textContent, /Share it with the app/);
+  assert.equal(f.element('fdmRecipeSourceStatus').dataset.type, 'error');
+  f.element('fdmRecipeSourceUrl').value = 'https://example.com/part.3mf';
+  await f.run('fdmLookupRecipeSource()');
+  assert.match(f.element('fdmRecipeSourceStatus').textContent, /HTTPS Google Drive file link/);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].url, '/api/fdm/recipes/source-file');
+});
+
+test('paste and save works before filename lookup finishes and uses the server-resolved display name', async () => {
+  const f = fixture(); f.fillRecipe();
+  f.element('fdmRecipeSourceUrl').value = 'https://drive.google.com/file/d/pasted-source-file/view';
+  f.element('fdmRecipeRepeatOriented').checked = true;
+  let finishLookup;
+  f.state.postHandler = (call, response) => call.url.endsWith('/source-file')
+    ? new Promise(resolve => { finishLookup = () => resolve(response({ success: true, file: { name: 'Outdated lookup.3mf' } })); })
+    : response({ success: true, recipe: { sourceFileName: 'Resolved on save.3mf' } });
+  const pending = f.run('fdmLookupRecipeSource()');
+  await f.run('fdmSaveRecipe()');
+  const saved = f.calls.find(call => call.url === '/api/fdm/recipes');
+  assert.ok(saved, 'saving does not depend on a separate metadata request completing');
+  assert.equal(saved.body.sourceFileName, '');
+  assert.equal(saved.body.layoutMode, 'repeat_oriented');
+  assert.equal(f.element('fdmRecipeSourceName').value, 'Resolved on save.3mf');
+  finishLookup(); await pending;
+  assert.equal(f.element('fdmRecipeSourceName').value, 'Resolved on save.3mf');
+  assert.ok(f.calls.every(call => call.method === 'GET' || ['/api/fdm/recipes/source-file', '/api/fdm/recipes'].includes(call.url)));
+});
+
 test('new recipes require a selected SKU or uploaded job and keep that identity locked', async () => {
   const f = fixture();
   f.run('fdmOpenRecipe()');
@@ -1587,6 +1681,46 @@ test('automatic printing keeps the sole recipe and black feed selected and reque
   assert.match(f.element('fdmPrinterCards').innerHTML, /Waiting for workshop Mac/);
   assert.match(f.element('fdmPrinterCards').innerHTML, /resolved-TEST-PART-x5\.gcode\.3mf/);
   assert.equal(f.run('fdmPrinterUi.receipts.values().next().value.fileName'), 'resolved-TEST-PART-x5.gcode.3mf');
+});
+
+test('a rejected automatic print stays visible through unchanged and interrupted polling until the operator reloads it', async () => {
+  const f = fixture({ dispatchFlow: 'automatic', reviewReady: false });
+  f.state.preview = automaticPreview(); await f.refresh();
+  f.state.postHandler = (_call, response) => response({ success: false,
+    error: 'The prepared file needs a supported plate.', code: 'FDM_SOURCE_INVALID' }, 400);
+  await f.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
+  const error = f.run('fdmPrinterUi.reviews.get("test-h2s").error');
+  assert.match(error, /prepared file needs a supported plate/);
+  f.state.previewError = 'Temporary review connection failure';
+  await f.refresh();
+  assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").error'), error);
+  assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").data.startNext.fingerprint'), 'start-fingerprint');
+  f.state.previewError = null;
+  for (let index = 0; index < 2; index++) {
+    await f.refresh();
+    assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").error'), error);
+    assert.equal(f.run('fdmAutomaticControl(fdmPrinterUi.printers[0]).enabled'), false);
+    assert.match(visiblePrinterMarkup(f.element('fdmPrinterCards').innerHTML), /prepared file needs a supported plate.*Reload|Reload print request/);
+    assert.match(f.element('fdmPrintersStatus').textContent, /prepared file needs a supported plate/);
+    assert.equal(f.element('fdmPrintersStatus').dataset.type, 'error');
+  }
+  assert.equal(f.calls.filter(call => call.method === 'POST').length, 1);
+  await f.run('fdmLoadNextReview("test-h2s")');
+  assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").error'), '');
+  assert.equal(f.run('fdmAutomaticControl(fdmPrinterUi.printers[0]).enabled'), true);
+  assert.equal(f.calls.filter(call => call.method === 'POST').length, 1, 'reload never retries a print');
+});
+
+test('a genuinely changed automatic request clears the old rejection without submitting another print', async () => {
+  const f = fixture({ dispatchFlow: 'automatic', reviewReady: false });
+  f.state.preview = automaticPreview(); await f.refresh();
+  f.state.postHandler = (_call, response) => response({ success: false, error: 'Old recipe rejected' }, 422);
+  await f.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
+  f.state.preview.startNext.fingerprint = 'updated-start-fingerprint';
+  await f.refresh();
+  assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").error'), '');
+  assert.equal(f.run('fdmAutomaticControl(fdmPrinterUi.printers[0]).enabled'), true);
+  assert.equal(f.calls.filter(call => call.method === 'POST').length, 1);
 });
 
 test('an ambiguous automatic print asks only for its AMS choice and sends the chosen physical feed', async () => {

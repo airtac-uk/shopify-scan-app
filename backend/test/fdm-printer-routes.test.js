@@ -18,7 +18,7 @@ const recipe = extra => ({ id: 'recipe-a', sku: 'TEST-A', title: 'Test prepared 
   quantityPerPlate: 2, compatibleModels: ['X1C'], nozzleMm: .4, material: 'PLA Basic',
   processProfile: 'fixture-process', filamentProfile: 'fixture-filament', plateIndex: 1, enabled: true, ...extra });
 
-function fixture(t, { lookahead = null, refreshQueue, inspectRecipe, validateRecipeTarget, findPreparedFiles } = {}) {
+function fixture(t, { lookahead = null, refreshQueue, inspectRecipe, validateRecipeTarget, findPreparedFiles, resolveDriveFileMetadata } = {}) {
   const db = new Database(':memory:'); t.after(() => db.close());
   db.exec(`CREATE TABLE print_queue_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,shop TEXT,queueKey TEXT DEFAULT 'fdm',sourceType TEXT DEFAULT 'catalog',
@@ -28,8 +28,14 @@ function fixture(t, { lookahead = null, refreshQueue, inspectRecipe, validateRec
   )`);
   let sequence = 0, clock = Date.parse('2026-12-15T12:00:00Z');
   const store = createFdmDispatchStore(db, { now: () => new Date(clock), createId: () => `fixture-${++sequence}` });
-  const opened = [], authChecks = [], state = { openError: null, authError: null };
+  const opened = [], metadataReads = [], authChecks = [], state = { openError: null, authError: null, metadataError: null,
+    metadata: { name: 'fixture.3mf', mimeType: 'model/3mf', trashed: false, capabilities: { canDownload: true } } };
   const router = createFdmPrinterRouter({ store, lookahead, refreshQueue, inspectRecipe, validateRecipeTarget, findPreparedFiles,
+    resolveDriveFileMetadata: resolveDriveFileMetadata === undefined ? (async args => {
+      metadataReads.push(args);
+      if (state.metadataError) throw state.metadataError;
+      return { id: args.fileId, ...state.metadata };
+    }) : resolveDriveFileMetadata,
     resolveAuth(req, res, options) {
       authChecks.push({ method: req.method, requireUser: options.requireUser });
       if (state.authError) throw state.authError;
@@ -90,7 +96,7 @@ function fixture(t, { lookahead = null, refreshQueue, inspectRecipe, validateRec
     assert.equal(queued.status, 200);
     return { token: connection.token, queued: queued.data, headers: { authorization: `Bearer ${connection.token}` } };
   }
-  return { db, store, router, call, state, opened, authChecks, bridge, printer, report, card, setup };
+  return { db, store, router, call, state, opened, metadataReads, authChecks, bridge, printer, report, card, setup };
 }
 
 const inspectedFile = () => ({ sourceSha256: 'a'.repeat(64), filamentCount: 1,
@@ -603,6 +609,88 @@ test('printer and recipe configuration stay in the authenticated tenant and reje
   assert.equal(f.opened.length, 0, 'saving configuration does not fetch or print source files');
 });
 
+test('Drive source-file lookup requires a same-origin employee and returns only its authoritative name', async t => {
+  const f = fixture(t), endpoint = '/api/fdm/recipes/source-file', body = { sourceFileUrl: recipe().sourceFileUrl, shop: otherShop };
+  assert.equal((await f.call('POST', endpoint, { body, auth: null })).status, 401);
+  assert.equal((await f.call('POST', endpoint, { body, auth: { shop } })).status, 401);
+  assert.equal((await f.call('POST', endpoint, { body, headers: { origin: 'https://foreign.fixture' } })).status, 403);
+  assert.equal(f.metadataReads.length, 0);
+  f.state.metadata = { ...f.state.metadata, name: 'Actual Drive model.gcode.3mf', owners: [{ emailAddress: 'must-not-return@example.com' }] };
+  const result = await f.call('POST', endpoint, { body });
+  assert.equal(result.status, 200); assert.deepEqual(result.data, { success: true, file: { name: 'Actual Drive model.gcode.3mf' } });
+  assert.equal(result.headers['cache-control'], 'no-store');
+  assert.deepEqual(f.metadataReads, [{ shop, fileId }]);
+  assert.equal(f.opened.length, 0); assert.equal(f.store.getFdmDashboard({ shop }).recipes.length, 0);
+  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM fdm_commands').get().n, 0);
+});
+
+test('recipe saves derive the real Drive filename when omitted or forged and retain inspection revision safeguards', async t => {
+  const f = fixture(t); f.state.metadata.name = 'SIDEWINDER-SHOTGUN.3mf';
+  const withoutName = recipe(); delete withoutName.sourceFileName;
+  const saved = await f.call('POST', '/api/fdm/recipes', { body: withoutName });
+  assert.equal(saved.status, 200); assert.equal(saved.data.recipe.sourceFileName, 'SIDEWINDER-SHOTGUN.3mf');
+  f.store.saveFdmRecipeInspection({ shop, recipeId: saved.data.recipe.id, recipeRevision: saved.data.recipe.revision,
+    sourceFileUrl: saved.data.recipe.sourceFileUrl, plateIndex: saved.data.recipe.plateIndex, ...inspectedFile() });
+  assert.ok(f.store.getFdmDashboard({ shop }).recipes[0].inspection);
+  f.state.metadata.name = 'Renamed sliced plate.gcode.3mf';
+  const updated = await f.call('POST', '/api/fdm/recipes', { body: recipe({ sourceFileName: '../../fake.stl' }) });
+  assert.equal(updated.status, 200); assert.equal(updated.data.recipe.sourceFileName, 'Renamed sliced plate.gcode.3mf');
+  assert.equal(updated.data.recipe.revision, 2);
+  assert.equal(f.store.getFdmDashboard({ shop }).recipes[0].inspection, undefined, 'old file inspection cannot approve the changed recipe revision');
+  assert.equal(f.metadataReads.length, 2); assert.equal(f.opened.length, 0);
+});
+
+test('invalid links are rejected before any Drive lookup or recipe mutation', async t => {
+  const f = fixture(t);
+  for (const sourceFileUrl of ['https://other.fixture/file/d/abcdefghijk/view', 'http://drive.google.com/open?id=abcdefghijk',
+    'https://user:private@drive.google.com/open?id=abcdefghijk', 'https://drive.google.com/file/d/short/view',
+    'https://drive.google.com/open?id=abcdefghijk&access_token=private']) {
+    for (const endpoint of ['/api/fdm/recipes/source-file', '/api/fdm/recipes']) {
+      const result = await f.call('POST', endpoint, { body: recipe({ sourceFileUrl }) });
+      assert.equal(result.status, 400); assert.doesNotMatch(JSON.stringify(result.data), /private/);
+    }
+  }
+  assert.equal(f.metadataReads.length, 0); assert.equal(f.store.getFdmDashboard({ shop }).recipes.length, 0);
+});
+
+test('folder, native document, trashed and download-prohibited files cannot become model recipes', async t => {
+  const f = fixture(t), valid = clone(f.state.metadata);
+  for (const metadata of [{ ...valid, mimeType: 'application/vnd.google-apps.folder' },
+    { ...valid, mimeType: 'application/vnd.google-apps.document' }, { ...valid, trashed: true },
+    { ...valid, capabilities: { canDownload: false } }, { ...valid, name: 'notes.pdf' },
+    { ...valid, name: 'bad/path.3mf' }, { ...valid, name: 'bad\nname.3mf' },
+    { ...valid, id: 'another-drive-file' }]) {
+    f.state.metadata = metadata;
+    for (const endpoint of ['/api/fdm/recipes/source-file', '/api/fdm/recipes']) {
+      const result = await f.call('POST', endpoint, { body: recipe() });
+      assert.equal(result.status, 422); assert.equal(result.data.success, false);
+    }
+  }
+  assert.equal(f.store.getFdmDashboard({ shop }).recipes.length, 0); assert.equal(f.opened.length, 0);
+});
+
+test('inaccessible Drive files give actionable safe errors and leave an existing recipe unchanged', async t => {
+  const f = fixture(t); f.store.saveFdmRecipe({ shop, ...recipe() });
+  const before = clone(f.store.getFdmDashboard({ shop }).recipes[0]);
+  f.state.metadataError = Object.assign(new Error('private_key=fixture-secret Bearer fixture-token /Users/private/secret.json'), { status: 403 });
+  for (const endpoint of ['/api/fdm/recipes/source-file', '/api/fdm/recipes']) {
+    const result = await f.call('POST', endpoint, { body: recipe() });
+    assert.equal(result.status, 422); assert.equal(result.data.code, 'FDM_SOURCE_FILE_UNAVAILABLE');
+    assert.match(result.data.error, /grant the app access.*shared folder/i);
+    assert.doesNotMatch(JSON.stringify(result.data), /fixture-secret|fixture-token|private_key|\/Users\//);
+  }
+  assert.deepEqual(f.store.getFdmDashboard({ shop }).recipes[0], before);
+});
+
+test('missing metadata integration fails closed instead of trusting a manually supplied filename', async t => {
+  const f = fixture(t, { resolveDriveFileMetadata: null });
+  for (const endpoint of ['/api/fdm/recipes/source-file', '/api/fdm/recipes']) {
+    const result = await f.call('POST', endpoint, { body: recipe() });
+    assert.equal(result.status, 503); assert.equal(result.data.code, 'FDM_SOURCE_FILE_UNAVAILABLE');
+  }
+  assert.equal(f.store.getFdmDashboard({ shop }).recipes.length, 0); assert.equal(f.opened.length, 0);
+});
+
 test('recipe target validation uses authenticated scope and rejects unselected parts before storing settings', async t => {
   const checked = [];
   const f = fixture(t, { validateRecipeTarget: async target => { checked.push(target); return target.sku === 'TEST-A'; } });
@@ -641,12 +729,15 @@ test('the production recipe validator accepts only FDM catalogue or same-shop qu
     fetchPickListSheet: async () => { sheetReads++; if (sheetError) throw sheetError; return { skuMap }; },
     createFdmPrinterRouter: options => { mounted = options; return {}; },
     router: { use() {} }, resolveAuthenticatedRequest() {}, openFdmDriveFile() {}, findFdmSlicedCandidates() {}, fdmLookaheadService: {},
+    getDriveFileMetadata: async (id, options) => ({ id, ...options }),
   });
   vm.runInContext(source.slice(source.indexOf('function collectPrintQueueSkus('), source.indexOf('function collectPrintQueueCardSkus(')), context);
   const start = source.indexOf('router.use(createFdmPrinterRouter({');
   vm.runInContext(source.slice(start, source.indexOf('router.use(createPreformTaskRouter(', start)), context);
   const validate = target => mounted.validateRecipeTarget({ shop, ...target });
   assert.equal(mounted.findPreparedFiles, context.findFdmSlicedCandidates, 'the production router receives the Drive lookup');
+  assert.deepEqual(clone(await mounted.resolveDriveFileMetadata({ fileId })),
+    { id: fileId, fields: 'id,name,mimeType,trashed,capabilities(canDownload)' });
   assert.equal(typeof mounted.validateRecipeTarget, 'function');
   assert.equal(await validate({ sku: ' catalogue-fdm ' }), true, 'catalogue-only parts do not need a queued job');
   assert.equal(await validate({ sku: 'CATALOGUE-SLS' }), false);

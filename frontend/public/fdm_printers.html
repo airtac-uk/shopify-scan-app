@@ -39,7 +39,8 @@
           <label><span id="fdmRecipeSkuLabel">Part SKU</span><input id="fdmRecipeSku" type="text" autocomplete="off" autocapitalize="characters" maxlength="240" readonly aria-readonly="true" /></label>
           <label>Recipe title<input id="fdmRecipeTitle" type="text" maxlength="240" required /></label>
           <label class="fdm-recipe-wide">Prepared file link<input id="fdmRecipeSourceUrl" type="url" placeholder="https://drive.google.com/…" required /></label>
-          <label>File name<input id="fdmRecipeSourceName" type="text" placeholder="prepared-part.3mf" maxlength="240" required /></label>
+          <label>File name from Google Drive<input id="fdmRecipeSourceName" type="text" placeholder="Read automatically from the link" maxlength="240" readonly aria-readonly="true" /></label>
+          <p id="fdmRecipeSourceStatus" class="fdm-recipe-wide" role="status" aria-live="polite"></p>
           <label>Parts per plate<input id="fdmRecipeQuantity" type="number" min="1" max="1000" step="1" required /></label>
           <label class="fdm-recipe-enabled fdm-recipe-wide"><input id="fdmRecipeRepeatOriented" type="checkbox" /> Arrange copies of this oriented file</label>
           <p class="print-queue-muted fdm-recipe-wide">For arranged copies, the source 3MF must contain one oriented finished unit and one filament on plate 1. Parts per plate sets the number of copies. Already sliced and multicolour files use their saved layout.</p>
@@ -73,6 +74,6 @@
   </main>
   <script src="/js/auth-guard.js"></script>
   <script src="/js/employee-shell.js"></script>
-  <script src="/js/fdm-printers.js?v=fdm-next-job-20261217"></script>
+  <script src="/js/fdm-printers.js?v=fdm-drive-name-20261217"></script>
 </body>
 </html>
