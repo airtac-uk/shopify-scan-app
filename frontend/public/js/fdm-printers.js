@@ -539,6 +539,12 @@ function fdmRenderAutomaticNext(printer, partial) {
   const id = String(printer.id), plan = fdmAutomaticPlan(printer), control = fdmAutomaticControl(printer);
   const run = printer.activeRun, receipt = fdmAutomaticReceipt(printer), target = plan.review?.data?.target;
   const recipes = plan.meta?.recipes || [], variants = fdmReviewVariants(plan.review);
+  const setupLabel = `SET UP ${fdmModels.has(printer.model) ? printer.model : 'PRINTER'} RECIPE`;
+  const setupBusy = fdmPrinterUi.recipeBusy || fdmPrinterUi.busyPrinters.has(id)
+    || fdmPrinterUi.reviewLoads.has(id) || fdmPrinterUi.reviewSaves.has(id) || fdmPrinterUi.reviewInspections.has(id);
+  const needsRecipe = !plan.uploaded && target && recipes.length === 0;
+  const setupPrimary = Boolean(needsRecipe && !setupBusy && !receipt && (!run || run.state === 'cleared')
+    && !fdmPrinterUi.error && !plan.review?.error && !plan.review?.stale && !fdmCapabilityBlock(printer));
   const selectedVariant = plan.uploaded ? run.recipe?.selectedVariant : fdmSelectedReviewVariant(plan.review);
   const title = plan.uploaded ? run.recipe?.sku || run.recipe?.title : target?.sku || target?.title;
   const error = ['unknown', 'failed'].includes(run?.state) ? run.error || 'Check the printer before continuing.'
@@ -552,8 +558,10 @@ function fdmRenderAutomaticNext(printer, partial) {
     ${!plan.uploaded && variants.filter(entry => Number(entry.remaining) > 0).length > 1 ? `<label>Ordered variant<select data-fdm-review-field="variantKey" data-fdm-review-printer="${fdmEscape(id)}"><option value="">Choose a variant…</option>${variants.map(entry => `<option value="${fdmEscape(entry.key)}" ${entry.key === plan.review.variantKey ? 'selected' : ''} ${Number(entry.remaining) < 1 ? 'disabled' : ''}>${fdmEscape(entry.variantTitle || entry.sourceSku || 'Variant')} · ${fdmEscape(entry.remaining)} remaining</option>`).join('')}</select></label>` : ''}
     ${!plan.uploaded && recipes.length > 1 ? `<label>Recipe<select data-fdm-review-field="recipeId" data-fdm-review-printer="${fdmEscape(id)}"><option value="">Choose a recipe…</option>${recipes.map(entry => `<option value="${fdmEscape(entry.id)}" ${String(entry.id) === String(plan.review?.recipeId) ? 'selected' : ''}>${fdmEscape(entry.title || entry.sku)} · ${fdmEscape(entry.quantityPerPlate)} per plate</option>`).join('')}</select></label>` : plan.recipe ? `<p class="fdm-send-next__recipe">${fdmEscape(plan.recipe.title || plan.recipe.sku)} · ${fdmEscape(fdmRecipeFileName(plan.recipe))}</p>` : ''}
     ${plan.recipe ? `<p class="print-queue-muted">${fdmEscape(fdmRecipeFileStatus(plan.recipe))}</p>` : ''}
+    ${!plan.uploaded && target && !setupPrimary ? `<button type="button" class="fdm-send-next__setup" data-fdm-review-recipe="${fdmEscape(id)}" ${setupBusy ? 'disabled' : ''}>${plan.recipe ? 'Change recipe setup' : recipes.length ? 'Set up another recipe' : fdmEscape(setupLabel)}</button>` : ''}
     ${fdmRenderAutomaticMapping(plan, id)}${partial}
-    <button type="button" class="fdm-send-next__primary" ${plan.uploaded ? 'data-fdm-start-uploaded' : 'data-fdm-send-next'}="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}" ${control.enabled ? '' : 'disabled'}>${control.label}</button><p class="fdm-printer-block">${fdmEscape(control.reason)}</p>
+    ${setupPrimary ? `<button type="button" class="fdm-send-next__primary" data-fdm-review-recipe="${fdmEscape(id)}">${fdmEscape(setupLabel)}</button><p class="fdm-printer-block">Choose an oriented or sliced file for this part and printer before printing. Setting up a recipe will not start a print.</p>`
+      : `<button type="button" class="fdm-send-next__primary" ${plan.uploaded ? 'data-fdm-start-uploaded' : 'data-fdm-send-next'}="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}" ${control.enabled ? '' : 'disabled'}>${control.label}</button><p class="fdm-printer-block">${fdmEscape(control.reason)}</p>`}
     <button type="button" class="fdm-send-next__reload" data-fdm-review-open="${fdmEscape(id)}" ${fdmPrinterUi.reviewLoads.has(id) ? 'disabled' : ''}>Reload print request</button>
   </section>`;
 }
@@ -924,7 +932,9 @@ async function fdmSaveNextReview(printerId) {
 
 function fdmConfigureNextRecipe(printerId) {
   const id = String(printerId), review = fdmPrinterUi.reviews.get(id), recipe = fdmSelectedReviewRecipe(review);
-  if (review?.data?.target) fdmOpenRecipe(recipe || {}, recipe ? null : review.data.target, id);
+  const printer = fdmPrinterUi.printers.find(entry => String(entry.id) === id);
+  const initial = recipe || { compatibleModels: fdmModels.has(printer?.model) ? [printer.model] : [], quantityPerPlate: 1 };
+  if (review?.data?.target) fdmOpenRecipe(initial, recipe ? null : review.data.target, id);
 }
 
 async function fdmInspectReviewRecipe(printerId) {

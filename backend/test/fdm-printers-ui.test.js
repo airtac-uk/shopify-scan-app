@@ -778,7 +778,7 @@ test('missing recipe setup is tied to the reviewed next part and preserves its o
   assert.equal(f.element('fdmRecipeSku').value, 'TEST-PART');
   assert.match(f.element('fdmRecipeTarget').textContent, /Next request: TEST-PART · 10 parts still needed/);
   assert.match(f.element('fdmRecipeRequestSources').innerHTML, /AT123/);
-  assert.equal(f.element('fdmRecipeQuantity').value, '', 'queue demand is not assumed to be prepared plate quantity');
+  assert.equal(f.element('fdmRecipeQuantity').value, 1, 'a new recipe starts with one unit rather than assuming the whole queue demand fits a plate');
   assert.match(f.element('fdmPrinterCards').innerHTML, /Set up recipe for this part/);
   assert.ok(f.calls.every(call => call.method === 'GET'));
 });
@@ -1310,6 +1310,58 @@ test('a failed HTTP handoff stops the spinner and a clear-only request does not 
   assert.match(html, /Recording.*plate|Saving.*plate/i);
   assert.doesNotMatch(html, /Sending.*file|transferring/i);
   finish(); await pending;
+});
+
+test('PHOEBE without an H2S recipe offers an active setup action that opens its locked part and model without printing', async () => {
+  const phoebe = printer({ id: 'phoebe', name: 'PHOEBE', model: 'H2S', nozzleMm: .4, activeRun: null,
+    status: { state: 'finished', observedAt: timestamp, lanConnected: true, developerModeConfirmed: true,
+      printingEnabled: true, dispatchEnabled: true, controllerAvailable: true } });
+  const f = fixture({ dispatchFlow: 'automatic', reviewReady: false, printers: [phoebe] });
+  f.state.data.recipes = [recipe({ id: 'x1c-only', sku: 'SIDEWINDER-GLK', compatibleModels: ['X1C'],
+    sourceFileName: 'SIDEWINDER-GLKx1.gcode.3mf' })];
+  f.state.preview = automaticPreview({ printerId: 'phoebe', recipes: [],
+    target: { ...preview().target, sku: 'SIDEWINDER-GLK', title: 'Sidewinder GLK' },
+    startNext: { canStart: false, blockReason: 'Set up a prepared 3MF recipe with a plate quantity that fits this request.', recipes: [], filamentOptions: [] } });
+  await f.refresh();
+  let html = f.element('fdmPrinterCards').innerHTML;
+  assert.match(html, /class="fdm-send-next__primary" data-fdm-review-recipe="phoebe">SET UP H2S RECIPE/);
+  assert.doesNotMatch(html, /data-fdm-send-next="phoebe"/);
+  await f.run('fdmSendNextToPrinter("phoebe","test-cycle-1")');
+  assert.ok(f.calls.every(call => call.method === 'GET'), 'setup cannot pass the print-request eligibility check');
+  f.run('fdmInitializePrinters()');
+  await new Promise(resolve => setImmediate(resolve));
+  f.element('fdmPrinterCards').listeners.get('click')({ target: { closest: selector => selector === '[data-fdm-review-recipe]'
+    ? { disabled: false, dataset: { fdmReviewRecipe: 'phoebe' } } : null } });
+  assert.equal(f.element('fdmRecipeEditor').hidden, false);
+  assert.equal(f.element('fdmRecipeSku').value, 'SIDEWINDER-GLK');
+  assert.equal(f.element('fdmRecipeSku').readOnly, true);
+  assert.equal(f.models.find(model => model.value === 'H2S').checked, true);
+  assert.equal(f.models.filter(model => model.checked).length, 1);
+  assert.equal(f.element('fdmRecipeQuantity').value, 1);
+  assert.equal(f.element('fdmRecipeSourceUrl').value, '', 'an X1C recipe file is never copied into the H2S setup');
+  assert.equal(f.element('fdmRecipeSourceName').value, '');
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+});
+
+test('automatic missing-recipe setup never replaces an active print or uncertain start action', async () => {
+  for (const state of ['queued', 'preparing', 'sent', 'running', 'paused', 'unknown']) {
+    const f = fixture({ dispatchFlow: 'automatic', reviewReady: false, printers: [printer({ activeRun: { id: 'current-run', state, recipe: recipe() } })] });
+    f.state.preview = automaticPreview({ recipes: [], startNext: { canStart: false, recipes: [], filamentOptions: [] } });
+    await f.refresh();
+    assert.doesNotMatch(f.element('fdmPrinterCards').innerHTML, /class="fdm-send-next__primary" data-fdm-review-recipe/);
+    await f.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
+    assert.ok(f.calls.every(call => call.method === 'GET'));
+  }
+});
+
+test('automatic recipe changes keep an existing recipe model and plate count', async () => {
+  const f = fixture({ dispatchFlow: 'automatic', reviewReady: false });
+  f.state.preview = automaticPreview(); await f.refresh();
+  assert.match(f.element('fdmPrinterCards').innerHTML, /data-fdm-review-recipe="test-h2s"[^>]*>Change recipe setup/);
+  f.run('fdmConfigureNextRecipe("test-h2s")');
+  assert.equal(f.element('fdmRecipeId').value, 'recipe-1');
+  assert.equal(f.element('fdmRecipeQuantity').value, 5);
+  assert.equal(f.models.find(model => model.value === 'H2S').checked, true);
 });
 
 test('automatic printing keeps the sole recipe and black feed selected and requests one start without checklists', async () => {
