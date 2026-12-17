@@ -117,6 +117,54 @@ function fdmControllerBlock(printer) {
     : 'Shared printer control is unavailable. Wait for the workshop controller to make it available.';
 }
 
+function fdmPrinterCapabilities(printer) {
+  const status = printer.status || {}, age = Date.now() - Date.parse(status.observedAt || '');
+  const fresh = !fdmPrinterUi.error && Number.isFinite(age) && age >= -5000 && age <= 90000;
+  const online = fresh && fdmPrinterState(printer) !== 'offline';
+  const lan = !online ? { label: fresh ? 'LAN disconnected' : 'LAN status stale', tone: 'unavailable' }
+    : status.lanConnected === true ? { label: 'LAN connected', tone: 'ready' }
+      : status.lanConnected === false ? { label: 'LAN disconnected', tone: 'unavailable' }
+        : { label: 'LAN unconfirmed', tone: 'unknown' };
+  const developer = !online ? { label: 'Developer status unconfirmed', tone: 'unknown' }
+    : status.developerModeConfirmed === true ? { label: 'Developer confirmed', tone: 'ready' }
+      : status.developerModeConfirmed === false ? { label: 'Developer not confirmed', tone: 'unavailable' }
+        : { label: 'Developer unconfirmed', tone: 'unknown' };
+  let reason = '', label = 'Remote control unconfirmed', tone = 'unknown';
+  if (!online || status.lanConnected === false) {
+    label = 'Connection unavailable'; reason = 'Remote printing unavailable. Wait for a live LAN connection from the workshop Mac.';
+  } else if (printer.enabled !== true) {
+    label = 'Disabled in this queue'; reason = 'Remote printing is disabled for this printer in this queue.';
+  } else if (fdmControllerBlock(printer)) {
+    label = 'Control unavailable'; reason = fdmControllerBlock(printer);
+  } else if (status.developerModeConfirmed === false) {
+    label = 'Monitoring only'; reason = 'Remote printing unavailable. Enable LAN Only and Developer Mode on the printer, then confirm its setup on the workshop Mac.';
+  } else if (status.printingEnabled === false) {
+    label = 'Monitoring only'; reason = 'Remote printing is disabled on the workshop Mac.';
+  } else if (status.dispatchEnabled === false) {
+    label = 'Remote printing unavailable'; reason = 'The workshop controller has not enabled remote printing for this printer.';
+  } else if (status.dispatchEnabled === true) {
+    label = 'Remote printing enabled'; tone = 'ready';
+  }
+  if (reason) tone = 'unavailable';
+  return { lan, developer, control: { label, tone, reason }, online };
+}
+
+function fdmCapabilityBlock(printer, uploadOnly = false) {
+  const capability = fdmPrinterCapabilities(printer), status = printer.status || {};
+  if (!capability.online || status.lanConnected === false || printer.enabled !== true || fdmControllerBlock(printer)) return capability.control.reason;
+  if (uploadOnly) return status.uploadEnabled === false ? 'File transfer is disabled on the workshop Mac.' : null;
+  // Missing fields from an older controller remain visibly unconfirmed. The
+  // existing server eligibility still governs those legacy responses.
+  return capability.control.reason || null;
+}
+
+function fdmRenderCapabilities(printer) {
+  const { lan, developer, control } = fdmPrinterCapabilities(printer);
+  return `<div class="fdm-printer-modes" aria-label="LAN and developer access">${[
+    ['lan', lan], ['developer', developer], ['control', control],
+  ].map(([name, state]) => `<span class="fdm-printer-mode" data-fdm-mode="${name}" data-tone="${state.tone}">${fdmEscape(state.label)}</span>`).join('')}</div>${control.reason ? `<p class="fdm-printer-access-note">${fdmEscape(control.reason)}</p>` : ''}`;
+}
+
 function fdmPrinterControl(printer) {
   const controllerBlock = fdmControllerBlock(printer);
   if (controllerBlock) return { enabled: false, label: 'CLEAR & NEXT', reason: controllerBlock };
@@ -129,6 +177,8 @@ function fdmPrinterControl(printer) {
   if (receipt?.phase === 'accepted') return { enabled: false, label: 'REQUEST ACCEPTED',
     reason: receipt.message || 'Waiting for the printer to acknowledge this request. Refreshing will not send it again.' };
   if (fdmPrinterUi.error) return { enabled: false, label: 'CLEAR & NEXT', reason: 'Printer status could not be refreshed. Check the connection and refresh.' };
+  const capabilityBlock = fdmCapabilityBlock(printer);
+  if (capabilityBlock) return { enabled: false, label: 'CLEAR & NEXT', reason: capabilityBlock };
   if (printer.enabled !== true) return { enabled: false, label: 'CLEAR & NEXT', reason: printer.blockReason || 'Set up and enable this printer on the workshop bridge.' };
   if (!printer.bridgeId || !printer.cycleId) return { enabled: false, label: 'CLEAR & NEXT', reason: printer.blockReason || 'Waiting for the workshop bridge to report this printer.' };
   if (!(Number(printer.nozzleMm) > 0) || !String(printer.material || '').trim()) {
@@ -443,6 +493,8 @@ function fdmAutomaticControl(printer) {
   if (receipt?.phase === 'accepted') return { enabled: false, label: receipt.clearOnly ? 'PLATE RECORDED'
     : ['finished', 'failed'].includes(run?.state) ? 'CHECK COMPLETED JOB' : 'PRINT REQUEST ACCEPTED', reason: receipt.message || 'Waiting for the printer to start.' };
   if (fdmPrinterUi.error || review?.error) return { enabled: false, label, reason: review?.error || 'Refresh the printer connection before printing.' };
+  const capabilityBlock = fdmCapabilityBlock(printer);
+  if (capabilityBlock) return { enabled: false, label, reason: capabilityBlock };
   if (!review?.data || !meta) return { enabled: false, label: 'LOADING PRINT REQUEST…', reason: 'Reading the job and reported filament slots.' };
   if (review.stale) return { enabled: false, label, reason: 'The print request changed. Reload it before printing.' };
   if (!meta.canStart) return { enabled: false, label, reason: meta.blockReason || 'The printer is not ready to start this job.' };
@@ -506,6 +558,8 @@ function fdmSendControl(printer) {
   }
   if (receipt?.phase === 'accepted') return { enabled: false, label: receipt.clearOnly ? 'PLATE RECORDED' : 'FILE REQUEST ACCEPTED', reason: receipt.message || 'Waiting for the workshop controller.' };
   if (fdmPrinterUi.error || review?.error) return { enabled: false, label, reason: review?.error || 'Refresh the printer connection before sending.' };
+  const capabilityBlock = fdmCapabilityBlock(printer, true);
+  if (capabilityBlock) return { enabled: false, label, reason: capabilityBlock };
   if (!review?.data) return { enabled: false, label: 'LOADING NEXT REQUEST…', reason: 'Reading this queue’s next request.' };
   if (review.stale) return { enabled: false, label, reason: 'The next request changed. Reload it before sending.' };
   if (!review.data.sendNext?.canSend) return { enabled: false, label, reason: review.data.sendNext?.blockReason || 'No eligible file is ready to send.' };
@@ -918,12 +972,13 @@ function fdmRenderPrinters({ background = false } = {}) {
     const owner = String(printer.status?.controllerOwner || '').trim();
     const controllerLabel = printer.status?.controllerAvailable === false
       ? owner ? `Controlled by ${owner} · unavailable to this queue` : 'Printer control unavailable'
-      : owner ? `Controlled by ${owner}` : printer.status?.controllerAvailable === true ? 'Printer control available' : '';
+      : owner ? `Controlled by ${owner}` : '';
     const partial = printer.activeRun?.state === 'failed' && dashboard ? `<label class="fdm-printer-partial">Good parts from the failed plate (enter 0 if none)<input type="number" min="0" step="1" inputmode="numeric" required placeholder="Enter a quantity" data-fdm-good-quantity="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}" value="${fdmEscape(fdmGoodQuantityValue(printer))}" ${receipt ? 'disabled' : ''} /></label>` : '';
     const reconcile = run?.state === 'unknown' && dashboard ? `<fieldset class="fdm-printer-reconcile"><legend>Check uncertain print</legend><p>Check the actual printer and bed. Confirm whether this job ran; resolving the record will not start another print.</p><label class="fdm-printer-partial">Good parts if the job printed<input type="number" min="0" step="1" inputmode="numeric" data-fdm-reconcile-good="${fdmEscape(id)}" data-fdm-run="${fdmEscape(run.id)}" value="${fdmEscape(fdmPrinterUi.reconcileQuantities.get(run.id) || '')}" placeholder="Enter quantity, including zero" /></label><div class="fdm-reconcile-actions"><button type="button" data-fdm-reconcile="not_started" data-fdm-printer-id="${fdmEscape(id)}" data-fdm-run="${fdmEscape(run.id)}" ${fdmCanReconcile(printer) ? '' : 'disabled'}>It did not start</button><button type="button" data-fdm-reconcile="printed" data-fdm-printer-id="${fdmEscape(id)}" data-fdm-run="${fdmEscape(run.id)}" ${fdmCanReconcile(printer) ? '' : 'disabled'}>It printed</button></div>${fdmCanReconcile(printer) ? '' : '<p>Wait for fresh idle status or the stopped job matching this run before confirming an outcome.</p>'}</fieldset>` : '';
-    return `<article class="fdm-printer-card" data-fdm-printer="${fdmEscape(id)}">
+    return `<article class="fdm-printer-card" data-fdm-printer="${fdmEscape(id)}" data-control="${fdmPrinterCapabilities(printer).control.tone}">
       <div class="fdm-printer-card__head"><h2>${fdmEscape(printer.name || printer.model || 'Printer')}</h2><span class="fdm-printer-state" data-state="${displayState}">${fdmEscape(displayStateLabel)}</span></div>
       <p class="fdm-printer-model">${fdmEscape(printer.model || 'Model not configured')} · ${Number(printer.nozzleMm) > 0 ? `${fdmEscape(printer.nozzleMm)} mm` : 'Nozzle not set'} · ${fdmEscape(printer.material || 'Material not set')}</p>${dashboard ? `<div><a class="fdm-printer-settings" href="/fdm_printer_setup.html?printer=${encodeURIComponent(id)}">Printer settings</a></div>` : ''}
+      ${fdmRenderCapabilities(printer)}
       ${controllerLabel ? `<p class="fdm-printer-model" data-fdm-controller-status>${fdmEscape(controllerLabel)}</p>` : ''}
       <dl><dt>Current job</dt><dd>${fdmEscape(run ? fdmRunTitle(run) : printer.status?.jobKey || 'No active job')}${run?.retryOfRunId ? '<small class="fdm-failure-retry-note">Retry of failed print</small>' : ''}</dd>${dashboard && !fdmCompactFlow() ? `<dt>Next job</dt><dd>${fdmEscape(next ? fdmRunTitle(next) : 'Next eligible job is selected when you press Clear & Next.')}</dd>` : ''}</dl>
       ${(state === 'printing' || state === 'paused') && !['unknown', 'sent'].includes(run?.state) ? `<progress class="fdm-printer-progress" max="100" ${hasProgress ? `value="${progress}"` : ''} aria-label="${fdmEscape(printer.name || printer.model)} print progress"></progress><p class="fdm-printer-progress-text">${fdmEscape(progressLabel)}</p>` : ''}
@@ -962,7 +1017,7 @@ function fdmRenderRecipes() {
 function fdmRenderPrinterSetupList() {
   const list = fdmElement('fdmSetupPrinterList');
   if (fdmMode() !== 'setup' || !list) return;
-  list.innerHTML = fdmPrinterUi.printers.length ? fdmPrinterUi.printers.map(printer => `<div class="fdm-recipe-row"><div><strong>${fdmEscape(printer.name || printer.id)}</strong><p>${fdmEscape(printer.model || 'Model not configured')} · ${fdmEscape(printer.bridgeId || 'No bridge')} · ${printer.enabled === false ? 'Dispatch disabled' : 'Dispatch enabled'}</p></div><button type="button" data-fdm-edit-printer="${fdmEscape(printer.id)}">Edit printer</button></div>`).join('') : '<p class="print-queue-muted">No printers configured. Add a printer below.</p>';
+  list.innerHTML = fdmPrinterUi.printers.length ? fdmPrinterUi.printers.map(printer => `<div class="fdm-recipe-row"><div><strong>${fdmEscape(printer.name || printer.id)}</strong><p>${fdmEscape(printer.model || 'Model not configured')} · ${fdmEscape(printer.bridgeId || 'No bridge')} · ${printer.enabled === false ? 'Disabled in this queue' : 'Enabled in this queue'}</p>${fdmRenderCapabilities(printer)}</div><button type="button" data-fdm-edit-printer="${fdmEscape(printer.id)}">Edit printer</button></div>`).join('') : '<p class="print-queue-muted">No printers configured. Add a printer below.</p>';
   if (fdmPrinterUi.setupSelectionLoaded) return;
   fdmPrinterUi.setupSelectionLoaded = true;
   const selectedId = new URL(window.location?.href || 'https://localhost/fdm_printer_setup.html').searchParams.get('printer');

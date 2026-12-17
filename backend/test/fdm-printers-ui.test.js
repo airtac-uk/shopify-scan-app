@@ -198,6 +198,66 @@ test('busy, offline, unknown, stale and unconfigured printer states cannot dispa
   }
 });
 
+test('printer cards distinguish live LAN/developer access from queue enablement', async () => {
+  const status = { state: 'idle', observedAt: timestamp, lanConnected: true, developerModeConfirmed: true,
+    printingEnabled: true, dispatchEnabled: true, controllerAvailable: true };
+  const f = fixture({ printers: [printer({ status })] }); await f.refresh();
+  let html = f.element('fdmPrinterCards').innerHTML;
+  assert.match(html, /data-fdm-mode="lan" data-tone="ready">LAN connected/);
+  assert.match(html, /data-fdm-mode="developer" data-tone="ready">Developer confirmed/);
+  assert.match(html, /data-fdm-mode="control" data-tone="ready">Remote printing enabled/);
+  assert.doesNotMatch(html, /Printer control available/);
+  f.state.data.printers[0].enabled = false;
+  await f.refresh(); html = f.element('fdmPrinterCards').innerHTML;
+  assert.match(html, /data-fdm-mode="developer" data-tone="ready">Developer confirmed/);
+  assert.match(html, /data-fdm-mode="control" data-tone="unavailable">Disabled in this queue/);
+  assert.match(html, /data-fdm-clear-next="test-h2s"[^>]*disabled/);
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+});
+
+test('monitoring-only modes cannot start a print despite an optimistic server preview', async () => {
+  for (const fields of [{ developerModeConfirmed: false }, { printingEnabled: false }, { dispatchEnabled: false }, { lanConnected: false }]) {
+    const f = fixture({ dispatchFlow: 'automatic', reviewReady: false, printers: [printer({ status: { state: 'idle', observedAt: timestamp,
+      lanConnected: true, developerModeConfirmed: true, printingEnabled: true, dispatchEnabled: true, ...fields } })] });
+    f.state.preview = automaticPreview();
+    await f.refresh();
+    assert.equal(f.run('fdmAutomaticControl(fdmPrinterUi.printers[0]).enabled'), false);
+    assert.doesNotMatch(f.element('fdmPrinterCards').innerHTML, /data-fdm-mode="control" data-tone="ready"/);
+    await f.run('fdmSendNextToPrinter("test-h2s", "test-cycle-1")');
+    assert.ok(f.calls.every(call => call.method === 'GET'));
+  }
+});
+
+test('stale and unknown mode evidence is never shown as confirmed LAN/developer access', async () => {
+  const legacy = fixture(); await legacy.refresh();
+  assert.match(legacy.element('fdmPrinterCards').innerHTML, /LAN unconfirmed/);
+  assert.match(legacy.element('fdmPrinterCards').innerHTML, /Developer unconfirmed/);
+  const f = fixture({ mode: 'summary', printers: [printer({ status: { state: 'finished', observedAt: '2026-12-15T11:58:00.000Z',
+    lanConnected: true, developerModeConfirmed: true, printingEnabled: true, dispatchEnabled: true } })] });
+  await f.refresh(); const html = f.element('fdmPrinterCards').innerHTML;
+  assert.match(html, /LAN status stale/); assert.match(html, /Developer status unconfirmed/);
+  assert.doesNotMatch(html, /data-tone="ready"|data-fdm-clear-next/);
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+});
+
+test('printer setup shows actual mode evidence separately from its queue toggle', async () => {
+  const f = fixture({ mode: 'setup', printers: [printer({ status: { state: 'idle', observedAt: timestamp,
+    lanConnected: true, developerModeConfirmed: false, printingEnabled: true, dispatchEnabled: false } })] });
+  await f.refresh(); const html = f.element('fdmSetupPrinterList').innerHTML;
+  assert.match(html, /Enabled in this queue/); assert.match(html, /Developer not confirmed/);
+  assert.match(html, /Monitoring only/); assert.match(html, /Remote printing unavailable/);
+  assert.doesNotMatch(html, /Dispatch enabled|Remote printing enabled/);
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+});
+
+test('disabled queue printers cannot transfer files even if their preview says send is allowed', async () => {
+  const f = fixture({ dispatchFlow: 'printer_screen', reviewReady: false, printers: [printer({ enabled: false })] });
+  f.state.preview = handoffPreview(); await f.refresh();
+  await f.run('fdmSendNextToPrinter("test-h2s", "test-cycle-1")');
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+  assert.match(f.element('fdmPrinterCards').innerHTML, /Disabled in this queue/);
+});
+
 test('a foreign shared controller is visible and prevents Clear & Next even with an old enabled response', async () => {
   const f = fixture({ printers: [printer({ status: { state: 'idle', observedAt: timestamp,
     controllerAvailable: false, controllerOwner: 'Production' } })] });
@@ -990,7 +1050,7 @@ function automaticPreview(overrides = {}) {
 }
 
 test('the compact handoff flow defaults its sole recipe and sends one file request without recipe, colour or bed checkboxes', async () => {
-  const f = fixture({ dispatchFlow: 'printer_screen', reviewReady: false, printers: [printer({ enabled: false })] });
+  const f = fixture({ dispatchFlow: 'printer_screen', reviewReady: false });
   f.state.preview = handoffPreview(); await f.refresh();
   const html = f.element('fdmPrinterCards').innerHTML;
   assert.match(html, /SEND NEXT TO PRINTER/); assert.match(html, /TEST-PART/); assert.match(html, /Test prepared part/);

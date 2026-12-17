@@ -238,7 +238,11 @@ class FdmBridge {
     }
     const control = this.controller?.get({ printerId: driver.config.serial, appId: this.appId }) || {};
     await this.cloud.request(`/api/fdm/bridge/printers/${encodeURIComponent(printerId)}/status`, {
-      status: { ...status, ...control, uploadEnabled: this.config.uploadEnabled === true && control.controllerAvailable !== false,
+      status: { ...status, ...control,
+        ...(typeof driver.client?.connected === 'boolean' ? { lanConnected: driver.client.connected } : {}),
+        developerModeConfirmed: driver.config.developerModeConfirmed === true,
+        printingEnabled: this.config.printingEnabled === true,
+        uploadEnabled: this.config.uploadEnabled === true && control.controllerAvailable !== false,
         dispatchEnabled: this.config.printingEnabled === true
         && driver.config.developerModeConfirmed === true && control.controllerAvailable !== false },
     });

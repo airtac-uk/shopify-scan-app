@@ -92,6 +92,48 @@ function fixture(t, options = {}) {
     get starts() { return starts; }, get prepares() { return prepares; }, get inspections() { return inspections; } };
 }
 
+test('reports distinguish actual LAN connectivity, developer confirmation and controller printing enablement', async t => {
+  const f = fixture(t);
+  f.driver.client = { connected: true };
+  f.driver.config.accessCode = 'private-test-access-code';
+  const report = async () => {
+    await f.bridge.report(f.command.printerId, f.driver);
+    return f.requests.filter(request => request.endpoint.includes('/printers/')).at(-1).body.status;
+  };
+  let status = await report();
+  assert.equal(status.lanConnected, true);
+  assert.equal(status.developerModeConfirmed, true);
+  assert.equal(status.printingEnabled, true);
+  assert.equal(status.dispatchEnabled, true);
+  f.config.printingEnabled = false;
+  status = await report();
+  assert.equal(status.lanConnected, true);
+  assert.equal(status.developerModeConfirmed, true, 'status-only controller setup does not erase printer developer confirmation');
+  assert.equal(status.printingEnabled, false);
+  assert.equal(status.dispatchEnabled, false);
+  f.config.printingEnabled = true;
+  f.driver.config.developerModeConfirmed = false;
+  status = await report();
+  assert.equal(status.lanConnected, true);
+  assert.equal(status.developerModeConfirmed, false);
+  assert.equal(status.printingEnabled, true);
+  assert.equal(status.dispatchEnabled, false);
+  assert.doesNotMatch(JSON.stringify(f.requests), /private-test-access-code/);
+  assert.equal(f.starts, 0);
+});
+
+test('a driver without connection evidence reports unknown LAN connectivity rather than claiming a connection', async t => {
+  const f = fixture(t);
+  await f.bridge.report(f.command.printerId, f.driver);
+  let status = f.requests.filter(request => request.endpoint.includes('/printers/')).at(-1).body.status;
+  assert.equal(Object.hasOwn(status, 'lanConnected'), false);
+  f.driver.client = { connected: false };
+  await f.bridge.report(f.command.printerId, f.driver);
+  status = f.requests.filter(request => request.endpoint.includes('/printers/')).at(-1).body.status;
+  assert.equal(status.lanConnected, false);
+  assert.equal(f.starts, 0);
+});
+
 test('two apps sharing a physical printer cannot both prepare or start it, and clear proof permits a later handoff', async t => {
   const production = fixture(t), development = fixture(t);
   const controller = createPrinterController({ directory: path.join(production.stateDir, 'controller') });

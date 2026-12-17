@@ -534,6 +534,41 @@ function fixture(t) {
         sku: row.sku, componentKey: 'root', quantity: row.quantity, active: true, createdAt: row.createdAt, ...entry })); } };
 }
 
+test('LAN and developer capabilities retain unknowns, explicit booleans and partial-frame evidence', t => {
+  const f = fixture(t); f.printer();
+  f.report('idle');
+  for (const field of ['lanConnected', 'developerModeConfirmed', 'printingEnabled']) {
+    assert.equal(Object.hasOwn(f.getPrinter().status, field), false);
+  }
+  f.report('idle', { lanConnected: true, developerModeConfirmed: true, printingEnabled: false, dispatchEnabled: false });
+  let status = f.getPrinter().status;
+  assert.equal(status.lanConnected, true);
+  assert.equal(status.developerModeConfirmed, true);
+  assert.equal(status.printingEnabled, false);
+  assert.equal(status.dispatchEnabled, false);
+  f.report('idle');
+  status = f.getPrinter().status;
+  assert.equal(status.lanConnected, true);
+  assert.equal(status.developerModeConfirmed, true);
+  assert.equal(status.printingEnabled, false);
+  f.report('idle', { lanConnected: false, developerModeConfirmed: false, printingEnabled: true });
+  status = f.getPrinter().status;
+  assert.equal(status.lanConnected, false);
+  assert.equal(status.developerModeConfirmed, false);
+  assert.equal(status.printingEnabled, true);
+});
+
+test('malformed connection capabilities cannot replace a valid printer observation', t => {
+  const f = fixture(t); f.printer(); f.report('idle', { lanConnected: true, developerModeConfirmed: true, printingEnabled: true });
+  const original = f.getPrinter().status;
+  for (const field of ['lanConnected', 'developerModeConfirmed', 'printingEnabled']) {
+    for (const value of ['false', 0, null, {}, []]) {
+      assert.throws(() => f.report('idle', { [field]: value }), { code: 'FDM_INVALID' });
+      assert.deepEqual(f.getPrinter().status, original);
+    }
+  }
+});
+
 test('shared controller availability blocks new requests until this queue owns the printer', t => {
   const f = fixture(t); f.printer(); f.recipe(); f.card();
   f.report('idle', { controllerAvailable: false, controllerOwner: 'Production' });

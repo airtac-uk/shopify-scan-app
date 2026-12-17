@@ -10,6 +10,16 @@
 .fdm-printer-card h2, .fdm-recipes-panel h2 { margin: 0; color: inherit; }
 .fdm-printer-card h2 { font-size: 25px; overflow-wrap: anywhere; }
 .fdm-printer-model { margin: 7px 0 0; color: #a7b6c6; overflow-wrap: anywhere; }
+.fdm-printer-card[data-control="unavailable"] { border-color: #56616d; }
+.fdm-printer-modes { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+.fdm-printer-mode { padding: 5px 8px; border: 1px solid #647487; border-radius: 5px; color: #d0dce7; background: #263342; font-size: 11px; font-weight: 800; line-height: 1.4; }
+.fdm-printer-mode[data-tone="ready"] { color: #a9edce; border-color: #478b65; background: #193725; }
+.fdm-printer-mode[data-tone="unavailable"] { color: #d4dae2; border-color: #65717f; background: #303944; }
+.fdm-printer-access-note { margin: 8px 0 0; color: #b7c5d3; font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
+html.theme-light .fdm-printer-mode { color: #46596d; border-color: #8c9bab; background: #edf1f5; }
+html.theme-light .fdm-printer-mode[data-tone="ready"] { color: #195335; border-color: #5c9870; background: #e5f4e9; }
+html.theme-light .fdm-printer-mode[data-tone="unavailable"] { color: #536070; border-color: #9ba5b1; background: #e8ecf0; }
+html.theme-light .fdm-printer-access-note { color: #46596d; }
 .fdm-printer-state { flex: 0 0 auto; padding: 6px 10px; border: 1px solid #61748a; border-radius: 20px; font-size: 12px; font-weight: 800; text-transform: uppercase; }
 .fdm-printer-state[data-state="printing"] { color: #a9d5ff; border-color: #538bc6; background: #19334e; }
 .fdm-printer-state[data-state="finished"] { color: #a9edce; border-color: #478b65; background: #193725; }

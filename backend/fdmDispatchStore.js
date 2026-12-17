@@ -1197,6 +1197,11 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
       if (Object.hasOwn(status, 'controllerOwner')) normalized.controllerOwner = safeErrorText(status.controllerOwner).slice(0, 80) || null;
       if (typeof status.dispatchEnabled === 'boolean') normalized.dispatchEnabled = status.dispatchEnabled;
       if (typeof status.uploadEnabled === 'boolean') normalized.uploadEnabled = status.uploadEnabled;
+      for (const field of ['lanConnected', 'developerModeConfirmed', 'printingEnabled']) {
+        if (!Object.hasOwn(status, field)) continue;
+        if (typeof status[field] !== 'boolean') throw error('Printer connection capabilities must be boolean.', 'FDM_INVALID', 400);
+        normalized[field] = status[field];
+      }
       if (status.progress != null && Number.isFinite(Number(status.progress))) normalized.progress = Math.max(0, Math.min(100, Number(status.progress)));
       if (status.remainingSeconds != null && Number.isFinite(Number(status.remainingSeconds))) normalized.remainingSeconds = Math.max(0, Math.min(2678400, Number(status.remainingSeconds)));
       if (status.material != null) normalized.material = material(status.material);
@@ -1222,7 +1227,7 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
         // Once a shared controller has reported an interlock, a legacy or
         // partial status frame cannot silently erase it. Single-app printers
         // that never report these fields retain their existing behaviour.
-        for (const field of ['controllerAvailable', 'controllerOwner']) {
+        for (const field of ['controllerAvailable', 'controllerOwner', 'lanConnected', 'developerModeConfirmed', 'printingEnabled']) {
           if (!Object.hasOwn(normalized, field) && Object.hasOwn(previous, field)) normalized[field] = previous[field];
         }
         const run = activeRun(tenant, id), timestamp = time();
