@@ -301,7 +301,8 @@ function fdmFailureForm(printer) {
 }
 
 function fdmFailureOpen(printer) {
-  return Boolean(fdmFailureReceipt(printer) || printer.activeRun && fdmFailureForm(printer).open);
+  return Boolean(fdmFailureReceipt(printer) || printer.activeRun && (fdmFailureForm(printer).open
+    || printer.failureBeforeStart === true && fdmCanReportFailure(printer)));
 }
 
 function fdmCanReportFailure(printer) {
@@ -314,7 +315,6 @@ function fdmRenderFailure(printer) {
   if (!receipt && (!run || !['running', 'paused', 'finished', 'failed', 'unknown', 'awaiting_start'].includes(run.state))) return '';
   const id = String(printer.id), form = fdmFailureForm(printer), open = fdmFailureOpen(printer);
   const canReport = fdmCanReportFailure(printer), busy = fdmPrinterUi.busyPrinters.has(id);
-  if (!open) return `<div class="fdm-failure-launch"><button type="button" data-fdm-failure-open="${fdmEscape(id)}" ${canReport ? '' : 'disabled'}>Mark print failed</button>${canReport ? '' : `<p>${fdmEscape(printer.failureBlockReason || 'Stop the print on the printer before recording a failure.')}</p>`}</div>`;
   const quantity = Number(run?.recipe?.quantityPerPlate);
   const attributes = `data-fdm-failure-printer="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}"`;
   if (receipt) return `<section class="fdm-failure" aria-label="Failed print recovery" role="status" aria-live="polite">
@@ -323,6 +323,14 @@ function fdmRenderFailure(printer) {
     ${busy ? '<progress aria-label="Recording failed print"></progress><p>Please wait. This request is saved across refreshes.</p>'
       : `<p>${fdmEscape(receipt.message || 'The result was not confirmed. Check the same request before doing anything else.')}</p><button type="button" data-fdm-failure-action="${receipt.failureAction}" ${attributes}>Check the same request</button>`}
   </section>`;
+  if (printer.failureBeforeStart === true && canReport && !form.needsSurplus) return `<section class="fdm-failure" aria-label="Failed request recovery">
+    <h3>Print did not start</h3><p>${fdmEscape(fdmRunTitle(run))}</p>
+    <p>Clear the printer bed before choosing an action. No parts were counted from this request.</p>
+    <div class="fdm-failure__actions"><button type="button" data-fdm-failure-action="retry" data-fdm-failure-clear="true" ${attributes}>CLEAR &amp; RETRY THIS JOB</button>
+    <button type="button" data-fdm-failure-action="requeue" data-fdm-failure-clear="true" ${attributes}>Return to queue</button></div>
+    ${form.error ? `<p class="fdm-failure__error" role="alert">${fdmEscape(form.error)}</p>` : ''}
+  </section>`;
+  if (!open) return `<div class="fdm-failure-launch"><button type="button" data-fdm-failure-open="${fdmEscape(id)}" ${canReport ? '' : 'disabled'}>${printer.failureBeforeStart === true ? 'Recover failed request' : 'Mark print failed'}</button>${canReport ? '' : `<p>${fdmEscape(printer.failureBlockReason || 'Stop the print on the printer before recording a failure.')}</p>`}</div>`;
   const ready = canReport && form.bedClear;
   return `<section class="fdm-failure" aria-label="Failed print recovery">
     <h3>Record failed print</h3><p>${fdmEscape(fdmRunTitle(run))}</p>
@@ -349,13 +357,17 @@ function fdmRenderFailureHistory(printer) {
   }).join('')}</details>`;
 }
 
-async function fdmReportFailure(printerId, expectedCycle, action) {
+async function fdmReportFailure(printerId, expectedCycle, action, acknowledgeBedClear = false) {
   if (fdmMode() !== 'dashboard' || !['requeue', 'retry'].includes(action)) return;
   const id = String(printerId), printer = fdmPrinterUi.printers.find(entry => String(entry.id) === id);
   if (!printer || fdmPrinterUi.busyPrinters.has(id)) return;
   let receipt = fdmFailureReceipt(printer);
   const form = fdmFailureForm(printer);
   if (!receipt) {
+    if (acknowledgeBedClear === true && printer.failureBeforeStart === true && fdmCanReportFailure(printer)
+      && String(printer.cycleId) === String(expectedCycle)) {
+      form.goodQuantity = '0'; form.bedClear = true;
+    }
     if (!fdmCanReportFailure(printer) || !printer.activeRun || String(printer.cycleId) !== String(expectedCycle) || !form.bedClear) return;
     const raw = String(form.goodQuantity).trim(), count = Number(raw), quantity = Number(printer.activeRun.recipe?.quantityPerPlate);
     if (!/^\d+$/.test(raw) || !Number.isSafeInteger(count) || count < 0 || !Number.isSafeInteger(quantity) || count > quantity) {
@@ -1107,8 +1119,9 @@ function fdmRenderPrinters({ background = false } = {}) {
     const state = fdmPrinterState(printer), control = fdmPrinterControl(printer);
     const receipt = fdmPrinterUi.receipts.get(fdmCycleKey(printer));
     const run = printer.activeRun;
-    const displayState = run?.state === 'unknown' ? 'unknown' : run?.state === 'sent' ? 'starting' : state;
-    const displayStateLabel = run?.state === 'unknown' ? 'Needs checking' : run?.state === 'sent' ? 'Waiting for confirmation' : state;
+    const displayState = run?.state === 'failed' ? 'failed' : run?.state === 'unknown' ? 'unknown' : run?.state === 'sent' ? 'starting' : state;
+    const displayStateLabel = run?.state === 'failed' ? printer.failureBeforeStart === true ? 'Print did not start' : 'Failed'
+      : run?.state === 'unknown' ? 'Needs checking' : run?.state === 'sent' ? 'Waiting for confirmation' : state;
     const progress = Number(printer.status?.progress);
     const hasProgress = printer.status?.progress != null && Number.isFinite(progress) && progress >= 0 && progress <= 100;
     const remaining = fdmRemainingTime(printer.status?.remainingSeconds);
@@ -1729,7 +1742,11 @@ function fdmInitializePrinters() {
   fdmElement('fdmPrinterCards').addEventListener('toggle', fdmRememberPrinterPanel, true);
   fdmElement('fdmPrinterCards').addEventListener('click', event => {
     const failureAction = event.target.closest('[data-fdm-failure-action]');
-    if (failureAction && !failureAction.disabled) { fdmReportFailure(failureAction.dataset.fdmFailurePrinter, failureAction.dataset.fdmCycle, failureAction.dataset.fdmFailureAction); return; }
+    if (failureAction && !failureAction.disabled) {
+      fdmReportFailure(failureAction.dataset.fdmFailurePrinter, failureAction.dataset.fdmCycle,
+        failureAction.dataset.fdmFailureAction, failureAction.dataset.fdmFailureClear === 'true');
+      return;
+    }
     const failureOpen = event.target.closest('[data-fdm-failure-open]');
     if (failureOpen && !failureOpen.disabled) {
       const printer = fdmPrinterUi.printers.find(entry => String(entry.id) === failureOpen.dataset.fdmFailureOpen);

@@ -294,6 +294,13 @@ class FdmBridge {
       if (!driver || (printerScreen ? this.config.uploadEnabled !== true
         : this.config.printingEnabled !== true || driver.config.developerModeConfirmed !== true)) throw new Error('Enable and pair this local printer before starting work.');
       if (this.controller) {
+        const previous = this.controller.getOwnership({ printerId: driver.config.serial });
+        if (previous?.appId === this.appId && (previous.commandId !== command.id || previous.runId !== command.runId)) {
+          // Clear & Next can commit between tick's status report and command
+          // claim. Reconcile this app's prior lease against its exact cleared
+          // cloud run and fresh stopped telemetry before acquiring the next.
+          await this.report(command.printerId, driver);
+        }
         lease = this.controller.acquire({ printerId: driver.config.serial, appId: this.appId, label: this.appName,
           commandId: command.id, runId: command.runId });
         if (!lease.acquired) throw Object.assign(new Error('This printer is reserved by another request. Check its controller owner and confirm the bed again.'), { code: 'FDM_CONTROLLER_BUSY' });

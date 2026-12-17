@@ -158,6 +158,89 @@ test('two apps sharing a physical printer cannot both prepare or start it, and c
   assert.equal(controller.getOwnership({ printerId: 'SHARED-X1C' }).appId, 'development');
 });
 
+function previousControllerLease(f) {
+  const controller = createPrinterController({ directory: path.join(f.stateDir, 'controller'), now: () => new Date(f.now()) });
+  Object.assign(f.bridge, { controller, appId: 'development', appName: 'Development' });
+  f.driver.config.serial = 'SHARED-H2S';
+  const previous = { id: 'previous-command', runId: 'prior-run', printerId: f.command.printerId,
+    recipe: f.command.recipe, run: { id: 'prior-run', state: 'finished', clearedAt: null } };
+  const lease = controller.acquire({ printerId: f.driver.config.serial, appId: f.bridge.appId,
+    label: f.bridge.appName, commandId: previous.id, runId: previous.runId });
+  controller.markStartIntent(lease); f.journal.record(previous, 'observed');
+  f.driver.status.state = 'finished';
+  return { controller, previous, lease };
+}
+
+test('Clear & Next can hand over its own confirmed-cleared lease when clearance commits between status reporting and claim', async t => {
+  const f = fixture(t), { controller, previous, lease } = previousControllerLease(f);
+  const originalRequest = f.cloud.request.bind(f.cloud), proof = [];
+  f.cloud.request = async (endpoint, body) => {
+    if (endpoint.startsWith(`/api/fdm/bridge/commands/${previous.id}?`)) {
+      proof.push(previous.run.state); return { command: previous };
+    }
+    if (endpoint.endsWith('/claim')) {
+      previous.run = { ...previous.run, state: 'cleared', clearedAt: new Date(f.now()).toISOString() };
+      return { command: f.command };
+    }
+    return originalRequest(endpoint, body);
+  };
+  await f.bridge.tick();
+  await f.bridge.inFlight.get(f.command.printerId);
+  assert.equal(f.starts, 1); assert.equal(f.prepares, 1);
+  assert.deepEqual(proof, ['finished', 'cleared']);
+  assert.equal(f.journal.value.commands[previous.id].phase, 'cleared');
+  const owner = controller.getOwnership({ printerId: f.driver.config.serial });
+  assert.equal(owner.commandId, f.command.id); assert.equal(owner.runId, f.command.runId);
+  assert.equal(owner.appId, f.bridge.appId); assert.notEqual(owner.leaseId, lease.leaseId);
+  await assert.rejects(controller.reconcile({ ...lease, cloudRun: previous.run,
+    physicalStatus: { state: 'finished', observedAt: new Date(f.now()).toISOString() } }), { code: 'FDM_CONTROLLER_NOT_OWNER' });
+});
+
+test('same-app handover cannot bypass missing cloud clearance, unavailable proof or active and stale physical telemetry', async t => {
+  for (const condition of ['finished', 'wrong-run', 'missing-cleared-time', 'unavailable', 'missing-command', 'printing', 'stale']) {
+    const f = fixture(t), { controller, previous, lease } = previousControllerLease(f);
+    const originalRequest = f.cloud.request.bind(f.cloud);
+    previous.run = { id: previous.runId, state: 'cleared', clearedAt: new Date(f.now()).toISOString() };
+    if (condition === 'finished') previous.run.state = 'finished';
+    if (condition === 'wrong-run') previous.run.id = 'different-run';
+    if (condition === 'missing-cleared-time') previous.run.clearedAt = null;
+    if (condition === 'printing') f.driver.status.state = 'printing';
+    if (condition === 'stale') f.driver.freshStatus = async () => ({ ...f.driver.status, observedAt: new Date(f.now() - 10001).toISOString() });
+    f.cloud.request = async (endpoint, body) => {
+      if (endpoint.startsWith(`/api/fdm/bridge/commands/${previous.id}?`)) {
+        if (condition === 'unavailable') throw new Error('App unavailable');
+        return { command: condition === 'missing-command' ? null : previous };
+      }
+      return originalRequest(endpoint, body);
+    };
+    await f.bridge.execute(f.command);
+    assert.equal(f.starts, 0, condition); assert.equal(f.prepares, 0, condition);
+    assert.equal(f.events.includes('download'), false, condition);
+    assert.equal(f.results.at(-1).status, 'failed', condition);
+    assert.equal(controller.getOwnership({ printerId: f.driver.config.serial }).leaseId, lease.leaseId, condition);
+    assert.equal(f.journal.value.commands[previous.id].phase, 'observed', condition);
+  }
+});
+
+test('a different app winning acquisition after confirmed clearance still prevents overlapping preparation or starts', async t => {
+  const f = fixture(t), { controller, previous } = previousControllerLease(f);
+  previous.run = { id: previous.runId, state: 'cleared', clearedAt: new Date(f.now()).toISOString() };
+  const originalRequest = f.cloud.request.bind(f.cloud);
+  f.cloud.request = async (endpoint, body) => endpoint.startsWith(`/api/fdm/bridge/commands/${previous.id}?`)
+    ? { command: previous } : originalRequest(endpoint, body);
+  const originalReconcile = controller.reconcile.bind(controller);
+  controller.reconcile = async value => {
+    const result = await originalReconcile(value);
+    if (result.released) controller.acquire({ printerId: f.driver.config.serial, appId: 'production', label: 'Production',
+      commandId: 'production-next', runId: 'production-run' });
+    return result;
+  };
+  await f.bridge.execute(f.command);
+  assert.equal(f.starts, 0); assert.equal(f.prepares, 0); assert.equal(f.events.includes('download'), false);
+  assert.equal(controller.getOwnership({ printerId: f.driver.config.serial }).appId, 'production');
+  assert.equal(f.results.at(-1).status, 'failed');
+});
+
 test('a start with an uncertain LAN result keeps the physical printer reserved for its original app', async t => {
   const production = fixture(t, { startError: true }), development = fixture(t);
   const controller = createPrinterController({ directory: path.join(production.stateDir, 'controller') });

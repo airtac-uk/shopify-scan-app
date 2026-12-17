@@ -61,6 +61,98 @@ function stoppedFailureFixture(t, { quantity = 4, sources, definitions, feeds, m
   return { ...f, sent, command, failureRequest: request };
 }
 
+function beforeStartFailureFixture(t) {
+  const f = automaticFixture(t, { quantity: 1, recipeOptions: { quantityPerPlate: 1 } });
+  const old = sendNext(f, { startAutomatically: true }), oldCommand = f.claim(); f.complete(oldCommand);
+  f.reportAuto({ state: 'finished', jobKey: old.run.jobKey });
+  f.recipe('recipe-b', { sku: 'B', quantityPerPlate: 2 }); const nextCard = f.card('B', 2);
+  preparedInspection(f, 'recipe-b');
+  const sent = sendNext(f, { startAutomatically: true }), command = f.claim();
+  f.mark(command, 'failed', { error: 'This printer is controlled by Development. Clear its existing run before starting another.' });
+  f.reportAuto({ state: 'finished', jobKey: old.run.jobKey });
+  const failureRequest = extra => ({ shop, printerId: 'p1', runId: sent.run.id,
+    expectedCycle: f.getPrinter().cycleId, idempotencyKey: 'before-start-recovery', userId: 'Operator',
+    action: 'requeue', goodQuantity: 0, bedClear: true, ...extra });
+  return { ...f, old, oldCommand, nextCard, sent, command, failureRequest };
+}
+
+test('a proven pre-start failure can return its two unprinted parts without recounting the previous finished plate', t => {
+  const f = beforeStartFailureFixture(t);
+  const oldBefore = f.db.prepare('SELECT * FROM fdm_runs WHERE shop=? AND id=?').get(shop, f.old.run.id);
+  const oldAllocation = f.db.prepare('SELECT * FROM fdm_run_allocations WHERE shop=? AND runId=?').get(shop, f.old.run.id);
+  assert.equal(oldBefore.state, 'cleared'); assert.equal(oldBefore.goodQuantity, 1);
+  assert.equal(f.getPrinter().failureBeforeStart, true); assert.equal(f.getPrinter().canReportFailure, true);
+  assert.equal(f.progress(f.nextCard).reserved, 2);
+  const result = f.store.reportFdmRunFailure(f.failureRequest());
+  assert.equal(result.run, null); assert.equal(result.command, null); assert.equal(result.failedRun.goodQuantity, 0);
+  assert.equal(result.failedRun.failureAction, 'requeue'); assert.equal(result.failedRun.state, 'cleared');
+  assert.deepEqual(f.db.prepare('SELECT * FROM fdm_runs WHERE shop=? AND id=?').get(shop, f.old.run.id), oldBefore);
+  assert.deepEqual(f.db.prepare('SELECT * FROM fdm_run_allocations WHERE shop=? AND runId=?').get(shop, f.old.run.id), oldAllocation);
+  assert.equal(f.progress(f.id).good, 1); assert.equal(f.progress(f.id).remaining, 0);
+  assert.equal(f.progress(f.nextCard).good, 0); assert.equal(f.progress(f.nextCard).reserved, 0);
+  assert.equal(f.progress(f.nextCard).remaining, 2); assert.equal(f.row(f.nextCard).stageKey, 'needs_printed');
+  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM fdm_commands').get().n, 2, 'requeue creates no command');
+  assert.equal(f.getPrinter().failureBeforeStart, undefined);
+});
+
+test('an explicit pre-start retry queues exactly the same two parts once and preserves the old printed credit', t => {
+  const f = beforeStartFailureFixture(t), request = f.failureRequest({ action: 'retry' });
+  const result = f.store.reportFdmRunFailure(request);
+  assert.notEqual(result.command.id, f.command.id); assert.notEqual(result.run.id, f.sent.run.id);
+  assert.equal(result.run.retryOfRunId, f.sent.run.id); assert.equal(result.run.recipeId, f.sent.run.recipeId);
+  assert.equal(result.run.recipe.quantityPerPlate, 2); assert.equal(result.command.status, 'pending');
+  assert.deepEqual(result.run.allocations.map(part => [part.queueItemId, part.quantity, part.goodQuantity]), [[f.nextCard, 2, 0]]);
+  assert.deepEqual(result.run.recipe.filamentSlots, f.sent.run.recipe.filamentSlots);
+  assert.equal(f.progress(f.id).good, 1); assert.equal(f.progress(f.nextCard).reserved, 2);
+  assert.equal(f.store.reportFdmRunFailure(request).replayed, true);
+  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM fdm_commands').get().n, 3, 'an explicit retry creates one new command');
+  assert.equal(f.db.prepare('SELECT status FROM fdm_commands WHERE id=?').get(f.command.id).status, 'failed');
+});
+
+test('pre-start recovery cannot claim positive output from the already-cleared physical job', t => {
+  for (const action of ['requeue', 'retry']) {
+    const f = beforeStartFailureFixture(t);
+    assert.throws(() => f.store.reportFdmRunFailure(f.failureRequest({ action, goodQuantity: 1 })), { code: 'FDM_GOOD_QUANTITY_REQUIRED', status: 400 });
+    assert.equal(f.getPrinter().activeRun.id, f.sent.run.id); assert.equal(f.getPrinter().activeRun.state, 'failed');
+    assert.equal(f.progress(f.id).good, 1); assert.equal(f.progress(f.nextCard).good, 0); assert.equal(f.progress(f.nextCard).reserved, 2);
+    assert.equal(f.db.prepare('SELECT COUNT(*) n FROM fdm_failure_requests').get().n, 0);
+    assert.equal(f.db.prepare('SELECT COUNT(*) n FROM fdm_commands').get().n, 2);
+  }
+});
+
+test('old stopped telemetry cannot recover a different, uncertain, started or unproven failed request', t => {
+  const cases = {
+    'stale telemetry': f => f.advance(121000),
+    'different physical job': f => f.reportAuto({ state: 'finished', jobKey: 'unrelated-job' }),
+    'busy physical printer': f => f.reportAuto({ state: 'printing', jobKey: f.old.run.jobKey }),
+    'foreign controller': f => f.reportAuto({ state: 'finished', jobKey: f.old.run.jobKey, controllerAvailable: false, controllerOwner: 'Production' }),
+    'no cleared prior job': f => f.db.prepare('UPDATE fdm_runs SET jobKey=? WHERE shop=? AND id=?').run('not-the-physical-job', shop, f.old.run.id),
+    'prior run not cleared': f => { f.db.exec('DROP INDEX fdm_one_active_printer'); f.db.prepare("UPDATE fdm_runs SET state='finished' WHERE shop=? AND id=?").run(shop, f.old.run.id); },
+    'prior clearance is later': f => f.db.prepare('UPDATE fdm_runs SET clearedAt=? WHERE shop=? AND id=?').run('2099-01-01T00:00:00Z', shop, f.old.run.id),
+    'prior clearance missing': f => f.db.prepare('UPDATE fdm_runs SET clearedAt=NULL WHERE shop=? AND id=?').run(shop, f.old.run.id),
+    'prior run belongs to another printer': f => f.db.prepare('UPDATE fdm_runs SET printerId=? WHERE shop=? AND id=?').run('another-printer', shop, f.old.run.id),
+    'prior run belongs to another shop': f => f.db.prepare('UPDATE fdm_runs SET shop=? WHERE shop=? AND id=?').run('another-shop', shop, f.old.run.id),
+    'no claimed worker proof': f => f.db.prepare('UPDATE fdm_commands SET workerId=NULL WHERE shop=? AND id=?').run(shop, f.command.id),
+    'no claim time proof': f => f.db.prepare('UPDATE fdm_commands SET claimedAt=NULL WHERE shop=? AND id=?').run(shop, f.command.id),
+    'worker command not failed': f => f.db.prepare("UPDATE fdm_commands SET status='unknown' WHERE shop=? AND id=?").run(shop, f.command.id),
+    'run started': f => f.db.prepare('UPDATE fdm_runs SET startedAt=? WHERE shop=? AND id=?').run(f.options.now().toISOString(), shop, f.sent.run.id),
+    'file uploaded': f => f.db.prepare('UPDATE fdm_runs SET uploadedAt=? WHERE shop=? AND id=?').run(f.options.now().toISOString(), shop, f.sent.run.id),
+    'start confirmation began': f => f.db.prepare('UPDATE fdm_runs SET confirmationStartedAt=? WHERE shop=? AND id=?').run(f.options.now().toISOString(), shop, f.sent.run.id),
+    'start confirmation deadline exists': f => f.db.prepare('UPDATE fdm_runs SET confirmationDeadlineAt=? WHERE shop=? AND id=?').run(f.options.now().toISOString(), shop, f.sent.run.id),
+    'run uncertain': f => f.db.prepare("UPDATE fdm_runs SET state='unknown' WHERE shop=? AND id=?").run(shop, f.sent.run.id),
+    'run sent': f => f.db.prepare("UPDATE fdm_runs SET state='sent' WHERE shop=? AND id=?").run(shop, f.sent.run.id),
+  };
+  for (const [name, alter] of Object.entries(cases)) {
+    const f = beforeStartFailureFixture(t); alter(f);
+    const previousGood = f.progress(f.id).good;
+    assert.notEqual(f.getPrinter().failureBeforeStart, true, name);
+    assert.throws(() => f.store.reportFdmRunFailure(f.failureRequest()), { code: 'FDM_FAILURE_BLOCKED' }, name);
+    assert.equal(f.db.prepare('SELECT COUNT(*) n FROM fdm_failure_requests').get().n, 0, name);
+    assert.equal(f.db.prepare('SELECT COUNT(*) n FROM fdm_commands').get().n, 2, name);
+    assert.equal(f.progress(f.id).good, previousGood, name);
+  }
+});
+
 test('operator failure returns only missing output to the existing queue and preserves failed history', t => {
   const f = stoppedFailureFixture(t), cycle = f.getPrinter().cycleId;
   assert.equal(f.getPrinter().canReportFailure, true);

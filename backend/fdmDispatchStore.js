@@ -247,18 +247,37 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
     if (!fresh(status)) return 'Wait for fresh printer status before recording the failed print.';
     const controllerError = controllerBlock(status); if (controllerError) return controllerError;
     if (['printing', 'paused'].includes(status.state)) return 'Stop the print on the printer, then clear its bed before recording the failure.';
-    if (!(status.state === 'idle' || ['finished', 'failed'].includes(status.state) && status.jobKey === run.jobKey)) {
+    if (!(status.state === 'idle' || ['finished', 'failed'].includes(status.state) && status.jobKey === run.jobKey
+      || failureBeforeStart(row, run, status))) {
       return 'The stopped job on this printer does not match this run. Check the printer before recording its outcome.';
     }
     return null;
   }
+  function failureBeforeStart(printer, run = activeRun(printer.shop, printer.id), status = decode(printer.statusJson)) {
+    if (!run || run.state !== 'failed' || run.startedAt || run.uploadedAt || run.uploadedFileName
+      || run.confirmationStartedAt || run.confirmationDeadlineAt || !run.clearanceJobKey
+      || !fresh(status) || controllerBlock(status) || !['finished', 'failed'].includes(status.state)
+      || status.jobKey !== run.clearanceJobKey) return false;
+    // A failed result from the worker means it never issued Start; an issued
+    // but unconfirmed start is reported as unknown. Require its claimed
+    // command as proof, and tie the stopped telemetry to the previously
+    // cleared run rather than crediting that old physical plate again.
+    const command = db.prepare(`SELECT 1 FROM fdm_commands WHERE shop=? AND runId=? AND printerId=? AND bridgeId=?
+      AND status='failed' AND claimedAt IS NOT NULL AND workerId IS NOT NULL AND workerId != ''`).get(printer.shop, run.id, printer.id, printer.bridgeId);
+    if (!command) return false;
+    const previous = db.prepare(`SELECT clearedAt FROM fdm_runs WHERE shop=? AND printerId=? AND jobKey=?
+      AND state='cleared' AND clearedAt IS NOT NULL AND clearedAt<=? LIMIT 1`)
+      .get(printer.shop, printer.id, run.clearanceJobKey, run.createdAt);
+    const clearedAt = Date.parse(previous?.clearedAt), createdAt = Date.parse(run.createdAt);
+    return Number.isFinite(clearedAt) && Number.isFinite(createdAt) && clearedAt <= createdAt;
+  }
   function readPrinter(row) {
     if (!row) return null;
-    const blockReason = printerBlock(row);
+    const blockReason = printerBlock(row), run = activeRun(row.shop, row.id);
     return { id: row.id, name: row.name, model: row.model, nozzleMm: row.nozzleMm,
       material: row.material, bridgeId: row.bridgeId, enabled: Boolean(row.enabled),
       status: decode(row.statusJson), cycleId: row.cycleId, expectedCycle: row.cycleId,
-      activeRun: readRun(activeRun(row.shop, row.id)), canClearAndNext: !blockReason,
+      activeRun: readRun(run), ...(failureBeforeStart(row, run) ? { failureBeforeStart: true } : {}), canClearAndNext: !blockReason,
       canSendNext: !uploadBlock(row), sendBlockReason: uploadBlock(row),
       canReportFailure: !failureBlock(row), failureBlockReason: failureBlock(row),
       blockReason, createdAt: row.createdAt, updatedAt: row.updatedAt };
@@ -1326,6 +1345,9 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
         if (printer.cycleId !== cycleId) throw error('The printer bed cycle changed. Refresh before recording this failure.', 'FDM_STALE_CYCLE');
         const blockReason = failureBlock(printer);
         if (blockReason) throw error(blockReason, 'FDM_FAILURE_BLOCKED');
+        if (failureBeforeStart(printer, failed) && request.goodQuantity !== 0) {
+          throw error('This job failed before starting. Its recovered good quantity must be zero; the previous plate was already counted.', 'FDM_GOOD_QUANTITY_REQUIRED', 400);
+        }
         if (request.goodQuantity > decode(failed.recipeJson).quantityPerPlate) {
           throw error('Good quantity cannot exceed this plate’s printed quantity.', 'FDM_GOOD_QUANTITY_REQUIRED', 400);
         }

@@ -1870,6 +1870,80 @@ test('refresh keeps real failed-run and unresolved request errors visible instea
   assert.ok([...failed.calls, ...unresolved.calls].every(call => call.method === 'GET'));
 });
 
+test('failed application runs override a previous finished printer badge, including requests that never started', async () => {
+  for (const failureBeforeStart of [false, true]) {
+    const f = fixture({ mode: 'summary', printers: [printer({ failureBeforeStart,
+      activeRun: { id: 'failed-request', state: 'failed', error: 'The request failed.',
+        recipe: recipe({ sku: 'SIDEWINDER-SHOTGUN-SHELL' }) },
+      status: { state: 'finished', observedAt: timestamp, jobKey: 'previous-finished-run', progress: 100 },
+    })] });
+    await f.refresh();
+    const html = f.element('fdmPrinterCards').innerHTML;
+    assert.match(html, failureBeforeStart
+      ? /class="fdm-printer-state" data-state="failed">Print did not start<\/span>/
+      : /class="fdm-printer-state" data-state="failed">Failed<\/span>/);
+    assert.doesNotMatch(html, /class="fdm-printer-state" data-state="finished"/);
+    assert.match(visiblePrinterMarkup(html), /SIDEWINDER-SHOTGUN-SHELL/);
+    assert.ok(f.calls.every(call => call.method === 'GET'));
+  }
+});
+
+test('failed-before-start recovery stays on the original job when the next request has no recipe', async () => {
+  const f = fixture({ dispatchFlow: 'automatic', reviewReady: false, printers: [printer({ failureBeforeStart: true,
+    canReportFailure: true, failureBlockReason: null,
+    activeRun: { id: 'failed-request', state: 'failed', error: 'The controller rejected this request before it started.',
+      recipe: recipe({ sku: 'SIDEWINDER-SHOTGUN-SHELL', quantityPerPlate: 2 }) },
+    status: { state: 'finished', observedAt: timestamp, jobKey: 'previous-finished-run', progress: 100 },
+  })] });
+  f.state.preview = automaticPreview({ recipes: [], target: { ...preview().target, sku: 'AT200', remaining: 1 },
+    startNext: { canStart: false, blockReason: 'The next request needs a recipe.', recipes: [], filamentOptions: [] } });
+  await f.refresh();
+  let html = visiblePrinterMarkup(f.element('fdmPrinterCards').innerHTML);
+  assert.match(html, /Print did not start/);
+  assert.match(html, /SIDEWINDER-SHOTGUN-SHELL/);
+  assert.match(html, /CLEAR &amp; RETRY THIS JOB/);
+  assert.match(html, /Return to queue/);
+  assert.doesNotMatch(html, /Next job: AT200|Choose the file and save this part|Good parts recovered|data-fdm-failure-field/);
+  assert.equal(f.run('fdmFailureForm(fdmPrinterUi.printers[0]).goodQuantity'), '0');
+  assert.equal(f.run('fdmFailureForm(fdmPrinterUi.printers[0]).bedClear'), false,
+    'rendering recovery does not acknowledge the physical bed');
+  f.run('fdmFailureForm(fdmPrinterUi.printers[0]).open=false; fdmRenderPrinters()');
+  html = visiblePrinterMarkup(f.element('fdmPrinterCards').innerHTML);
+  assert.match(html, /CLEAR &amp; RETRY THIS JOB/);
+  assert.ok(f.calls.every(call => call.method === 'GET'), 'rendering recovery never requeues or starts a print');
+  f.run('fdmInitializePrinters(); window.failureClickArgs=null; fdmReportFailure=(...args)=>{window.failureClickArgs=args}');
+  f.element('fdmPrinterCards').listeners.get('click')({ target: { closest: selector => selector === '[data-fdm-failure-action]'
+    ? { disabled: false, dataset: { fdmFailurePrinter: 'test-h2s', fdmCycle: 'test-cycle-1', fdmFailureAction: 'retry', fdmFailureClear: 'true' } }
+    : null } });
+  assert.deepEqual(clone(f.run('window.failureClickArgs')), ['test-h2s', 'test-cycle-1', 'retry', true]);
+});
+
+for (const action of ['retry', 'requeue']) {
+  test(`failed-before-start ${action} needs an explicit bed-clear click and submits zero for the original run`, async () => {
+    const f = fixture({ dispatchFlow: 'automatic', reviewReady: false, printers: [printer({ failureBeforeStart: true,
+      canReportFailure: true, activeRun: { id: 'failed-request', state: 'failed', recipe: recipe({ quantityPerPlate: 2 }) },
+    })] });
+    f.state.preview = automaticPreview({ recipes: [], startNext: { canStart: false, recipes: [], filamentOptions: [] } });
+    await f.refresh();
+    await f.run(`fdmReportFailure('test-h2s','test-cycle-1','${action}')`);
+    assert.ok(f.calls.every(call => call.method === 'GET'));
+    let finish;
+    f.state.postHandler = (_call, response) => new Promise(resolve => { finish = () => resolve(response({ success: true,
+      printer: printer({ activeRun: null }), message: 'Recovery recorded.' })); });
+    f.run('fdmFailureForm(fdmPrinterUi.printers[0]).goodQuantity="2"');
+    const pending = f.run(`fdmReportFailure('test-h2s','test-cycle-1','${action}',true)`);
+    await f.run(`fdmReportFailure('test-h2s','test-cycle-1','${action}',true)`);
+    const posts = f.calls.filter(call => call.method === 'POST');
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].url, '/api/fdm/printers/test-h2s/failure');
+    assert.deepEqual(posts[0].body, { runId: 'failed-request', expectedCycle: 'test-cycle-1',
+      idempotencyKey: '00000000-0000-4000-8000-000000000001', action, goodQuantity: 0, reason: '', bedClear: true,
+      allowSurplus: false });
+    finish(); await pending;
+    assert.ok(f.calls.filter(call => call.method === 'POST').every(call => call.url.endsWith('/failure')));
+  });
+}
+
 test('automatic clear of the last plate remains a clearance without requiring any mapping or recipe', async () => {
   const f = fixture({ dispatchFlow: 'automatic', reviewReady: false, printers: [printer({ activeRun: {
     id: 'last', state: 'finished', quantity: 5, recipe: recipe({ dispatchMode: 'lan_start' }) } })] });
