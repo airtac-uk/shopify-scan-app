@@ -63,7 +63,7 @@ function suggestSlots({ name = '', colourHex = null } = {}, feeds = []) {
   const hex = normaliseColour(colourHex), family = colourName(name), reference = hex || references[family];
   const verified = feeds.filter(feed => feed.verified && feed.material === 'PLA' && feed.colourHex);
   const requestedColour = String(name || hex || '').trim() || null;
-  if (!reference) return { requestedColour, suggestedSlots: [], message: 'Choose a slot and verify its material and colour.' };
+  if (!reference) return { requestedColour, requestedColourHex: null, suggestedSlots: [], message: 'Choose a slot and verify its material and colour.' };
   const ranked = verified.map(feed => ({ feed, distance: distance(reference, feed.colourHex) }))
     .filter(entry => hex ? entry.distance <= 90
       : colourFamily(entry.feed.colourHex) === family
@@ -71,7 +71,7 @@ function suggestSlots({ name = '', colourHex = null } = {}, feeds = []) {
         || family === 'silver' && colourFamily(entry.feed.colourHex) === 'grey')
     .sort((a, b) => a.distance - b.distance || a.feed.amsId - b.feed.amsId || a.feed.slotId - b.feed.slotId);
   const best = ranked[0];
-  return { requestedColour, suggestedSlots: best ? ranked.filter(entry => entry.distance <= best.distance + 12)
+  return { requestedColour, requestedColourHex: reference, suggestedSlots: best ? ranked.filter(entry => entry.distance <= best.distance + 12)
     .map(({ feed }) => ({ amsId: feed.amsId, slotId: feed.slotId })) : [],
   message: best ? 'Suggested from the reported colour. Verify the actual spool and slot before printing.'
     : 'No close colour match is reported. Load the required filament or choose and verify the correct slot.' };

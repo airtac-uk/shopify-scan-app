@@ -480,6 +480,9 @@ test('compact automatic printing defaults the sole fresh black feed without oper
   assert.equal(option.requiredFilaments[0].material, 'PLA');
   assert.equal(option.requiredFilaments[0].colourHex, '#000000');
   assert.deepEqual(option.requiredFilaments[0].automaticSlot, { amsId: 0, slotId: 3 });
+  assert.equal(option.requestedColourHex, '#000000');
+  assert.equal(option.requiredFilaments[0].fileLabel, 'File filament 1');
+  assert.deepEqual(option.requiredFilaments[0].suggestedSlot, { amsId: 0, slotId: 3 });
   const sent = sendNext(f, { startAutomatically: true, expectedFingerprint: preview.startNext.fingerprint });
   assert.equal(sent.dispatchMode, 'lan_start'); assert.equal(sent.run.recipe.routingSource, 'reported');
   assert.equal(sent.run.recipe.mode, 'single_colour');
@@ -490,6 +493,55 @@ test('compact automatic printing defaults the sole fresh black feed without oper
   const command = f.claim(); assert.ok(command);
   assert.equal(f.store.validateFdmCommandForStart({ shop, bridgeId: 'bridge-1', id: command.id, workerId: 'worker-1' }).canStart, true);
   assert.equal(f.progress(f.id).good, 0); assert.equal(f.progress(f.id).reserved, 2);
+});
+
+test('Purple after Green on the same SKU requires an explicit new spool choice even with one perfect Purple match', t => {
+  const feeds = [
+    { amsId: 0, slotId: 0, material: 'PLA', colourHex: '#00AE42', verified: true, observedAt: '2026-12-15T12:00:00.001Z' },
+    { amsId: 0, slotId: 2, material: 'PLA', colourHex: '#9030C0', verified: true, observedAt: '2026-12-15T12:00:00.001Z' },
+  ];
+  const f = automaticFixture(t, { quantity: 4, definitions: [{ filamentIndex: 1, material: 'PLA', colourHex: '#000000', used: true }],
+    feeds, recipeOptions: { colour: 'AIRTAC Green', colourHex: '#00AE42' } });
+  f.setSources(f.id, [{ orderId: 'colour-switch-order', variants: [
+    { variantId: 'green', variantTitle: 'AIRTAC Green', quantity: 2, context: 'part' },
+    { variantId: 'purple', variantTitle: 'Purple', quantity: 2, context: 'part' },
+  ] }]);
+  const first = f.store.getFdmNextJobReview({ shop, printerId: 'p1' });
+  const green = first.target.variantChoices.find(variant => variant.variantId === 'green');
+  const purple = first.target.variantChoices.find(variant => variant.variantId === 'purple');
+  const sent = sendNext(f, { startAutomatically: true, variantKey: green.key,
+    filamentRouting: [{ filamentIndex: 1, amsId: 0, slotId: 0 }] });
+  const command = f.claim(); f.complete(command); f.reportAuto({ state: 'finished', jobKey: sent.run.jobKey });
+  for (let refresh = 0; refresh < 2; refresh++) {
+    const current = f.store.getFdmNextJobReview({ shop, printerId: 'p1' });
+    const option = current.startNext.filamentOptions.find(option => option.variantKey === purple.key);
+    assert.equal(option.mode, 'single_colour'); assert.equal(option.requiresMapping, true);
+    assert.equal(option.requestedColour, 'Purple'); assert.equal(option.requestedColourHex, '#9030C0');
+    assert.equal(option.requiredFilaments[0].colourHex, '#000000', 'source palette keeps its own Black swatch');
+    assert.equal(option.requiredFilaments[0].fileLabel, 'File filament 1');
+    assert.equal(option.requiredFilaments[0].automaticSlot, undefined, 'one coloured suggestion never becomes a selected slot');
+    assert.deepEqual(option.requiredFilaments[0].suggestedSlot, { amsId: 0, slotId: 2 });
+  }
+  assert.throws(() => sendNext(f, { startAutomatically: true, variantKey: purple.key }), { code: 'FDM_MAPPING_REQUIRED', status: 400 });
+  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM fdm_commands').get().n, 1, 'refresh and omitted routing never start another job');
+  const next = sendNext(f, { startAutomatically: true, variantKey: purple.key,
+    filamentRouting: [{ filamentIndex: 1, amsId: 0, slotId: 2 }] });
+  assert.equal(next.run.recipe.selectedVariant.variantId, 'purple'); assert.equal(next.run.recipe.colourHex, '#9030C0');
+  assert.deepEqual(next.run.recipe.filamentRouting.map(row => [row.filamentIndex, row.slotId, row.colourHex]), [[1, 2, '#9030C0']]);
+  const old = f.dashboard().runs.find(run => run.id === sent.run.id);
+  assert.equal(old.recipe.colourHex, '#00AE42'); assert.equal(old.recipe.filamentRouting[0].slotId, 0,
+    'the old Green job keeps its frozen route instead of leaking it into Purple');
+});
+
+test('a Black request cannot automatically use the only charcoal spool merely because the colour matcher suggests it', t => {
+  const f = automaticFixture(t, { feeds: [{ amsId: 0, slotId: 2, material: 'PLA', colourHex: '#202020', verified: true,
+    observedAt: '2026-12-15T12:00:00.001Z' }] });
+  const option = f.store.getFdmNextJobReview({ shop, printerId: 'p1' }).startNext.filamentOptions[0];
+  assert.equal(option.mode, 'single_colour'); assert.equal(option.requestedColourHex, '#000000');
+  assert.equal(option.requiresMapping, true); assert.equal(option.requiredFilaments[0].automaticSlot, undefined);
+  assert.deepEqual(option.requiredFilaments[0].suggestedSlot, { amsId: 0, slotId: 2 });
+  assert.throws(() => sendNext(f, { startAutomatically: true }), { code: 'FDM_MAPPING_REQUIRED', status: 400 });
+  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM fdm_commands').get().n, 0);
 });
 
 test('an existing single-part H2S recipe fulfils a five-part order across five explicit plate clearances', t => {

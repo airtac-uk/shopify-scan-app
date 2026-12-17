@@ -672,7 +672,7 @@ function fdmCommonFilamentChoices(rows) {
   return rows[0].choices.filter(feed => rows.every(row => row.choices.some(choice => fdmFeedKey(choice) === fdmFeedKey(feed))));
 }
 
-function fdmRenderSpoolTiles({ choices, selectedKey, printerId, field, label }) {
+function fdmRenderSpoolTiles({ choices, selectedKey, suggestedKey, printerId, field, label }) {
   const groups = new Map();
   for (const feed of choices) {
     if (!Number.isSafeInteger(feed.amsId) || feed.amsId < 0 || feed.amsId > 255
@@ -686,10 +686,10 @@ function fdmRenderSpoolTiles({ choices, selectedKey, printerId, field, label }) 
   return `<div class="fdm-spool-groups" role="radiogroup" aria-label="${fdmEscape(label)}">${[...groups].sort((a, b) => a[0] - b[0]).map(([amsId, feeds]) => {
     const groupName = amsId === 255 ? 'External spool' : amsId < 16 ? `AMS ${amsId + 1}` : `AMS ID ${amsId}`;
     return `<div class="fdm-spool-group"><h5>${groupName}</h5><div class="fdm-spool-slots">${feeds.sort((a, b) => a.slotId - b.slotId).map(feed => {
-      const key = fdmFeedKey(feed), selected = key === selectedKey;
+      const key = fdmFeedKey(feed), selected = key === selectedKey, suggested = key === suggestedKey;
       const name = feed.name || feed.colourHex || 'Loaded spool';
-      return `<label class="fdm-spool-tile"${amsId !== 255 && feed.slotId < 4 ? ` style="grid-column:${feed.slotId + 1}"` : ''}><input type="radio" name="fdm-spool-${fdmEscape(printerId)}-${fdmEscape(field)}" value="${fdmEscape(key)}" data-fdm-review-field="${fdmEscape(field)}" data-fdm-review-printer="${fdmEscape(printerId)}" aria-label="${fdmEscape(`${fdmFeedLabel(feed)} · ${name} · ${feed.material || ''}`)}"${selected ? ' checked' : ''}${locked ? ' disabled' : ''} />
-        <span class="fdm-spool-tile__surface">${fdmFilamentSwatch(feed.colourHex)}<span class="fdm-spool-tile__slot">${amsId === 255 ? 'External' : `Slot ${feed.slotId + 1}`}</span><span class="fdm-spool-tile__name">${fdmEscape(name)}</span><small>${fdmEscape(feed.material || '')}</small><span class="fdm-spool-tile__check" aria-hidden="true">✓</span></span>
+      return `<label class="fdm-spool-tile"${suggested ? ' data-suggested="true"' : ''}${amsId !== 255 && feed.slotId < 4 ? ` style="grid-column:${feed.slotId + 1}"` : ''}><input type="radio" name="fdm-spool-${fdmEscape(printerId)}-${fdmEscape(field)}" value="${fdmEscape(key)}" data-fdm-review-field="${fdmEscape(field)}" data-fdm-review-printer="${fdmEscape(printerId)}" aria-label="${fdmEscape(`${fdmFeedLabel(feed)} · ${name} · ${feed.material || ''}${suggested ? ' · Suggested colour match' : ''}`)}"${selected ? ' checked' : ''}${locked ? ' disabled' : ''} />
+        <span class="fdm-spool-tile__surface">${fdmFilamentSwatch(feed.colourHex)}<span class="fdm-spool-tile__slot">${amsId === 255 ? 'External' : `Slot ${feed.slotId + 1}`}</span><span class="fdm-spool-tile__name">${fdmEscape(name)}</span><small>${fdmEscape(feed.material || '')}</small>${suggested ? '<span class="fdm-spool-tile__suggestion">Suggested</span>' : ''}<span class="fdm-spool-tile__check" aria-hidden="true">✓</span></span>
       </label>`;
     }).join('')}</div></div>`;
   }).join('')}</div>`;
@@ -698,25 +698,28 @@ function fdmRenderSpoolTiles({ choices, selectedKey, printerId, field, label }) 
 function fdmRenderAutomaticMapping(plan, printerId) {
   if (!plan.option || plan.option.requiresInspection) return '';
   if (!plan.option.requiresMapping) {
-    const slots = [...new Set(plan.rows.map(row => row.automaticSlot || row.selected).filter(Boolean)
-      .map(slot => slot.slotLabel || `AMS ${Number(slot.amsId) + 1} · Slot ${Number(slot.slotId) + 1}`))];
-    return slots.length ? `<p class="fdm-send-next__filament">Filament: ${slots.map(fdmEscape).join(' · ')} · selected automatically</p>` : '';
+    const slots = [...new Map(plan.rows.map(row => row.selected || row.automaticSlot).filter(Boolean)
+      .map(slot => [fdmFeedKey(slot), slot])).values()];
+    return slots.length ? `<p class="fdm-send-next__filament">Filament: ${slots.map(slot => `<span class="fdm-automatic-spool">${fdmFilamentSwatch(slot.colourHex)}<span><strong>${fdmEscape(slot.colourHex === '#000000' ? 'Black' : slot.name || slot.colourHex || 'Loaded spool')}</strong> · ${fdmEscape(fdmFeedLabel(slot))}</span></span>`).join(' · ')}<small>selected automatically</small></p>` : '';
   }
   const variant = plan.uploaded ? plan.recipe?.selectedVariant : fdmSelectedReviewVariant(plan.review);
-  const orderColour = variant?.variantTitle || plan.option.requestedColour || '';
+  const orderColour = plan.option.requestedColour || variant?.variantTitle || '';
   const common = plan.rows.length > 1 ? fdmCommonFilamentChoices(plan.rows) : [];
   const commonSelected = common.find(feed => plan.rows.every(row => row.selectedKey === fdmFeedKey(feed)));
   return `<section class="fdm-auto-mapping" aria-label="Choose print filaments"><h4>Check the filament slots</h4>
     <p>The file lists colours; the AMS holds your loaded spools. Choose which spool prints each file colour.</p>
     ${plan.option.usageKnown === false ? '<p class="fdm-filament-note">The saved palette could not be narrowed down to the colours used on this plate. Check each listed filament.</p>'
       : plan.option.usageKnown === true && plan.rows.length > 1 ? '<p class="fdm-filament-note">This plate uses multiple file filaments. Match each one to a loaded spool.</p>' : ''}
-    ${orderColour ? `<p class="fdm-filament-order">Ordered colour: <strong>${fdmEscape(orderColour)}</strong></p>` : ''}
+    ${orderColour ? `<p class="fdm-filament-order">Ordered colour: ${fdmFilamentSwatch(plan.option.requestedColourHex)}<strong>${fdmEscape(orderColour)}</strong></p>` : ''}
     ${common.length ? `<details class="fdm-one-spool" data-fdm-one-spool="${fdmEscape(printerId)}"${plan.review?.singleSpoolOpen ? ' open' : ''}><summary>Use one spool for the whole print</summary><p>All file colours will print with the spool you choose here.</p>${fdmRenderSpoolTiles({ choices: common, selectedKey: commonSelected ? fdmFeedKey(commonSelected) : '', printerId, field: 'autoFilamentAll', label: 'One spool for the whole print' })}</details>` : ''}
     ${plan.rows.map(row => {
       const fileColour = row.colourHex || String(row.label || '').match(/#[0-9a-f]{6}\b/i)?.[0];
-      return `<fieldset class="fdm-filament-map"><legend>${fdmFilamentSwatch(fileColour)}<span>${fdmEscape(row.label || `File filament ${row.filamentIndex}`)}${row.material ? `<small>${fdmEscape(row.material)}</small>` : ''}</span></legend>
+      const fileLabel = row.fileLabel || row.label || `File filament ${row.filamentIndex}`;
+      return `<fieldset class="fdm-filament-map"><legend>${fdmFilamentSwatch(fileColour)}<span>${fdmEscape(fileLabel)}${row.material ? `<small>${fdmEscape(row.material)}</small>` : ''}</span></legend>
         <p class="fdm-filament-destination" aria-live="polite"><span aria-hidden="true">→</span>${row.selected ? `${fdmFilamentSwatch(row.selected.colourHex)}<span><strong>${fdmEscape(fdmFeedLabel(row.selected))}</strong><small>${fdmEscape(row.selected.name || row.selected.colourHex || 'Loaded spool')}</small></span>` : '<span>Choose an AMS slot below</span>'}</p>
-        ${fdmRenderSpoolTiles({ choices: row.choices, selectedKey: row.selectedKey, printerId, field: `autoFilamentRoute:${row.filamentIndex}`, label: `${row.label || `File filament ${row.filamentIndex}`}: choose a loaded spool` })}
+        ${fdmRenderSpoolTiles({ choices: row.choices, selectedKey: row.selectedKey,
+          suggestedKey: row.suggestedSlot ? fdmFeedKey(row.suggestedSlot) : '', printerId,
+          field: `autoFilamentRoute:${row.filamentIndex}`, label: `${fileLabel}: choose a loaded spool` })}
       </fieldset>`;
     }).join('')}
   </section>`;

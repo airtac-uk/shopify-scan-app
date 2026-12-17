@@ -394,20 +394,25 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
     const usageKnown = definitions.every(definition => typeof definition.used === 'boolean');
     const single = required.length === 1 && required[0].used === true && usageKnown;
     const feeds = availableFeeds(status, clock()).filter(feed => feed.verified && feed.material === recipe.material);
+    const requestedName = single ? variant?.variantTitle || recipe.colour || '' : '';
+    const requestedHex = requestedName ? null : single ? recipe.colourHex || required[0].colourHex : null;
+    const requested = single ? suggestSlots({ name: requestedName, colourHex: requestedHex }, feeds) : null;
     const requiredFilaments = required.map(definition => {
-      const desiredName = single ? variant?.variantTitle || recipe.colour || '' : '';
-      const desiredHex = desiredName ? null : single ? recipe.colourHex || definition.colourHex : definition.colourHex;
-      const suggestions = suggestSlots({ name: desiredName, colourHex: desiredHex }, feeds).suggestedSlots;
+      const suggestions = (single ? requested : suggestSlots({ colourHex: definition.colourHex }, feeds)).suggestedSlots;
+      const suggestion = suggestions.length === 1 ? suggestions[0] : null;
+      const automatic = single && requested.requestedColourHex === '#000000' && suggestion
+        && feeds.some(feed => feed.amsId === suggestion.amsId && feed.slotId === suggestion.slotId && feed.colourHex === '#000000');
       return { filamentIndex: definition.filamentIndex,
-        material: definition.material, colourHex: definition.colourHex,
+        fileLabel: `File filament ${definition.filamentIndex}`, material: definition.material, colourHex: definition.colourHex,
         label: single ? variant?.variantTitle || recipe.colour || (definition.colourHex === '#000000' ? 'Black' : definition.colourHex) || 'Print filament'
           : `File filament ${definition.filamentIndex}${definition.colourHex ? ` · ${definition.colourHex}` : ''}`,
-        ...(suggestions.length === 1 ? { automaticSlot: suggestions[0] } : {}), choices: feeds.map(feed => ({
+        ...(suggestion ? { suggestedSlot: suggestion } : {}), ...(automatic ? { automaticSlot: suggestion } : {}), choices: feeds.map(feed => ({
           amsId: feed.amsId, slotId: feed.slotId, slotLabel: feed.slotLabel, name: feed.name,
           material: feed.material, colourHex: feed.colourHex })) };
     });
     return { recipeId: recipe.id, ...(variant ? { variantKey: variant.key } : {}),
       mode: single ? 'single_colour' : 'multi_colour', usageKnown, requiresInspection: false,
+      ...(single ? { requestedColour: requested.requestedColour, requestedColourHex: requested.requestedColourHex } : {}),
       requiresMapping: !single || requiredFilaments.some(entry => !entry.automaticSlot), requiredFilaments,
       ...(feeds.length ? {} : { blockReason: 'Load PLA in the required AMS slots and wait for fresh filament information.' }) };
   }

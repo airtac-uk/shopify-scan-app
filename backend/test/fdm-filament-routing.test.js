@@ -15,6 +15,26 @@ test('AMS suggestions use fresh reported colours and never select a slot', () =>
   assert.match(suggestSlots({ name: 'Green' }, feeds).message, /Verify/);
 });
 
+test('requested colour swatches describe the request independently from a suggested physical spool', () => {
+  const feeds = availableFeeds({ filamentFeeds: [feed(0, '#00AE42'), feed(2, '#A03CF7')] }, now);
+  const purple = suggestSlots({ name: 'Purple' }, feeds);
+  assert.equal(purple.requestedColour, 'Purple'); assert.equal(purple.requestedColourHex, '#9030C0');
+  assert.deepEqual(purple.suggestedSlots, [{ amsId: 0, slotId: 2 }]);
+  assert.notEqual(purple.requestedColourHex, feeds[1].colourHex, 'a named colour family is not the exact loaded spool colour');
+  assert.equal(suggestSlots({ colourHex: '#161616FF' }, feeds).requestedColourHex, '#000000');
+  assert.equal(suggestSlots({ colourHex: '#42A1FF' }, feeds).requestedColourHex, '#42A1FF');
+  assert.equal(suggestSlots({ name: 'Unspecified finish' }, feeds).requestedColourHex, null);
+  assert.equal(suggestSlots({ name: 'Black and white' }, feeds).requestedColourHex, null);
+});
+
+test('charcoal may be suggested for Black without being represented as an exact Black match', () => {
+  const feeds = availableFeeds({ filamentFeeds: [feed(2, '#202020')] }, now);
+  const match = suggestSlots({ name: 'Black' }, feeds);
+  assert.equal(match.requestedColourHex, '#000000'); assert.equal(feeds[0].colourHex, '#202020');
+  assert.deepEqual(match.suggestedSlots, [{ amsId: 0, slotId: 2 }]);
+  assert.equal('automaticSlot' in match, false); assert.equal('selectedSlot' in match, false);
+});
+
 test('unknown, stale, future and wrong-material feeds cannot be suggested', () => {
   const feeds = availableFeeds({ filamentFeeds: [feed(0, '#00AE42', { verified: false }),
     feed(1, '#00AE42', { observedAt: new Date(now - 30001).toISOString() }),

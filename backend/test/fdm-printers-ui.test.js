@@ -1758,12 +1758,16 @@ test('automatic recipe changes keep an existing recipe model and plate count', a
 
 test('automatic printing keeps the sole recipe and black feed selected and requests one start without checklists', async () => {
   const f = fixture({ dispatchFlow: 'automatic', reviewReady: false });
-  f.state.preview = automaticPreview(); await f.refresh();
+  f.state.preview = automaticPreview();
+  f.state.preview.startNext.filamentOptions[0].requiredFilaments[0].suggestedSlot = feed();
+  await f.refresh();
   const html = f.element('fdmPrinterCards').innerHTML;
   assert.match(html, /PRINT NEXT/); assert.match(html, /selected automatically/);
   assert.doesNotMatch(html, /Confirm recipe and colour|data-fdm-review-field="(?:mode|bedClear|materialConfirmed|filamentSlotVerified)"/);
   assert.doesNotMatch(html, /class="fdm-auto-mapping"|autoFilamentAll|type="radio"/,
     'an automatic single-filament match adds no picker or question');
+  assert.match(html, /class="fdm-automatic-spool"><span[^>]*--fdm-filament-colour:#000000/);
+  assert.match(html, /<strong>Black<\/strong> · AMS 1 · Slot 1/);
   assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").recipeId'), 'recipe-1');
   assert.ok(f.calls.every(call => call.method === 'GET'));
   let finish;
@@ -1837,6 +1841,74 @@ test('an ambiguous automatic print asks only for its AMS choice and sends the ch
   assert.equal(f.calls.find(call => call.method === 'POST').body.startAutomatically, true);
 });
 
+function colouredAutomaticOption(key, name, hex, slotId) {
+  const suggested = feed({ slotId, name, colourHex: hex });
+  return { recipeId: 'recipe-1', variantKey: key, mode: 'single_colour', usageKnown: true,
+    requestedColour: name, requestedColourHex: hex, requiresMapping: true,
+    requiredFilaments: [{ filamentIndex: 1, label: name, fileLabel: 'File filament 1', colourHex: '#000000', material: 'PLA',
+      suggestedSlot: suggested, choices: [feed(), suggested] }] };
+}
+
+test('a uniquely suggested coloured spool still needs one operator tap before Print Next', async () => {
+  const f = fixture({ dispatchFlow: 'automatic', reviewReady: false });
+  f.state.preview = automaticPreview({ target: { ...preview().target,
+    variantChoices: [{ key: 'purple', variantTitle: 'Purple', remaining: 10 }] },
+  startNext: { filamentOptions: [colouredAutomaticOption('purple', 'Purple', '#800080', 2)] } });
+  await f.refresh();
+  let html = visiblePrinterMarkup(f.element('fdmPrinterCards').innerHTML);
+  assert.match(html, /Suggested colour match|Suggested<\/span>/);
+  assert.match(html, /Ordered colour: .*--fdm-filament-colour:#800080.*<strong>Purple<\/strong>/);
+  const legend = html.match(/<legend>(.*?)<\/legend>/)?.[1];
+  assert.match(legend, /--fdm-filament-colour:#000000/);
+  assert.match(legend, /File filament 1/);
+  assert.doesNotMatch(legend, /Purple/);
+  assert.doesNotMatch(html, /type="radio"[^>]* checked/);
+  assert.equal(f.run('fdmAutomaticControl(fdmPrinterUi.printers[0]).enabled'), false);
+  await f.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
+  await f.refresh();
+  assert.equal(f.run('fdmAutomaticControl(fdmPrinterUi.printers[0]).enabled'), false,
+    'polling never promotes a suggestion into confirmation');
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+  f.run('fdmChangeReview("test-h2s","autoFilamentRoute:1","0:2")');
+  await f.refresh();
+  assert.equal(f.run('fdmAutomaticControl(fdmPrinterUi.printers[0]).enabled'), true);
+  html = visiblePrinterMarkup(f.element('fdmPrinterCards').innerHTML);
+  assert.match(html, /type="radio"[^>]*value="0:2"[^>]* checked/);
+  assert.doesNotMatch(html, /data-fdm-review-field="(?:filamentSlotVerified|materialConfirmed|singleColourPlateConfirmed)"/);
+  assert.ok(f.calls.every(call => call.method === 'GET'), 'the spool tap does not print');
+  await f.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
+  const post = f.calls.find(call => call.method === 'POST');
+  assert.deepEqual(post.body.filamentRouting, [{ filamentIndex: 1, amsId: 0, slotId: 2 }]);
+  assert.equal(post.body.variantKey, 'purple');
+  assert.equal(f.state.prompts.length, 0);
+});
+
+test('changing a variant or receiving a new colour request for the same SKU clears the previous spool choice', async () => {
+  const f = fixture({ dispatchFlow: 'automatic', reviewReady: false });
+  const purple = colouredAutomaticOption('purple', 'Purple', '#800080', 2);
+  const green = colouredAutomaticOption('green', 'AIRTAC Green', '#00AA00', 1);
+  f.state.preview = automaticPreview({ target: { ...preview().target, variantChoices: [
+    { key: 'purple', variantTitle: 'Purple', remaining: 5 }, { key: 'green', variantTitle: 'AIRTAC Green', remaining: 5 },
+  ] }, startNext: { filamentOptions: [purple, green] } });
+  await f.refresh();
+  f.run('fdmChangeReview("test-h2s","variantKey","purple"); fdmChangeReview("test-h2s","autoFilamentRoute:1","0:2")');
+  assert.equal(f.run('fdmAutomaticControl(fdmPrinterUi.printers[0]).enabled'), true);
+  f.run('fdmChangeReview("test-h2s","variantKey","green")');
+  assert.deepEqual(clone(f.run('fdmPrinterUi.reviews.get("test-h2s").automaticRouting')), {});
+  assert.equal(f.run('fdmAutomaticControl(fdmPrinterUi.printers[0]).enabled'), false);
+  await f.refresh();
+  assert.equal(f.run('fdmAutomaticPlan(fdmPrinterUi.printers[0]).rows[0].selectedKey'), '');
+  f.run('fdmChangeReview("test-h2s","autoFilamentRoute:1","0:1")');
+  assert.equal(f.run('fdmAutomaticControl(fdmPrinterUi.printers[0]).enabled'), true);
+  f.state.preview.target = { ...preview().target, variantChoices: [{ key: 'purple', variantTitle: 'Purple', remaining: 5 }] };
+  f.state.preview.startNext.fingerprint = 'next-order-same-sku-purple';
+  await f.refresh();
+  assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").variantKey'), 'purple');
+  assert.deepEqual(clone(f.run('fdmPrinterUi.reviews.get("test-h2s").automaticRouting')), {});
+  assert.equal(f.run('fdmAutomaticControl(fdmPrinterUi.printers[0]).enabled'), false);
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+});
+
 test('multicolour automatic prints display each backend-suggested feed for review without material checkboxes', async () => {
   const purple = feed({ slotId: 2, name: 'Purple', colourHex: '#800080' });
   const f = fixture({ dispatchFlow: 'automatic', reviewReady: false });
@@ -1868,7 +1940,7 @@ test('automatic filament mapping shows native colour tiles grouped by AMS and ex
   assert.match(html, /AMS 1<\/h5>/); assert.match(html, /External spool<\/h5>/);
   assert.match(html, /Slot 1/); assert.match(html, /Slot 4/);
   assert.match(html, /--fdm-filament-colour:#E32636/);
-  assert.match(html, /Ordered colour: <strong>Red<\/strong>/);
+  assert.match(html, /Ordered colour: .*<strong>Red<\/strong>/);
   assert.match(html, /file lists colours; the AMS holds your loaded spools/);
   assert.doesNotMatch(html, /<select[^>]*autoFilamentRoute|value="0:1"|value="0:2"/,
     'only choices supplied by the server become selectable tiles');
