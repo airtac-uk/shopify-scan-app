@@ -42,6 +42,8 @@
           <label>File name from Google Drive<input id="fdmRecipeSourceName" type="text" placeholder="Read automatically from the link" maxlength="240" readonly aria-readonly="true" /></label>
           <p id="fdmRecipeSourceStatus" class="fdm-recipe-wide" role="status" aria-live="polite"></p>
           <label>Parts per plate<input id="fdmRecipeQuantity" type="number" min="1" max="1000" step="1" required /></label>
+          <label class="fdm-recipe-enabled fdm-recipe-wide"><input id="fdmRecipeAllowOverstock" type="checkbox" /> Allow extra full-plate parts to go to overstock</label>
+          <p id="fdmRecipeOverstockHelp" class="print-queue-muted fdm-recipe-wide"></p>
           <label class="fdm-recipe-enabled fdm-recipe-wide"><input id="fdmRecipeRepeatOriented" type="checkbox" /> Arrange copies of this oriented file</label>
           <p class="print-queue-muted fdm-recipe-wide">For arranged copies, the source 3MF must contain one oriented finished unit and one filament on plate 1. Parts per plate sets the number of copies. Already sliced and multicolour files use their saved layout.</p>
           <fieldset class="fdm-recipe-wide"><legend>Printer type</legend><div class="fdm-model-options">
@@ -74,6 +76,6 @@
   </main>
   <script src="/js/auth-guard.js"></script>
   <script src="/js/employee-shell.js"></script>
-  <script src="/js/fdm-printers.js?v=fdm-ams-picker-20261217"></script>
+  <script src="/js/fdm-printers.js?v=fdm-overstock-plates-20261217"></script>
 </body>
 </html>

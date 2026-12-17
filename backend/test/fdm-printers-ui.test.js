@@ -508,6 +508,7 @@ test('recipe setup uses agreed workshop defaults but still requires a printer ty
   assert.equal(f.element('fdmRecipeFilament').value, '@workshop-default');
   assert.equal(f.element('fdmRecipeAdvanced').open, false);
   assert.ok(f.models.every(model => !model.checked));
+  assert.equal(f.element('fdmRecipeAllowOverstock').checked, true, 'new catalogue recipes permit full-plate extras');
   const valid = f.fillRecipe(); await f.run('fdmSaveRecipe()');
   const post = f.calls.find(call => call.method === 'POST');
   assert.equal(post.url, '/api/fdm/recipes');
@@ -515,6 +516,23 @@ test('recipe setup uses agreed workshop defaults but still requires a printer ty
   assert.equal(f.calls.filter(call => call.method === 'POST').length, 1);
   assert.doesNotMatch(f.calls.map(call => call.url).join(' '), /clear-next|\/stage/);
   assert.match(f.element('fdmRecipeStatus').textContent, /Recipe saved.*waits for an operator/);
+});
+
+test('catalogue overstock permission is explicit in recipe setup and preserves saved choices', async () => {
+  const f = fixture();
+  for (const allowOverstock of [false, true]) {
+    f.fillRecipe(recipe({ allowOverstock }));
+    assert.equal(f.element('fdmRecipeAllowOverstock').disabled, false);
+    assert.equal(f.element('fdmRecipeAllowOverstock').checked, allowOverstock);
+    assert.equal(f.run('fdmRecipePayload().allowOverstock'), allowOverstock);
+  }
+  f.element('fdmRecipeAllowOverstock').checked = false;
+  await f.run('fdmSaveRecipe()');
+  assert.equal(f.calls.find(call => call.method === 'POST').body.allowOverstock, false);
+  assert.ok(f.calls.filter(call => call.method === 'POST').every(call => call.url === '/api/fdm/recipes'));
+  const html = fs.readFileSync(path.join(__dirname, '../../frontend/public/fdm_printers.html'), 'utf8');
+  assert.match(html, /id="fdmRecipeAllowOverstock"[^>]*type="checkbox"/);
+  assert.match(html, /Allow extra full-plate parts to go to overstock/);
 });
 
 test('recipe filenames are read-only and a pasted Drive link supplies the name without changing recipe edits', async () => {
@@ -811,6 +829,9 @@ test('custom uploaded recipes are bound to their queue job rather than invented 
   assert.equal(f.element('fdmRecipeSku').value, 'Test uploaded plate');
   assert.equal(f.element('fdmRecipeQueueItemId').value, 45);
   assert.equal(f.element('fdmRecipeTarget').hidden, false);
+  assert.equal(f.element('fdmRecipeAllowOverstock').checked, false);
+  assert.equal(f.element('fdmRecipeAllowOverstock').disabled, true);
+  f.element('fdmRecipeAllowOverstock').checked = true;
   f.element('fdmRecipeQuantity').value = '3'; f.element('fdmRecipeNozzle').value = '.6';
   f.element('fdmRecipeMaterial').value = 'PETG'; f.element('fdmRecipeProcess').value = 'process';
   f.element('fdmRecipeFilament').value = 'filament'; f.models[0].checked = true;
@@ -1400,6 +1421,82 @@ test('smaller recipe plans preserve colour capacity and identify a remainder nee
     assert.match(html, /3 still needed for this variant/);
     assert.match(html, /Plan for this variant: 1 full plate × 2 parts; 1 part remains for a smaller plate/);
     assert.doesNotMatch(html, /13 still needed|Plan for this variant: 2 plates/);
+    assert.ok(f.calls.every(call => call.method === 'GET'));
+  }
+});
+
+test('an allowed four-part catalogue plate covers three needed parts and clearly shows its one overstock part', async () => {
+  const f = fixture({ dispatchFlow: 'automatic', reviewReady: false });
+  f.state.preview = automaticPreview({ recipes: [reviewRecipe({ quantityPerPlate: 4, allowOverstock: true })],
+    target: { ...preview().target, sourceType: 'catalog', remaining: 3 } });
+  await f.refresh();
+  assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").recipeId'), 'recipe-1');
+  assert.equal(f.run('fdmAutomaticControl(fdmPrinterUi.printers[0]).enabled'), true);
+  const html = visiblePrinterMarkup(f.element('fdmPrinterCards').innerHTML);
+  assert.match(html, /3 needed · 4 per plate · 1 extra for overstock/);
+  assert.match(html, /Plate plan: 1 plate × 4 parts; 1 extra for overstock/);
+  assert.equal(f.state.prompts.length, 0);
+  assert.ok(f.calls.every(call => call.method === 'GET'), 'surplus permission never submits a print by itself');
+  await f.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
+  assert.equal(f.calls.filter(call => call.method === 'POST').length, 1);
+  assert.equal(f.calls.find(call => call.method === 'POST').url, '/api/fdm/printers/test-h2s/send-next');
+  assert.equal(f.state.prompts.length, 0, 'the saved permission needs no additional confirmation');
+});
+
+test('overstock plate plans use the selected colour variant and can finish a repeated plate plan', async () => {
+  const f = fixture({ dispatchFlow: 'automatic', reviewReady: false });
+  f.state.preview = automaticPreview({ recipes: [reviewRecipe({ quantityPerPlate: 4, allowOverstock: true })],
+    target: { ...preview().target, sourceType: 'catalog', remaining: 13, variantChoices: [
+      { key: 'green', variantTitle: 'AIRTAC Green', remaining: 3 }, { key: 'black', variantTitle: 'Black', remaining: 10 },
+    ] } });
+  await f.refresh();
+  f.run('fdmChangeReview("test-h2s","variantKey","green")');
+  const html = visiblePrinterMarkup(f.element('fdmPrinterCards').innerHTML);
+  assert.match(html, /3 needed for this variant · 4 per plate · 1 extra for overstock/);
+  assert.match(html, /Plan for this variant: 1 plate × 4 parts; 1 extra for overstock/);
+  assert.doesNotMatch(html, /13 still needed|Plan for this variant: 3/);
+  f.state.preview.target = { ...preview().target, sourceType: 'catalog', remaining: 11 };
+  f.state.preview.startNext.fingerprint = 'new-quantity';
+  await f.refresh();
+  assert.match(f.element('fdmPrinterCards').innerHTML, /Plate plan: 3 plates × 4 parts; 1 extra for overstock/);
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+});
+
+test('equally ready recipes that fit are preferred over a larger overstock plate', async () => {
+  for (const quantity of [2, 3]) {
+    const f = fixture({ dispatchFlow: 'automatic', reviewReady: false });
+    f.state.preview = automaticPreview({ recipes: [
+      reviewRecipe({ id: 'surplus-four', quantityPerPlate: 4, allowOverstock: true, inspection: { ...inspection, hasGcode: true } }),
+      reviewRecipe({ id: 'fitting', quantityPerPlate: quantity, inspection: { ...inspection, hasGcode: true } }),
+    ], target: { ...preview().target, sourceType: 'catalog', remaining: 3 } });
+    await f.refresh();
+    assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").recipeId'), 'fitting');
+    assert.ok(f.calls.every(call => call.method === 'GET'));
+  }
+});
+
+test('unapproved catalogue surplus and custom upload surplus never become automatic defaults', async () => {
+  for (const sourceType of ['catalog', 'custom']) {
+    const f = fixture({ dispatchFlow: 'automatic', reviewReady: false });
+    f.state.preview = automaticPreview({ recipes: [reviewRecipe({ quantityPerPlate: 4, allowOverstock: sourceType === 'custom' })],
+      target: { ...preview().target, sourceType, remaining: 3 } });
+    await f.refresh();
+    assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").recipeId'), '');
+    assert.equal(f.run('fdmAutomaticControl(fdmPrinterUi.printers[0]).enabled'), false);
+    assert.doesNotMatch(visiblePrinterMarkup(f.element('fdmPrinterCards').innerHTML), /extra for overstock/);
+    assert.ok(f.calls.every(call => call.method === 'GET'));
+  }
+});
+
+test('the existing full review honours catalogue overstock permission without adding another confirmation', async () => {
+  for (const allowOverstock of [false, true]) {
+    const f = fixture();
+    f.state.preview = preview({ recipes: [reviewRecipe({ quantityPerPlate: 4, allowOverstock })],
+      target: { ...preview().target, sourceType: 'catalog', remaining: 3 } });
+    await f.refresh(); f.run('fdmRenderPrinters()');
+    assert.equal(f.run('fdmReviewCanSave(fdmPrinterUi.reviews.get("test-h2s"))'), allowOverstock);
+    const html = visiblePrinterMarkup(f.element('fdmPrinterCards').innerHTML);
+    assert.match(html, allowOverstock ? /1 extra for overstock/ : /Choose or prepare a smaller plate/);
     assert.ok(f.calls.every(call => call.method === 'GET'));
   }
 });

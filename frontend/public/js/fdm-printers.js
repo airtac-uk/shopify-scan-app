@@ -566,7 +566,8 @@ function fdmApplySoleReviewChoices(review, { variant = true } = {}) {
   const recipes = (Array.isArray(offered) ? offered : []).filter(recipe => recipe.enabled !== false
     && Array.isArray(recipe.compatibleModels) && recipe.compatibleModels.includes(printer.model)
     && Math.abs(Number(recipe.nozzleMm) - Number(printer.nozzleMm)) < 1e-6 && material(recipe.material) === material(printer.material)
-    && Number.isSafeInteger(Number(recipe.quantityPerPlate)) && Number(recipe.quantityPerPlate) > 0 && Number(recipe.quantityPerPlate) <= capacity);
+    && Number.isSafeInteger(Number(recipe.quantityPerPlate)) && Number(recipe.quantityPerPlate) > 0 && capacity > 0
+    && (Number(recipe.quantityPerPlate) <= capacity || fdmRecipeAllowsOverstock(recipe, review.data.target)));
   if (recipes.some(recipe => String(recipe.id) === String(review.recipeId || ''))) return;
   review.recipeId = '';
   if (!fdmCompactFlow()) {
@@ -576,10 +577,23 @@ function fdmApplySoleReviewChoices(review, { variant = true } = {}) {
   const readiness = recipe => recipe.inspection?.hasGcode === true ? 0
     : recipe.inspection?.hasGcode == null && /\.gcode\.3mf$/i.test(recipe.sourceFileName || '') ? 1 : 2;
   const ranked = recipes.slice().sort((left, right) => readiness(left) - readiness(right)
+    || Number(Number(left.quantityPerPlate) > capacity) - Number(Number(right.quantityPerPlate) > capacity)
     || Number(right.quantityPerPlate) - Number(left.quantityPerPlate));
   const best = ranked[0];
   if (best && ranked.filter(recipe => readiness(recipe) === readiness(best)
     && Number(recipe.quantityPerPlate) === Number(best.quantityPerPlate)).length === 1) review.recipeId = String(best.id);
+}
+
+function fdmRecipeAllowsOverstock(recipe, target) {
+  return recipe?.allowOverstock === true && recipe.queueItemId == null && Boolean(target?.sku)
+    && String(target.sourceType || '').toLowerCase() !== 'custom';
+}
+
+function fdmRecipeQuantitySummary(review, recipe, perPlateLabel = 'per plate') {
+  const target = review?.data?.target, selected = fdmSelectedReviewVariant(review);
+  const needed = Math.min(Number(target?.remaining), selected ? Number(selected.remaining) : Infinity);
+  const extra = fdmRecipeAllowsOverstock(recipe, target) ? Math.max(0, Number(recipe.quantityPerPlate) - needed) : 0;
+  return `${needed}${extra ? ' needed' : ' still needed'}${selected ? ' for this variant' : ''}${recipe ? ` · ${recipe.quantityPerPlate} ${perPlateLabel}` : ''}${extra ? ` · ${extra} extra for overstock` : ''}`;
 }
 
 function fdmRenderRecipeBatchPlan(review, recipe) {
@@ -588,9 +602,11 @@ function fdmRenderRecipeBatchPlan(review, recipe) {
   if (variants.length && !selected) return '';
   const remaining = Math.min(Number(review.data.target.remaining), selected ? Number(selected.remaining) : Infinity);
   const perPlate = Number(recipe.quantityPerPlate);
-  if (!Number.isSafeInteger(remaining) || !Number.isSafeInteger(perPlate) || perPlate < 1 || remaining < perPlate) return '';
-  const fullPlates = Math.floor(remaining / perPlate), remainder = remaining % perPlate;
-  const text = `${selected ? 'Plan for this variant' : 'Plate plan'}: ${fullPlates}${remainder ? ' full' : ''} ${fullPlates === 1 ? 'plate' : 'plates'} × ${perPlate} ${perPlate === 1 ? 'part' : 'parts'}${remainder ? `; ${remainder} ${remainder === 1 ? 'part remains' : 'parts remain'} for a smaller plate` : ''}.${fdmAutomaticStart() ? '' : ' Clear the bed between plates.'}`;
+  const overstock = fdmRecipeAllowsOverstock(recipe, review.data.target);
+  if (!Number.isSafeInteger(remaining) || remaining < 1 || !Number.isSafeInteger(perPlate) || perPlate < 1 || remaining < perPlate && !overstock) return '';
+  const fullPlates = overstock ? Math.ceil(remaining / perPlate) : Math.floor(remaining / perPlate);
+  const remainder = overstock ? 0 : remaining % perPlate, extra = overstock ? fullPlates * perPlate - remaining : 0;
+  const text = `${selected ? 'Plan for this variant' : 'Plate plan'}: ${fullPlates}${remainder ? ' full' : ''} ${fullPlates === 1 ? 'plate' : 'plates'} × ${perPlate} ${perPlate === 1 ? 'part' : 'parts'}${extra ? `; ${extra} extra for overstock` : remainder ? `; ${remainder} ${remainder === 1 ? 'part remains' : 'parts remain'} for a smaller plate` : ''}.${fdmAutomaticStart() ? '' : ' Clear the bed between plates.'}`;
   return `<p class="print-queue-muted" data-fdm-batch-plan>${fdmEscape(text)}</p>`;
 }
 
@@ -726,7 +742,7 @@ function fdmRenderAutomaticNext(printer, partial) {
       : plan.uploaded ? `<div class="fdm-send-next__ready" role="status"><strong>Uploaded job ready to start</strong><p>Clear the bed and press START THIS JOB below. You do not need to find the file on the printer.</p></div>`
         : error ? `<p class="fdm-printer-request" data-type="error" role="status">${fdmEscape(error)}</p>` : ''}
     ${title ? `<h3>${plan.uploaded ? 'Uploaded job' : 'Next job'}: ${fdmEscape(title)}${selectedVariant ? ` · ${fdmEscape(selectedVariant.variantTitle || selectedVariant.sourceSku || 'Selected variant')}` : ''}</h3>` : plan.meta ? '<p>No next queued print is available.</p>' : '<p>Loading the next print…</p>'}
-    ${!plan.uploaded && target ? `<p>${fdmEscape(selectedVariant ? Math.min(Number(target.remaining), Number(selectedVariant.remaining)) : target.remaining)} still needed${selectedVariant ? ' for this variant' : ''}${plan.recipe ? ` · ${fdmEscape(plan.recipe.quantityPerPlate)} per plate` : ''}</p>${(target.requestSources || []).length ? `<p class="fdm-send-next__source">${target.requestSources.map(source => `${fdmEscape(source.orderNumber || source.orderId || 'Order')} · ${source.type === 'awaiting' ? 'Awaiting parts' : 'Unpicked order'}`).join(' · ')}</p>` : ''}` : ''}
+    ${!plan.uploaded && target ? `<p>${fdmEscape(fdmRecipeQuantitySummary(plan.review, plan.recipe))}</p>${(target.requestSources || []).length ? `<p class="fdm-send-next__source">${target.requestSources.map(source => `${fdmEscape(source.orderNumber || source.orderId || 'Order')} · ${source.type === 'awaiting' ? 'Awaiting parts' : 'Unpicked order'}`).join(' · ')}</p>` : ''}` : ''}
     ${!plan.uploaded && variants.filter(entry => Number(entry.remaining) > 0).length > 1 ? `<label>Ordered variant<select data-fdm-review-field="variantKey" data-fdm-review-printer="${fdmEscape(id)}"><option value="">Choose a variant…</option>${variants.map(entry => `<option value="${fdmEscape(entry.key)}" ${entry.key === plan.review.variantKey ? 'selected' : ''} ${Number(entry.remaining) < 1 ? 'disabled' : ''}>${fdmEscape(entry.variantTitle || entry.sourceSku || 'Variant')} · ${fdmEscape(entry.remaining)} remaining</option>`).join('')}</select></label>` : ''}
     ${!plan.uploaded && recipes.length > 1 ? `<label>Recipe<select data-fdm-review-field="recipeId" data-fdm-review-printer="${fdmEscape(id)}"><option value="">Choose a recipe…</option>${recipes.map(entry => `<option value="${fdmEscape(entry.id)}" ${String(entry.id) === String(plan.review?.recipeId) ? 'selected' : ''}>${fdmEscape(entry.title || entry.sku)} · ${fdmEscape(entry.quantityPerPlate)} per plate</option>`).join('')}</select></label>` : ''}
     ${fdmRenderRecipeDiagnostics(plan.recipe)}
@@ -844,7 +860,7 @@ function fdmRenderSendNext(printer, partial = '') {
   return `<section class="fdm-send-next" aria-label="Next file request">
     ${waiting ? `<div class="fdm-send-next__ready" role="status" aria-live="polite"><strong>File uploaded</strong><p>${fdmEscape(openFileInstruction)}</p>${fileName ? `<p class="fdm-send-next__filename">${fdmEscape(fileName)}</p>` : ''}<p>Sending a file does not open a print prompt automatically.</p></div>`
       : errorMessage ? `<p class="fdm-printer-request" data-type="error" role="status">${fdmEscape(errorMessage)}</p>` : ''}
-    ${target ? `<h3>Next job: ${fdmEscape(target.sku || target.title || 'Uploaded part')}${variant ? ` · ${fdmEscape(variant.variantTitle || variant.sourceSku || 'Selected variant')}` : ''}</h3><p>${fdmEscape(variant ? Math.min(Number(target.remaining), Number(variant.remaining)) : target.remaining)} still needed${variant ? ' for this variant' : ''}${recipe ? ` · ${fdmEscape(recipe.quantityPerPlate)} in this file` : ''}</p>${sources.length ? `<p class="fdm-send-next__source">${sources.map(source => `${fdmEscape(source.orderNumber || source.orderId || 'Order')} · ${source.type === 'awaiting' ? 'Awaiting parts' : 'Unpicked order'}`).join(' · ')}</p>` : ''}` : data ? `<p>No next queued request is available.${['finished', 'failed'].includes(run?.state) ? ' Record the finished plate below.' : ''}</p>` : '<p>Loading the next queue request…</p>'}
+    ${target ? `<h3>Next job: ${fdmEscape(target.sku || target.title || 'Uploaded part')}${variant ? ` · ${fdmEscape(variant.variantTitle || variant.sourceSku || 'Selected variant')}` : ''}</h3><p>${fdmEscape(fdmRecipeQuantitySummary(review, recipe, 'in this file'))}</p>${sources.length ? `<p class="fdm-send-next__source">${sources.map(source => `${fdmEscape(source.orderNumber || source.orderId || 'Order')} · ${source.type === 'awaiting' ? 'Awaiting parts' : 'Unpicked order'}`).join(' · ')}</p>` : ''}` : data ? `<p>No next queued request is available.${['finished', 'failed'].includes(run?.state) ? ' Record the finished plate below.' : ''}</p>` : '<p>Loading the next queue request…</p>'}
     ${variants.filter(entry => Number(entry.remaining) > 0).length > 1 ? `<label>Ordered variant<select data-fdm-review-field="variantKey" data-fdm-review-printer="${fdmEscape(id)}"><option value="">Choose a variant…</option>${variants.map(entry => `<option value="${fdmEscape(entry.key)}" ${entry.key === review.variantKey ? 'selected' : ''} ${Number(entry.remaining) < 1 ? 'disabled' : ''}>${fdmEscape(entry.variantTitle || entry.sourceSku || 'Variant')} · ${fdmEscape(entry.remaining)} remaining</option>`).join('')}</select></label>` : ''}
     ${recipes.length > 1 ? `<label>Recipe<select data-fdm-review-field="recipeId" data-fdm-review-printer="${fdmEscape(id)}"><option value="">Choose a recipe…</option>${recipes.map(entry => `<option value="${fdmEscape(entry.id)}" ${String(entry.id) === String(review.recipeId) ? 'selected' : ''}>${fdmEscape(entry.title || entry.sku)} · ${fdmEscape(entry.quantityPerPlate)} per file</option>`).join('')}</select></label>` : ''}
     ${fdmRenderRecipeDiagnostics(recipe)}
@@ -963,8 +979,10 @@ function fdmReviewCanSave(review) {
     && recipe.extruderMapping.every((extruder, index) => [0, 1].includes(extruder)
       && (inspection.filamentDefinitions[index].extruder == null || inspection.filamentDefinitions[index].extruder === extruder));
   return Boolean(target && recipe && Number.isSafeInteger(Number(recipe.quantityPerPlate)) && Number(recipe.quantityPerPlate) > 0
-    && Number(recipe.quantityPerPlate) <= Number(target.remaining) && review.materialConfirmed === true
-    && !target.variantBlockReason && (!variantRequired || variant && Number(recipe.quantityPerPlate) <= Number(variant.remaining))
+    && Number(target.remaining) > 0 && (Number(recipe.quantityPerPlate) <= Number(target.remaining)
+      || fdmRecipeAllowsOverstock(recipe, target)) && review.materialConfirmed === true
+    && !target.variantBlockReason && (!variantRequired || variant && Number(variant.remaining) > 0
+      && (Number(recipe.quantityPerPlate) <= Number(variant.remaining) || fdmRecipeAllowsOverstock(recipe, target)))
     && inspection && /^PLA(?:[ _-]+BASIC)?$/i.test(String(recipe.material || '')) && explicitDualRouting
     && review.filamentSlotVerified === true
     && (review.mode === 'multi_colour' ? fdmFilamentRoutingReady(review) : review.mode === 'single_colour'
@@ -999,7 +1017,9 @@ function fdmRenderNextReview(printer) {
     ${variants.length ? `<label>1. Choose the ordered variant<select data-fdm-review-field="variantKey" data-fdm-review-printer="${fdmEscape(id)}" ${locked || target.variantBlockReason ? 'disabled' : ''}><option value="">Choose an ordered variant…</option>${variants.map(entry => `<option value="${fdmEscape(entry.key)}" ${entry.key === review.variantKey ? 'selected' : ''} ${Number(entry.remaining) < 1 ? 'disabled' : ''}>${fdmEscape(entry.orderNumber || entry.orderId || '')} · ${fdmEscape(entry.variantTitle || entry.sourceSku || 'Order variant')} · ${fdmEscape(entry.remaining)} still needed</option>`).join('')}</select></label>${variant ? `<p class="fdm-next-review__recipe" ${fdmDebugAttributes()}>${fdmEscape(variant.variantTitle || variant.sourceSku || 'Selected variant')}: ${fdmEscape(variant.required)} ordered · ${fdmEscape(variant.good)} printed · ${fdmEscape(variant.reserved)} reserved · ${fdmEscape(variant.remaining)} still needed${variant.context === 'parent' && (variant.sourceSku || variant.sourceTitle) ? ` · From ${fdmEscape(variant.sourceSku || variant.sourceTitle)}` : ''}</p>` : ''}` : ''}
     <label>${variants.length ? '2' : '1'}. Choose the recipe<select data-fdm-review-field="recipeId" data-fdm-review-printer="${fdmEscape(id)}" ${locked ? 'disabled' : ''}><option value="">Choose a recipe…</option>${recipes.map(entry => `<option value="${fdmEscape(entry.id)}" ${String(entry.id) === String(review.recipeId) ? 'selected' : ''}>${fdmEscape(entry.title || entry.sku || 'Recipe')} · ${fdmEscape(entry.quantityPerPlate)} per plate · ${fdmEscape(entry.material)}</option>`).join('')}</select></label>
     ${!recipes.length ? '<p>A prepared file and recipe are needed before this request can print.</p>' : ''}<button type="button" class="fdm-next-review__setup" data-fdm-review-recipe="${fdmEscape(id)}" ${saving ? 'disabled' : ''}>${recipes.length ? 'Create or adjust recipe' : 'Set up recipe for this part'}</button>
-    ${recipe ? `<p class="fdm-next-review__recipe" ${fdmDebugAttributes()}>${fdmEscape(fdmRecipeFileName(recipe))} · Plate ${fdmEscape(recipe.inspection?.preparedFile?.plateIndex ?? recipe.plateIndex)} · ${fdmEscape(recipe.quantityPerPlate)} parts · ${fdmEscape(recipe.nozzleMm)} mm · ${fdmEscape(recipe.material)}</p>${Number(recipe.quantityPerPlate) > Number(target.remaining) ? '<p class="fdm-next-review__warning">This plate contains more parts than this request needs. Choose or prepare a smaller plate.</p>' : variant && Number(recipe.quantityPerPlate) > Number(variant.remaining) ? '<p class="fdm-next-review__warning">This plate contains more parts than the selected variant still needs. Choose or prepare a smaller plate.</p>' : ''}` : ''}
+    ${recipe ? `<p class="fdm-next-review__recipe" ${fdmDebugAttributes()}>${fdmEscape(fdmRecipeFileName(recipe))} · Plate ${fdmEscape(recipe.inspection?.preparedFile?.plateIndex ?? recipe.plateIndex)} · ${fdmEscape(recipe.quantityPerPlate)} parts · ${fdmEscape(recipe.nozzleMm)} mm · ${fdmEscape(recipe.material)}</p>${fdmRecipeAllowsOverstock(recipe, target) && Number(recipe.quantityPerPlate) > Math.min(Number(target.remaining), variant ? Number(variant.remaining) : Infinity)
+      ? `<p class="print-queue-muted">${fdmEscape(fdmRecipeQuantitySummary(review, recipe))}</p>`
+      : Number(recipe.quantityPerPlate) > Number(target.remaining) ? '<p class="fdm-next-review__warning">This plate contains more parts than this request needs. Choose or prepare a smaller plate.</p>' : variant && Number(recipe.quantityPerPlate) > Number(variant.remaining) ? '<p class="fdm-next-review__warning">This plate contains more parts than the selected variant still needs. Choose or prepare a smaller plate.</p>' : ''}` : ''}
     ${recipe ? `<p class="print-queue-muted" ${fdmDebugAttributes()}>${fdmEscape(fdmRecipeFileStatus(recipe))}</p><button type="button" data-fdm-review-inspect="${fdmEscape(id)}" ${locked || fdmPrinterUi.reviewInspections.has(id) ? 'disabled' : ''}>${fdmPrinterUi.reviewInspections.has(id) ? 'Checking for a sliced file…' : inspection ? 'Recheck file and filaments' : 'Find sliced file &amp; read filaments'}</button>${inspection ? `<p>${fdmEscape(inspection.filamentCount)} file filaments found. Choose how this plate should print.</p>` : '<p class="fdm-next-review__warning">Read the prepared file’s filament assignments before confirming a print.</p>'}` : ''}
     <label>Print mode<select data-fdm-review-field="mode" data-fdm-review-printer="${fdmEscape(id)}" ${locked || !inspection ? 'disabled' : ''}><option value="">Choose how to print this file…</option><option value="single_colour" ${review.mode === 'single_colour' ? 'selected' : ''} ${printer.model === 'H2D' ? 'disabled' : ''}>Entire plate in one colour${printer.model === 'H2D' ? ' · Use full file routing on H2D' : ''}</option><option value="multi_colour" ${review.mode === 'multi_colour' ? 'selected' : ''}>Keep file filaments and map each AMS slot</option></select></label>
     ${fdmReviewColourMatch(review)?.message ? `<p class="fdm-next-review__suggestion">${fdmEscape(fdmReviewColourMatch(review).message)}</p>` : ''}
@@ -1559,6 +1579,15 @@ function fdmOpenRecipe(recipe = {}, item = null, reviewPrinterId = null) {
   fdmElement('fdmRecipeSku').required = true;
   if (fdmElement('fdmRecipeSkuLabel')) fdmElement('fdmRecipeSkuLabel').textContent = queueItemId ? 'Uploaded file job' : 'Part SKU';
   fdmElement('fdmRecipeEnabled').checked = values.enabled !== false;
+  const overstockAllowed = !queueItemId && Boolean(sku);
+  if (fdmElement('fdmRecipeAllowOverstock')) {
+    fdmElement('fdmRecipeAllowOverstock').disabled = !overstockAllowed;
+    fdmElement('fdmRecipeAllowOverstock').checked = overstockAllowed
+      && (typeof values.allowOverstock === 'boolean' ? values.allowOverstock : !recipe.id);
+  }
+  if (fdmElement('fdmRecipeOverstockHelp')) fdmElement('fdmRecipeOverstockHelp').textContent = overstockAllowed
+    ? 'A full plate may exceed the remaining order quantity. Extra good parts are recorded as overstock.'
+    : 'Uploaded jobs print only their requested quantity; surplus printing is unavailable.';
   if (fdmElement('fdmRecipeRepeatOriented')) fdmElement('fdmRecipeRepeatOriented').checked = values.layoutMode === 'repeat_oriented';
   const selectedModels = Array.isArray(values.compatibleModels) ? values.compatibleModels : [];
   for (const option of document.querySelectorAll('[name="fdmRecipeModel"]')) option.checked = selectedModels.length === 1 && selectedModels[0] === option.value;
@@ -1640,7 +1669,8 @@ function fdmRecipePayload() {
     title: values.title, sourceFileUrl: source.toString(), sourceFileName: values.sourceFileName,
     quantityPerPlate, compatibleModels, nozzleMm, material: values.material,
     processProfile: values.processProfile, filamentProfile: values.filamentProfile,
-    plateIndex, enabled: fdmElement('fdmRecipeEnabled').checked, allowOverstock: false,
+    plateIndex, enabled: fdmElement('fdmRecipeEnabled').checked,
+    allowOverstock: !identity.queueItemId && Boolean(identity.sku) && fdmElement('fdmRecipeAllowOverstock')?.checked === true,
     layoutMode,
     ...fdmRoutingPayload(compatibleModels) };
 }

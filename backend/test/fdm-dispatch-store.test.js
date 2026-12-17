@@ -76,6 +76,154 @@ function beforeStartFailureFixture(t) {
   return { ...f, old, oldCommand, nextCard, sent, command, failureRequest };
 }
 
+function surplusVariantFixture(t) {
+  const f = automaticFixture(t, { quantity: 6, recipeOptions: { quantityPerPlate: 4, allowOverstock: true } });
+  f.setSources(f.id, [{ orderId: 'surplus-order', variants: [
+    { variantId: 'black', variantTitle: 'Black', quantity: 3, context: 'part' },
+    { variantId: 'red', variantTitle: 'Red', quantity: 3, context: 'part' },
+  ] }]);
+  const preview = f.store.getFdmNextJobReview({ shop, printerId: 'p1' });
+  const black = preview.target.variantChoices.find(variant => variant.variantId === 'black');
+  const sent = sendNext(f, { startAutomatically: true, recipeId: 'recipe-a', variantKey: black.key });
+  const command = f.claim();
+  const failureRequest = extra => ({ shop, printerId: 'p1', runId: sent.run.id,
+    expectedCycle: f.getPrinter().cycleId, idempotencyKey: 'surplus-failure', userId: 'Operator',
+    action: 'requeue', goodQuantity: 0, bedClear: true, ...extra });
+  return { ...f, sent, command, black, failureRequest };
+}
+
+test('an approved four-part plate reserves only three units of the selected variant and puts its extra into separate stock once', t => {
+  const f = surplusVariantFixture(t);
+  assert.equal(f.sent.run.recipe.quantityPerPlate, 4); assert.equal(f.sent.run.recipe.approvedSurplusQuantity, 1);
+  assert.equal(f.sent.run.recipe.selectedVariant.variantId, 'black');
+  assert.deepEqual(f.sent.run.allocations.map(part => [part.queueItemId, part.componentKey, part.quantity]), [[f.id, 'root', 3]]);
+  let variants = f.store.getFdmNextJobReview({ shop, printerId: 'p1' }).target.variantChoices;
+  assert.equal(variants.find(part => part.variantId === 'black').reserved, 3);
+  assert.equal(variants.find(part => part.variantId === 'red').reserved, 0);
+  assert.equal(variants.find(part => part.variantId === 'red').remaining, 3);
+  f.complete(f.command); f.reportAuto({ state: 'finished', jobKey: f.sent.run.jobKey });
+  const cleared = f.clear({ clearOnly: true, bedClear: true });
+  const run = f.dashboard().runs.find(run => run.id === f.sent.run.id), stock = f.row(run.surplusQueueItemId);
+  assert.equal(run.goodQuantity, 4); assert.equal(run.surplusQuantity, 1);
+  assert.equal(run.allocations[0].goodQuantity, 3); assert.equal(f.progress(f.id).good, 3);
+  assert.equal(stock.quantity, 1); assert.equal(stock.sku, 'A'); assert.equal(stock.stageKey, 'complete');
+  assert.match(stock.title, /Black/i); assert.match(stock.notes, /Black/i); assert.match(stock.notes, /#000000/i);
+  assert.match(stock.notes, new RegExp(f.sent.run.id));
+  assert.equal(f.progress(stock.id).good, 1); assert.equal(f.progress(stock.id).remaining, 0); assert.equal(f.progress(stock.id).complete, true);
+  variants = f.store.getFdmNextJobReview({ shop, printerId: 'p1' }).target.variantChoices;
+  assert.equal(variants.find(part => part.variantId === 'black').good, 3);
+  assert.equal(variants.find(part => part.variantId === 'red').good, 0);
+  f.clear({ clearOnly: true, bedClear: true, expectedCycle: cleared.cycleId });
+  f.mark(f.command, 'running');
+  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM print_queue_items').get().n, 2, 'replayed clearance and late telemetry cannot create duplicate stock');
+  const newRequest = f.card('A', 3); f.setSources(newRequest, [{ orderId: 'another-order', variants: [
+    { variantId: 'black', variantTitle: 'Black', quantity: 3, context: 'part' },
+  ] }]);
+  assert.equal(f.progress(newRequest).good, 0); assert.equal(f.progress(newRequest).remaining, 3,
+    'the completed overstock card never credits a future order automatically');
+});
+
+test('legacy reviewed printing keeps physical plate size separate from its capped selected-variant allocation', t => {
+  const f = fixture(t); f.printer(); f.recipe('recipe-a', { quantityPerPlate: 4, allowOverstock: true });
+  const id = f.card('A', 6);
+  f.setSources(id, [{ orderId: 'legacy-surplus-order', variants: [
+    { variantId: 'black', variantTitle: 'Black', quantity: 3, context: 'part' },
+    { variantId: 'red', variantTitle: 'Red', quantity: 3, context: 'part' },
+  ] }]);
+  f.report('idle');
+  const black = f.store.getFdmNextJobReview({ shop, printerId: 'p1' }).target.variantChoices.find(variant => variant.variantId === 'black');
+  const reviewed = f.review({ variantKey: black.key });
+  assert.equal(reviewed.quantity, 4); assert.equal(reviewed.allocationQuantity, 3);
+  const queued = f.clear({ reviewId: reviewed.id, bedClear: true });
+  assert.equal(queued.run.recipe.quantityPerPlate, 4); assert.equal(queued.run.recipe.approvedSurplusQuantity, 1);
+  assert.equal(queued.run.recipe.selectedVariant.key, black.key); assert.equal(queued.run.allocations[0].quantity, 3);
+  const variants = f.store.getFdmNextJobReview({ shop, printerId: 'p1' }).target.variantChoices;
+  assert.equal(variants.find(variant => variant.variantId === 'black').reserved, 3);
+  assert.equal(variants.find(variant => variant.variantId === 'red').reserved, 0);
+});
+
+test('repeated smaller plates allocate their full targets until the final approved plate needs only one extra stock part', t => {
+  const f = automaticFixture(t, { quantity: 5, recipeOptions: { quantityPerPlate: 2, allowOverstock: true } });
+  const planned = [];
+  for (const quantity of [2, 2, 1]) {
+    const sent = sendNext(f, { startAutomatically: true }), command = f.claim(); planned.push(sent.run);
+    assert.equal(sent.run.recipe.quantityPerPlate, 2); assert.equal(sent.run.allocations[0].quantity, quantity);
+    assert.equal(sent.run.recipe.approvedSurplusQuantity || 0, 2 - quantity);
+    f.complete(command); f.reportAuto({ state: 'finished', jobKey: sent.run.jobKey });
+  }
+  f.clear({ clearOnly: true, bedClear: true });
+  assert.equal(f.progress(f.id).good, 5); assert.equal(f.progress(f.id).reserved, 0);
+  const stocks = f.db.prepare('SELECT * FROM print_queue_items WHERE id != ?').all(f.id);
+  assert.equal(stocks.length, 1); assert.equal(stocks[0].quantity, 1); assert.equal(stocks[0].stageKey, 'complete');
+  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM fdm_commands').get().n, 3);
+  assert.deepEqual(f.dashboard().runs.filter(run => planned.some(part => part.id === run.id)).map(run => run.surplusQuantity).sort(), [0, 0, 1]);
+});
+
+test('zero-output failure requeues only the selected three variant units and a retry preserves the already approved surplus once', t => {
+  for (const action of ['requeue', 'retry']) {
+    const f = surplusVariantFixture(t); f.mark(f.command, 'failed'); f.reportAuto();
+    const request = f.failureRequest({ action }), result = f.store.reportFdmRunFailure(request);
+    assert.equal(result.failedRun.goodQuantity, 0); assert.equal(result.failedRun.surplusQuantity, 0);
+    assert.equal(f.progress(f.id).good, 0); assert.equal(f.db.prepare('SELECT COUNT(*) n FROM print_queue_items').get().n, 1);
+    if (action === 'requeue') {
+      assert.equal(result.run, null); assert.equal(result.command, null);
+      assert.equal(f.progress(f.id).reserved, 0); assert.equal(f.progress(f.id).remaining, 6);
+      assert.equal(f.db.prepare('SELECT COUNT(*) n FROM fdm_commands').get().n, 1);
+    } else {
+      assert.equal(result.run.recipe.quantityPerPlate, 4); assert.equal(result.run.recipe.approvedSurplusQuantity, 1);
+      assert.equal(result.run.recipe.selectedVariant.key, f.black.key); assert.equal(result.run.allocations[0].quantity, 3);
+      assert.deepEqual(result.run.recipe.filamentRouting, f.sent.run.recipe.filamentRouting);
+      assert.equal(f.progress(f.id).reserved, 3);
+      assert.equal(f.store.reportFdmRunFailure(request).run.id, result.run.id);
+      assert.equal(f.db.prepare('SELECT COUNT(*) n FROM fdm_commands').get().n, 2);
+      const next = f.claim(); f.complete(next); f.reportAuto({ state: 'finished', jobKey: result.run.jobKey });
+      f.clear({ clearOnly: true, bedClear: true });
+      assert.equal(f.progress(f.id).good, 3);
+      const stock = f.db.prepare('SELECT * FROM print_queue_items WHERE id != ?').get(f.id);
+      assert.equal(stock.quantity, 1); assert.match(stock.title, /Black/i);
+    }
+    const variants = f.store.getFdmNextJobReview({ shop, printerId: 'p1' }).target.variantChoices;
+    assert.equal(variants.find(part => part.variantId === 'red').good, 0);
+    assert.equal(variants.find(part => part.variantId === 'red').reserved, 0);
+  }
+});
+
+test('partial retry requires fresh approval when its stock quantity exceeds the original surplus allowance', t => {
+  const f = surplusVariantFixture(t); f.complete(f.command); f.reportAuto({ state: 'finished', jobKey: f.sent.run.jobKey });
+  const request = f.failureRequest({ action: 'retry', goodQuantity: 1 });
+  assert.throws(() => f.store.reportFdmRunFailure(request), { code: 'FDM_RETRY_SURPLUS_REQUIRED' });
+  assert.equal(f.progress(f.id).good, 0); assert.equal(f.progress(f.id).reserved, 3, 'rejected approval rolls back credits and reservation changes');
+  const result = f.store.reportFdmRunFailure({ ...request, allowSurplus: true });
+  assert.equal(result.failedRun.goodQuantity, 1); assert.equal(result.failedRun.surplusQuantity, 0);
+  assert.equal(result.run.recipe.quantityPerPlate, 4); assert.equal(result.run.allocations[0].quantity, 2);
+  assert.equal(result.run.recipe.approvedSurplusQuantity, 2); assert.equal(result.run.recipe.selectedVariant.key, f.black.key);
+  const next = f.claim(); f.complete(next); f.reportAuto({ state: 'finished', jobKey: result.run.jobKey });
+  f.clear({ clearOnly: true, bedClear: true });
+  assert.equal(f.progress(f.id).good, 3);
+  const stock = f.db.prepare('SELECT * FROM print_queue_items WHERE id != ?').get(f.id);
+  assert.equal(stock.quantity, 2); assert.equal(f.progress(stock.id).good, 2);
+  const variants = f.store.getFdmNextJobReview({ shop, printerId: 'p1' }).target.variantChoices;
+  assert.equal(variants.find(part => part.variantId === 'red').good, 0);
+});
+
+test('oversized compact plates remain unavailable without catalogue permission and never overprint custom uploads', t => {
+  const f = automaticFixture(t, { quantity: 3, recipeOptions: { quantityPerPlate: 4, allowOverstock: false } });
+  let preview = f.store.getFdmNextJobReview({ shop, printerId: 'p1' });
+  assert.equal(preview.startNext.recipes.length, 0); assert.equal(preview.sendNext.recipes.length, 0);
+  assert.throws(() => sendNext(f, { startAutomatically: true }));
+  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM fdm_commands').get().n, 0);
+  const custom = f.card(null, 3, { sourceType: 'custom', title: 'Prototype' });
+  assert.throws(() => f.recipe('custom-recipe', { sku: null, queueItemId: custom, quantityPerPlate: 4, allowOverstock: true }), { code: 'FDM_INVALID', status: 400 });
+  f.recipe('custom-recipe', { sku: null, queueItemId: custom, quantityPerPlate: 4, allowOverstock: false });
+  const stored = f.db.prepare('SELECT recipeJson FROM fdm_recipes WHERE shop=? AND id=?').get(shop, 'custom-recipe');
+  f.db.prepare('UPDATE fdm_recipes SET recipeJson=? WHERE shop=? AND id=?')
+    .run(JSON.stringify({ ...JSON.parse(stored.recipeJson), allowOverstock: true }), shop, 'custom-recipe');
+  preview = f.store.getFdmNextJobReview({ shop, printerId: 'p1' });
+  assert.equal(preview.target.queueItemId, custom); assert.equal(preview.startNext.recipes.length, 0);
+  assert.throws(() => sendNext(f, { startAutomatically: true, recipeId: 'custom-recipe' }));
+  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM fdm_commands').get().n, 0);
+});
+
 test('a proven pre-start failure can return its two unprinted parts without recounting the previous finished plate', t => {
   const f = beforeStartFailureFixture(t);
   const oldBefore = f.db.prepare('SELECT * FROM fdm_runs WHERE shop=? AND id=?').get(shop, f.old.run.id);

@@ -302,10 +302,12 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
     const manual = db.prepare('SELECT componentKey,quantity,completedBy,completedAt FROM fdm_manual_rework_completions WHERE shop=? AND queueItemId=?')
       .all(shop, row.id);
     const manualByKey = new Map(manual.map(entry => [entry.componentKey, entry]));
+    const stockGood = db.prepare("SELECT COALESCE(SUM(surplusQuantity),0) AS good FROM fdm_runs WHERE shop=? AND surplusQueueItemId=? AND state='cleared'")
+      .get(shop, row.id).good;
     const components = cardTargets(row).map(target => {
       const total = byKey.get(target.componentKey), manualCompletion = manualByKey.get(target.componentKey);
       const manualGood = Number(manualCompletion?.quantity) || 0;
-      const good = (Number(total?.good) || 0) + manualGood, reserved = Number(total?.reserved) || 0;
+      const good = (Number(total?.good) || 0) + manualGood + (target.componentKey === 'root' ? stockGood : 0), reserved = Number(total?.reserved) || 0;
       return { ...target, required: target.quantity, good, reserved, manualGood,
         ...(manualCompletion ? { manualReworkCompletedBy: manualCompletion.completedBy, manualReworkCompletedAt: manualCompletion.completedAt } : {}),
         remaining: Math.max(0, target.quantity - good - reserved),
@@ -350,6 +352,12 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
     if (!recipe.enabled || !recipe.processProfile || !recipe.filamentProfile || target.isRework || target.remaining <= 0) return false;
     return recipe.queueItemId != null ? Number(recipe.queueItemId) === target.queueItemId && target.componentKey === 'root'
       : target.sourceType !== 'custom' && Boolean(target.sku) && recipe.sku === target.sku;
+  }
+  function plateAllocationQuantity(recipe, target, variant = null) {
+    const capacity = Math.min(target.remaining, variant ? variant.remaining : Infinity);
+    if (!whole(capacity) || capacity < 1) return 0;
+    const overstockAllowed = recipe.allowOverstock === true && recipe.queueItemId == null && target.sourceType !== 'custom';
+    return recipe.quantityPerPlate <= capacity || overstockAllowed ? Math.min(recipe.quantityPerPlate, capacity) : 0;
   }
   function compatible(recipe, printer) {
     const observed = decode(printer.statusJson);
@@ -650,8 +658,9 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
       target: targetInfo && { ...targetInfo, colourProgress: undefined, variantChoices: undefined, variantBlockReason: undefined },
       recipes: recipes.map(recipe => [recipe.id, recipe.revision, recipe.inspection?.id || null]) })).digest('hex');
     const currentRun = activeRun(shop, printer.id);
-    const sendRecipes = recipes.filter(recipe => /\.3mf$/i.test(recipe.sourceFileName) && recipe.quantityPerPlate <= targetInfo.remaining
-      && (!targetInfo.variantChoices.length || targetInfo.variantChoices.some(variant => variant.remaining >= recipe.quantityPerPlate)));
+    const sendRecipes = recipes.filter(recipe => /\.3mf$/i.test(recipe.sourceFileName)
+      && (targetInfo.variantChoices.length ? targetInfo.variantChoices.some(variant => plateAllocationQuantity(recipe, targetInfo, variant) > 0)
+        : plateAllocationQuantity(recipe, targetInfo) > 0));
     const sendFingerprint = crypto.createHash('sha256').update(encode({ printerId: printer.id, cycleId: printer.cycleId,
       target: targetInfo && { ...targetInfo, colourProgress: undefined, variantChoices: undefined, variantBlockReason: undefined },
       recipes: sendRecipes.map(recipe => [recipe.id, recipe.revision]) })).digest('hex');
@@ -665,7 +674,7 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
     const startReason = automaticStartBlock(printer) || (!targetInfo && !clearable ? 'No FDM request is waiting.' : targetInfo?.variantBlockReason)
       || (targetInfo && !sendRecipes.length ? 'Set up a prepared 3MF recipe with a plate quantity that fits this request.' : null);
     const startOptions = sendRecipes.flatMap(recipe => sendVariants.length
-      ? sendVariants.filter(variant => variant.remaining >= recipe.quantityPerPlate).map(variant => startFilamentOptions(recipe, variant, status))
+      ? sendVariants.filter(variant => plateAllocationQuantity(recipe, targetInfo, variant) > 0).map(variant => startFilamentOptions(recipe, variant, status))
       : [startFilamentOptions(recipe, null, status)]);
     let startUploaded = null;
     if (currentRun?.state === 'awaiting_start' && currentRun.uploadedFileName) {
@@ -698,7 +707,7 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
       : options.recipes.length === 1 ? options.recipes[0] : null;
     if (!recipe) throw error(options.recipes.length ? 'Choose the prepared recipe to send.'
       : 'Set up a fitting prepared 3MF recipe for this request.', 'FDM_SEND_RECIPE');
-    const variants = options.variantChoices.filter(variant => variant.remaining >= recipe.quantityPerPlate);
+    const variants = options.variantChoices.filter(variant => plateAllocationQuantity(recipe, target, variant) > 0);
     const variant = selection.variantKey ? variants.find(entry => entry.key === selection.variantKey) : variants.length === 1 ? variants[0] : null;
     if (target.variantChoices.length && !variant) throw error('Choose the ordered variant whose file should be sent.', 'FDM_SEND_VARIANT');
     if (!recipe.inspection?.sourceSha256) throw Object.assign(error('Read this recipe’s source file before sending it.', 'FDM_INSPECTION_REQUIRED'), {
@@ -713,7 +722,7 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
     return { recipe: selection.startAutomatically ? withStartRouting({ ...recipe, ...selected }, variant,
       decode(printer.statusJson), selection.filamentRouting, printer.model) : selected,
       allocations: [{ queueItemId: target.queueItemId, componentKey: target.componentKey,
-      sku: target.sku, quantity: recipe.quantityPerPlate }] };
+      sku: target.sku, quantity: plateAllocationQuantity(recipe, target, variant) }] };
   }
   function reviewedCandidate(shop, printer, reviewId, cycle) {
     const row = db.prepare('SELECT * FROM fdm_next_job_reviews WHERE shop=? AND id=? AND printerId=? AND cycleId=?')
@@ -727,14 +736,19 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
     }
     const recipe = current.recipes.find(entry => entry.id === review.recipe.id && entry.revision === review.recipe.revision);
     if (!recipe || !compatible(review.recipe, printer)) throw error('The selected recipe, loaded material or colour changed. Review the job again.', 'FDM_REVIEW_STALE');
-    if (review.quantity > current.target.remaining) throw error('The remaining quantity changed. Review the job again.', 'FDM_REVIEW_STALE');
+    const allocationQuantity = review.allocationQuantity ?? review.quantity;
+    const variant = review.recipe.selectedVariant
+      ? current.target.variantChoices.find(entry => entry.key === review.recipe.selectedVariant.key) : null;
+    if (allocationQuantity !== plateAllocationQuantity(recipe, current.target, variant)) {
+      throw error('The remaining quantity changed. Review the job again.', 'FDM_REVIEW_STALE');
+    }
     if (current.target.variantBlockReason) throw error(current.target.variantBlockReason, 'FDM_REVIEW_VARIANT');
     if (review.recipe.selectedVariant) {
       const variant = current.target.variantChoices.find(entry => entry.key === review.recipe.selectedVariant.key);
-      if (!variant || review.quantity > variant.remaining) throw error('The selected variant quantity changed. Review the job again.', 'FDM_REVIEW_VARIANT');
+      if (!variant || allocationQuantity > variant.remaining) throw error('The selected variant quantity changed. Review the job again.', 'FDM_REVIEW_VARIANT');
     }
     return { reviewId: row.id, recipe: review.recipe, allocations: [{ queueItemId: review.queueItemId,
-      componentKey: review.componentKey, sku: current.target.sku, quantity: review.quantity }] };
+      componentKey: review.componentKey, sku: current.target.sku, quantity: allocationQuantity }] };
   }
   function finishCardProgress(shop, queueItemIds, timestamp) {
     for (const id of new Set(queueItemIds)) {
@@ -749,11 +763,15 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
   function surplusCard(shop, run, count, timestamp, userId) {
     if (!count) return null;
     const recipe = decode(run.recipeJson);
+    const variant = text(recipe.selectedVariant?.variantTitle, 500);
+    const colour = text(recipe.colour, 200), hex = recipe.colourHex;
+    const title = [recipe.title || recipe.sku, variant || colour].filter(Boolean).join(' · ');
+    const notes = [`Overstock produced by FDM run ${run.id}`, ...(variant ? [`Variant: ${variant}`] : []),
+      ...(colour || hex ? [`Printed colour: ${[colour, hex].filter(Boolean).join(' ')}`] : [])].join('\n');
     const result = db.prepare(`INSERT INTO print_queue_items
       (shop,queueKey,sourceType,sku,rootSku,title,typeRaw,quantity,stageKey,childItemsJson,notes,createdBy,createdAt,updatedAt,completedAt,isRework)
       VALUES (?,'fdm','catalog',?,?,?,'FDM',?,'complete','[]',?,?,?,?,?,0)`)
-      .run(shop, recipe.sku, recipe.sku, recipe.title || recipe.sku, count,
-        `Overstock produced by FDM run ${run.id}`, userId || null, timestamp, timestamp, timestamp);
+      .run(shop, recipe.sku, recipe.sku, title, count, notes, userId || null, timestamp, timestamp, timestamp);
     return Number(result.lastInsertRowid);
   }
   function clearRunOutput(shop, run, count, timestamp, userId) {
@@ -834,7 +852,9 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
       if (!remaining) break;
     }
     if (!proposed.length) throw error('None of the failed print’s parts are still required. Return its outcome to the queue without starting a retry.', 'FDM_RETRY_NOT_REQUIRED');
-    if (remaining > 0 && !allowSurplus) throw error('Retrying this file prints its full plate quantity. Confirm that extra parts may become overstock, or return the shortage to the queue for a smaller recipe.', 'FDM_RETRY_SURPLUS_REQUIRED');
+    const approvedSurplus = whole(original.approvedSurplusQuantity) ? original.approvedSurplusQuantity
+      : original.allowOverstock === true ? Math.max(0, original.quantityPerPlate - oldAllocations.reduce((sum, entry) => sum + entry.quantity, 0)) : 0;
+    if (remaining > approvedSurplus && !allowSurplus) throw error('Retrying this file prints its full plate quantity. Confirm that extra parts may become overstock, or return the shortage to the queue for a smaller recipe.', 'FDM_RETRY_SURPLUS_REQUIRED');
     const ready = automaticStartBlock(printer);
     if (ready) throw error(ready, 'FDM_PRINTER_UNAVAILABLE');
     let routing;
@@ -846,7 +866,7 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
     const recipe = withStartRouting({ ...candidate, ...(sourceSnapshot ? { reviewedRequest: sourceSnapshot } : {}),
       ...(selectedVariant ? { selectedVariant } : {}), ...(original.colour ? { colour: original.colour } : {}),
       ...(original.colourHex ? { colourHex: original.colourHex } : {}), retryOfRunId: oldRun.id,
-      ...(remaining > 0 ? { allowOverstock: true, retrySurplusApproved: true } : {}) }, selectedVariant, status, routing, printer.model);
+      ...(remaining > 0 ? { allowOverstock: true, retrySurplusApproved: true, approvedSurplusQuantity: remaining } : {}) }, selectedVariant, status, routing, printer.model);
     if (!compatible(recipe, printer)) throw error('The printer, nozzle or loaded material no longer matches this recipe.', 'FDM_PRINTER_UNAVAILABLE');
     return { recipe, allocations: proposed };
   }
@@ -1134,14 +1154,17 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
           || target.componentKey !== componentKey) throw error('The next job changed. Refresh its recipe and colour choices.', 'FDM_REVIEW_STALE');
         const recipe = preview.recipes.find(entry => entry.id === recipeId);
         if (!recipe) throw error('Choose a compatible prepared recipe for this part.', 'FDM_INVALID', 400);
-        if (count !== recipe.quantityPerPlate || count > target.remaining) {
+        if (count !== recipe.quantityPerPlate) {
           throw error('The prepared plate quantity must fit this request. Save a matching recipe before printing.', 'FDM_REVIEW_QUANTITY', 400);
         }
         if (target.variantBlockReason) throw error(target.variantBlockReason, 'FDM_REVIEW_VARIANT', 400);
         const variant = target.variantChoices.find(entry => entry.key === variantKey);
-        if (target.variantChoices.length && (!variant || count > variant.remaining)) {
+        if (target.variantChoices.length && !variant) {
           throw error('Choose the ordered variant and a plate that fits its remaining quantity.', 'FDM_REVIEW_VARIANT', 400);
         }
+        const allocationQuantity = plateAllocationQuantity(recipe, target, variant);
+        if (!allocationQuantity) throw error('The prepared plate quantity must fit this request unless extra parts are allowed for overstock.',
+          variant ? 'FDM_REVIEW_VARIANT' : 'FDM_REVIEW_QUANTITY', 400);
         const choice = mode === 'multi_colour' ? { name: 'Multiple colours' } : preview.colours.find(entry => entry.hex === hex);
         if (!choice || mode !== 'multi_colour' && choice.name.toLowerCase() !== label.toLowerCase()) {
           throw error('Choose a colour reported by the verified loaded filament feed, then refresh if it changed.', 'FDM_REVIEW_COLOUR', 400);
@@ -1196,7 +1219,7 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
           throw error('The selected recipe feed does not report this loaded colour.', 'FDM_REVIEW_COLOUR', 400);
         }
         const review = { id: reviewId, printerId: id, cycleId: cycle, fingerprint: preview.fingerprint,
-          queueItemId: itemId, componentKey, quantity: count, colour: choice.name, colourHex: hex,
+          queueItemId: itemId, componentKey, quantity: count, allocationQuantity, colour: choice.name, colourHex: hex,
           recipe: selectedRecipe, reviewedBy: text(userId), materialConfirmed: true, createdAt: at };
         db.prepare('INSERT INTO fdm_next_job_reviews(shop,id,printerId,cycleId,reviewJson,createdAt) VALUES(?,?,?,?,?,?)')
           .run(tenant, reviewId, id, cycle, encode(review), at);
@@ -1452,8 +1475,10 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
         let run = null, command = null;
         if (proposed) {
           const runId = createId(), commandId = createId();
+          const surplus = proposed.recipe.quantityPerPlate - proposed.allocations.reduce((sum, allocation) => sum + allocation.quantity, 0);
+          const runRecipe = { ...proposed.recipe, ...(surplus > 0 ? { approvedSurplusQuantity: surplus } : {}) };
           db.prepare(`INSERT INTO fdm_runs (shop,id,printerId,recipeId,recipeJson,state,jobKey,clearanceJobKey,createdBy,createdAt)
-            VALUES (?,?,?,?,?,'queued',?,?,?,?)`).run(tenant, runId, id, proposed.recipe.id, encode(proposed.recipe), runId,
+            VALUES (?,?,?,?,?,'queued',?,?,?,?)`).run(tenant, runId, id, proposed.recipe.id, encode(runRecipe), runId,
               decode(printer.statusJson).jobKey || null, text(userId) || null, timestamp);
           for (const allocation of proposed.allocations) db.prepare(`INSERT INTO fdm_run_allocations
             (shop,runId,queueItemId,componentKey,sku,quantity) VALUES (?,?,?,?,?,?)`)
