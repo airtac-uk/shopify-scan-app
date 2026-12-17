@@ -867,11 +867,35 @@ test('multi-colour review preserves every declared file filament and requires an
   assert.doesNotMatch(f.calls.map(call => call.url).join(' '), /clear-next/);
 });
 
+test('matching sliced Drive files show their actual name before review without sending a printer command', async () => {
+  const f = fixture({ reviewReady: false });
+  const preparedName = 'TEST-PART-X1C-x5<&>.gcode.3mf';
+  const matched = reviewRecipe({ sourceFileName: 'oriented-master.3mf', layoutMode: 'repeat_oriented', inspection: {
+    ...clone(inspection), hasGcode: true, preparedFile: { sourceFileUrl: 'https://drive.google.com/file/d/matched-file/view',
+      sourceFileName: preparedName, quantityPerPlate: 5, plateIndex: 2 },
+  } });
+  f.state.data.recipes = [matched]; f.state.preview.recipes = [matched];
+  await f.refresh(); await f.run('fdmLoadNextReview("test-h2s")');
+  f.run('fdmChangeReview("test-h2s","recipeId","recipe-1")');
+  for (const html of [f.element('fdmRecipeList').innerHTML, f.element('fdmPrinterCards').innerHTML]) {
+    assert.match(html, /TEST-PART-X1C-x5&lt;&amp;&gt;\.gcode\.3mf/);
+    assert.match(html, /existing sliced file found in Google Drive/);
+    assert.match(html, /No slicing needed/);
+    assert.doesNotMatch(html, /oriented-master\.3mf|x5<&>/);
+  }
+  assert.match(f.element('fdmPrinterCards').innerHTML, /Plate 2/);
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+  const direct = reviewRecipe({ sourceFileName: 'saved.gcode.3mf', inspection: { ...clone(inspection), hasGcode: true } });
+  f.state.data.recipes = [direct]; await f.refresh();
+  assert.match(f.element('fdmRecipeList').innerHTML, /Already sliced\. No slicing needed/);
+  assert.doesNotMatch(f.element('fdmRecipeList').innerHTML, /found in Google Drive/);
+});
+
 test('reading prepared file filaments is explicit, coalesces taps and reloads the review without a print command', async () => {
   const f = fixture({ reviewReady: false }); f.state.preview.recipes = [reviewRecipe({ inspection: null })];
   await f.refresh(); await f.run('fdmLoadNextReview("test-h2s")');
   f.run('fdmChangeReview("test-h2s","recipeId","recipe-1")');
-  assert.match(f.element('fdmPrinterCards').innerHTML, /Read file filaments/);
+  assert.match(f.element('fdmPrinterCards').innerHTML, /Find sliced file &amp; read filaments/);
   let complete;
   f.state.postHandler = (_call, response) => new Promise(resolve => { complete = () => {
     f.state.preview.recipes[0].inspection = clone(inspection); resolve(response({ success: true, inspection }));
@@ -1178,7 +1202,8 @@ test('automatic printing keeps the sole recipe and black feed selected and reque
   assert.ok(f.calls.every(call => call.method === 'GET'));
   let finish;
   f.state.postHandler = (_call, response) => new Promise(resolve => { finish = () => resolve(response({ success: true,
-    requestId: 'auto-print', printer: printer({ activeRun: { id: 'new-print', state: 'queued', recipe: recipe({ dispatchMode: 'lan_start' }) } }) })); });
+    requestId: 'auto-print', printer: printer({ activeRun: { id: 'new-print', state: 'queued',
+      recipe: recipe({ dispatchMode: 'lan_start', sourceFileName: 'resolved-TEST-PART-x5.gcode.3mf' }) } }) })); });
   const pending = f.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
   await f.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
   assert.match(f.element('fdmPrinterCards').innerHTML, /fdm-send-progress__spinner/);
@@ -1188,6 +1213,8 @@ test('automatic printing keeps the sole recipe and black feed selected and reque
     expectedFingerprint: 'start-fingerprint', recipeId: 'recipe-1', startAutomatically: true });
   finish(); await pending;
   assert.match(f.element('fdmPrinterCards').innerHTML, /Waiting for workshop Mac/);
+  assert.match(f.element('fdmPrinterCards').innerHTML, /resolved-TEST-PART-x5\.gcode\.3mf/);
+  assert.equal(f.run('fdmPrinterUi.receipts.values().next().value.fileName'), 'resolved-TEST-PART-x5.gcode.3mf');
 });
 
 test('an ambiguous automatic print asks only for its AMS choice and sends the chosen physical feed', async () => {

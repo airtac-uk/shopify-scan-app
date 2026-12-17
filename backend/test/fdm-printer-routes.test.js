@@ -18,7 +18,7 @@ const recipe = extra => ({ id: 'recipe-a', sku: 'TEST-A', title: 'Test prepared 
   quantityPerPlate: 2, compatibleModels: ['X1C'], nozzleMm: .4, material: 'PLA Basic',
   processProfile: 'fixture-process', filamentProfile: 'fixture-filament', plateIndex: 1, enabled: true, ...extra });
 
-function fixture(t, { lookahead = null, refreshQueue, inspectRecipe, validateRecipeTarget } = {}) {
+function fixture(t, { lookahead = null, refreshQueue, inspectRecipe, validateRecipeTarget, findPreparedFiles } = {}) {
   const db = new Database(':memory:'); t.after(() => db.close());
   db.exec(`CREATE TABLE print_queue_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,shop TEXT,queueKey TEXT DEFAULT 'fdm',sourceType TEXT DEFAULT 'catalog',
@@ -29,7 +29,7 @@ function fixture(t, { lookahead = null, refreshQueue, inspectRecipe, validateRec
   let sequence = 0, clock = Date.parse('2026-12-15T12:00:00Z');
   const store = createFdmDispatchStore(db, { now: () => new Date(clock), createId: () => `fixture-${++sequence}` });
   const opened = [], authChecks = [], state = { openError: null, authError: null };
-  const router = createFdmPrinterRouter({ store, lookahead, refreshQueue, inspectRecipe, validateRecipeTarget,
+  const router = createFdmPrinterRouter({ store, lookahead, refreshQueue, inspectRecipe, validateRecipeTarget, findPreparedFiles,
     resolveAuth(req, res, options) {
       authChecks.push({ method: req.method, requireUser: options.requireUser });
       if (state.authError) throw state.authError;
@@ -348,6 +348,63 @@ test('Send Next auto-inspects its sole prepared file, queues upload only and rep
   assert.equal(f.store.getFdmProgress({ shop, id }).good, 0);
 });
 
+test('sending an oriented recipe rechecks Drive and freezes the matching sliced file before allocating work', async t => {
+  const preparedFile = { sourceFileUrl: 'https://drive.google.com/file/d/matched-prepared-file-123/view',
+    sourceFileName: 'TEST-A-X1C-x2.gcode.3mf', quantityPerPlate: 2, plateIndex: 1 };
+  const searches = [], inspections = [];
+  const findPreparedFiles = async input => { searches.push(input); return [preparedFile]; };
+  const f = fixture(t, { findPreparedFiles, inspectRecipe: async input => {
+    inspections.push(input);
+    assert.equal(input.findPreparedFiles, findPreparedFiles);
+    const [matched] = await input.findPreparedFiles({ sku: input.recipe.sku,
+      model: input.recipe.compatibleModels[0], quantityPerPlate: input.recipe.quantityPerPlate });
+    return { ...inspectedFile(), sourceSha256: 'b'.repeat(64), hasGcode: true, preparedFile: matched };
+  } });
+  const bridge = f.bridge(); f.printer(); f.card();
+  const configured = f.store.saveFdmRecipe({ shop, ...recipe({ layoutMode: 'repeat_oriented' }) });
+  f.store.saveFdmRecipeInspection({ shop, recipeId: configured.id, recipeRevision: configured.revision,
+    sourceFileUrl: configured.sourceFileUrl, plateIndex: configured.plateIndex, hasGcode: false, ...inspectedFile() });
+  f.report('printer-a', 'idle', { uploadEnabled: true, dispatchEnabled: false });
+  const preview = f.store.getFdmNextJobReview({ shop, printerId: 'printer-a' });
+  const result = await f.call('POST', '/api/fdm/printers/:id/send-next', { params: { id: 'printer-a' }, body: {
+    expectedCycle: preview.cycleId, expectedFingerprint: preview.sendNext.fingerprint, idempotencyKey: 'prefer-ready-source',
+    preparedFile: { sourceFileUrl: 'https://drive.google.com/file/d/forged-file-123/view' } } });
+  assert.equal(result.status, 200);
+  assert.equal(inspections.length, 1, 'an earlier unsliced inspection cannot hide a newly available sliced file');
+  assert.deepEqual(searches, [{ sku: 'TEST-A', model: 'X1C', quantityPerPlate: 2 }]);
+  assert.equal(result.data.run.recipe.sourceFileUrl, preparedFile.sourceFileUrl);
+  assert.equal(result.data.run.recipe.sourceFileName, preparedFile.sourceFileName);
+  assert.equal(result.data.run.recipe.sourceSha256, 'b'.repeat(64));
+  assert.equal(result.data.run.recipe.layoutMode, 'saved_plate');
+  assert.equal(result.data.run.recipe.quantityPerPlate, 2);
+  assert.equal(f.store.getFdmDashboard({ shop }).recipes[0].sourceFileUrl, configured.sourceFileUrl,
+    'the oriented master remains the recipe fallback');
+  const command = f.store.claimFdmCommand({ shop, bridgeId: bridge.bridge.id, workerId: 'prepared-worker' });
+  const download = await f.call('GET', '/api/fdm/bridge/commands/:id/file', { params: { id: command.id },
+    headers: { authorization: `Bearer ${bridge.token}` }, query: { workerId: 'prepared-worker' } });
+  assert.equal(download.status, 200);
+  assert.deepEqual(f.opened, [{ fileId: 'matched-prepared-file-123' }], 'the bridge downloads the inspected sliced file');
+});
+
+test('a failed prepared-file search stops sending before allocation instead of silently slicing the master', async t => {
+  const findPreparedFiles = async () => { throw Object.assign(new Error('Search unavailable'),
+    { status: 503, code: 'FDM_PREPARED_SEARCH_FAILED' }); };
+  const f = fixture(t, { findPreparedFiles, inspectRecipe: async input => {
+    await input.findPreparedFiles({ sku: input.recipe.sku });
+    throw new Error('No fallback may run after a failed search');
+  } });
+  f.bridge(); f.printer(); f.card(); f.store.saveFdmRecipe({ shop, ...recipe() });
+  f.report('printer-a', 'idle', { uploadEnabled: true, dispatchEnabled: false });
+  const preview = f.store.getFdmNextJobReview({ shop, printerId: 'printer-a' });
+  const result = await f.call('POST', '/api/fdm/printers/:id/send-next', { params: { id: 'printer-a' }, body: {
+    expectedCycle: preview.cycleId, expectedFingerprint: preview.sendNext.fingerprint, idempotencyKey: 'search-failed' } });
+  assert.equal(result.status, 503); assert.equal(result.data.code, 'FDM_PREPARED_SEARCH_FAILED');
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM fdm_runs').get().n, 0);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM fdm_commands').get().n, 0);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM fdm_run_allocations').get().n, 0);
+  assert.equal(f.opened.length, 0);
+});
+
 test('changed queue snapshots during automatic file inspection reject sending without creating a command or crediting output', async t => {
   let f;
   f = fixture(t, { inspectRecipe: async () => {
@@ -366,7 +423,8 @@ test('changed queue snapshots during automatic file inspection reject sending wi
 });
 
 test('recipe inspection requires a same-origin employee and binds trusted recipe/file metadata to the authenticated shop', async t => {
-  const calls = [], f = fixture(t, { inspectRecipe: async input => { calls.push(input); return inspectedFile(); } });
+  const calls = [], findPreparedFiles = async () => [];
+  const f = fixture(t, { findPreparedFiles, inspectRecipe: async input => { calls.push(input); return inspectedFile(); } });
   f.store.saveFdmRecipe({ shop, ...recipe() }); f.store.saveFdmRecipe({ shop: otherShop, ...recipe({ id: 'foreign' }) });
   f.card();
   const route = '/api/fdm/recipes/:id/inspect', params = { id: 'recipe-a' };
@@ -379,7 +437,8 @@ test('recipe inspection requires a same-origin employee and binds trusted recipe
   const result = await f.call('POST', route, { params, body: { shop: otherShop, recipeId: 'foreign', fileId: 'forged', timeoutMs: 9999999 } });
   assert.equal(result.status, 200); assert.equal(calls.length, 1);
   assert.equal(calls[0].fileId, fileId); assert.equal(calls[0].recipe.id, 'recipe-a'); assert.equal(typeof calls[0].openFile, 'function');
-  assert.deepEqual(Object.keys(calls[0]).sort(), ['fileId', 'openFile', 'recipe']);
+  assert.equal(calls[0].findPreparedFiles, findPreparedFiles);
+  assert.deepEqual(Object.keys(calls[0]).sort(), ['fileId', 'findPreparedFiles', 'openFile', 'recipe']);
   assert.equal(result.data.inspection.sourceSha256, 'a'.repeat(64));
   assert.equal(result.data.inspection.filamentDefinitions[0].colourHex, '#000000');
   assert.equal(f.db.prepare('SELECT shop FROM fdm_recipe_inspections').get().shop, shop);
@@ -581,12 +640,13 @@ test('the production recipe validator accepts only FDM catalogue or same-shop qu
     } },
     fetchPickListSheet: async () => { sheetReads++; if (sheetError) throw sheetError; return { skuMap }; },
     createFdmPrinterRouter: options => { mounted = options; return {}; },
-    router: { use() {} }, resolveAuthenticatedRequest() {}, openFdmDriveFile() {}, fdmLookaheadService: {},
+    router: { use() {} }, resolveAuthenticatedRequest() {}, openFdmDriveFile() {}, findFdmSlicedCandidates() {}, fdmLookaheadService: {},
   });
   vm.runInContext(source.slice(source.indexOf('function collectPrintQueueSkus('), source.indexOf('function collectPrintQueueCardSkus(')), context);
   const start = source.indexOf('router.use(createFdmPrinterRouter({');
   vm.runInContext(source.slice(start, source.indexOf('router.use(createPreformTaskRouter(', start)), context);
   const validate = target => mounted.validateRecipeTarget({ shop, ...target });
+  assert.equal(mounted.findPreparedFiles, context.findFdmSlicedCandidates, 'the production router receives the Drive lookup');
   assert.equal(typeof mounted.validateRecipeTarget, 'function');
   assert.equal(await validate({ sku: ' catalogue-fdm ' }), true, 'catalogue-only parts do not need a queued job');
   assert.equal(await validate({ sku: 'CATALOGUE-SLS' }), false);

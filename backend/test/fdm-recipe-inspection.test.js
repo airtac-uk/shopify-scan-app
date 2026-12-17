@@ -45,6 +45,7 @@ function fixture(t, { sliced = false, singleFilament = false } = {}) {
 test('actual oriented 3MF inspection returns exact SHA and all declared filament colours without running a slicer', async t => {
   const f = fixture(t), result = await f.inspect();
   assert.equal(result.sourceSha256, crypto.createHash('sha256').update(f.bytes).digest('hex'));
+  assert.equal(result.hasGcode, false);
   assert.equal(result.filamentCount, 2);
   assert.deepEqual(result.filamentDefinitions, [
     { filamentIndex: 1, material: 'PLA', colourHex: '#000000', used: null },
@@ -55,6 +56,7 @@ test('actual oriented 3MF inspection returns exact SHA and all declared filament
 
 test('sliced 3MF inspection retains used IDs and file extruder evidence, and respects the selected plate', async t => {
   const f = fixture(t, { sliced: true }), result = await f.inspect();
+  assert.equal(result.hasGcode, true, 'archive contents identify G-code even without a .gcode.3mf filename');
   assert.deepEqual(result.filamentDefinitions, [
     { filamentIndex: 1, material: 'PLA', colourHex: '#000000', used: true, extruder: 0 },
     { filamentIndex: 2, material: 'PLA', colourHex: '#FF0000', used: false, extruder: 1 },
@@ -74,6 +76,75 @@ test('arranged-copy source requirements are checked during inspection before ope
   await assert.rejects(colours.inspect({ recipe: { ...colours.recipe, layoutMode: 'repeat_oriented' } }),
     { code: 'FDM_LAYOUT_FILAMENT_UNSUPPORTED', status: 422 });
   colours.clean();
+});
+
+function lookupRecipe(f, values = {}) {
+  return { ...f.recipe, sku: 'SIDEWINDER-GLK', compatibleModels: ['X1C'], quantityPerPlate: 1,
+    nozzleMm: .4, material: 'PLA', layoutMode: 'repeat_oriented', ...values };
+}
+function preparedCandidate(id = 'ready-sliced-fixture') {
+  return { id, name: 'SIDEWINDER-GLKx1.gcode.3mf', quantityPerPlate: 1,
+    sourceFileUrl: `https://drive.google.com/file/d/${id}/view` };
+}
+
+test('Drive discovery prefers matching sliced bytes before opening the oriented fallback', async t => {
+  const f = fixture(t, { singleFilament: true }), ready = fixture(t, { sliced: true }), opened = [];
+  const result = await f.inspect({ recipe: lookupRecipe(f), findPreparedFiles: async request => {
+    assert.equal(request.sku, 'SIDEWINDER-GLK'); assert.equal(request.model, 'X1C');
+    assert.equal(request.quantityPerPlate, 1); assert.equal(request.signal.aborted, false);
+    return [preparedCandidate()];
+  }, openFile: async ({ fileId }) => { opened.push(fileId); return { size: ready.bytes.length, body: Readable.from([ready.bytes]) }; } });
+  assert.deepEqual(opened, ['ready-sliced-fixture']);
+  assert.equal(result.hasGcode, true);
+  assert.equal(result.sourceSha256, crypto.createHash('sha256').update(ready.bytes).digest('hex'));
+  assert.deepEqual(result.preparedFile, { sourceFileUrl: preparedCandidate().sourceFileUrl,
+    sourceFileName: preparedCandidate().name, quantityPerPlate: 1, plateIndex: 1 });
+  f.clean(); ready.clean();
+});
+
+test('an empty complete Drive search retains the oriented source for slicing', async t => {
+  const f = fixture(t, { singleFilament: true });
+  const result = await f.inspect({ recipe: lookupRecipe(f), findPreparedFiles: async () => [] });
+  assert.equal(result.hasGcode, false); assert.equal(result.preparedFile, undefined);
+  assert.equal(result.sourceSha256, crypto.createHash('sha256').update(f.bytes).digest('hex')); f.clean();
+});
+
+test('wrong printer contents and unsliced candidate contents cannot replace the oriented source', async t => {
+  for (const wrongPrinter of [true, false]) {
+    const f = fixture(t, { singleFilament: true }), candidate = fixture(t, { sliced: wrongPrinter }), opened = [];
+    const result = await f.inspect({ recipe: lookupRecipe(f, wrongPrinter ? { compatibleModels: ['H2S'] } : {}),
+      findPreparedFiles: async () => [preparedCandidate()], openFile: async ({ fileId }) => {
+        opened.push(fileId); const bytes = fileId === 'ready-sliced-fixture' ? candidate.bytes : f.bytes;
+        return { size: bytes.length, body: Readable.from([bytes]) };
+      } });
+    assert.deepEqual(opened, ['ready-sliced-fixture', 'synthetic-drive-id']);
+    assert.equal(result.hasGcode, false); assert.equal(result.preparedFile, undefined); f.clean(); candidate.clean();
+  }
+});
+
+test('failed or ambiguous Drive discovery cannot silently fall back to slicing', async t => {
+  const f = fixture(t, { singleFilament: true }), ready = fixture(t, { sliced: true }); let opened = 0;
+  await assert.rejects(f.inspect({ recipe: lookupRecipe(f), findPreparedFiles: async () => { throw Object.assign(new Error('Drive offline'), { code: 'FDM_DRIVE_SEARCH_UNAVAILABLE' }); },
+    openFile: async () => { opened++; throw Error('Must not open'); } }), { code: 'FDM_DRIVE_SEARCH_UNAVAILABLE' });
+  assert.equal(opened, 0);
+  await assert.rejects(f.inspect({ recipe: lookupRecipe(f), findPreparedFiles: async () => [preparedCandidate(), preparedCandidate('other-sliced-fixture')],
+    openFile: async () => ({ size: ready.bytes.length, body: Readable.from([ready.bytes]) }) }), { code: 'FDM_PREPARED_FILE_AMBIGUOUS' });
+  f.clean(); ready.clean();
+});
+
+test('an explicitly configured sliced file bypasses discovery and stays bound to its bytes', async t => {
+  const f = fixture(t, { sliced: true });
+  const result = await f.inspect({ recipe: lookupRecipe(f, { sourceFileName: 'chosen.gcode.3mf', layoutMode: 'saved_plate' }),
+    findPreparedFiles: async () => { throw Error('An explicitly selected sliced plate wins'); } });
+  assert.equal(result.hasGcode, true); assert.equal(result.preparedFile, undefined); f.clean();
+});
+
+test('a stalled prepared-file search is bounded and never opens the fallback', async t => {
+  const f = fixture(t, { singleFilament: true }); let opened = false;
+  await assert.rejects(f.inspect({ recipe: lookupRecipe(f), timeoutMs: 10,
+    findPreparedFiles: () => new Promise(() => {}), openFile: async () => { opened = true; throw Error('Must not open'); } }),
+  { code: 'FDM_DRIVE_SEARCH_TIMEOUT' });
+  assert.equal(opened, false); f.clean();
 });
 
 test('empty, truncated or unknown declared download sizes cannot produce a trusted inspection', async t => {

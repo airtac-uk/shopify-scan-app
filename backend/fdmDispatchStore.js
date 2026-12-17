@@ -21,6 +21,23 @@ function required(value, label) {
   if (!result || !/^[A-Za-z0-9][A-Za-z0-9._:@-]{0,199}$/.test(result)) throw error(`A valid ${label} is required.`, 'FDM_INVALID', 400);
   return result;
 }
+function preparedFileReference(value, recipe, hasGcode) {
+  if (value === undefined) return undefined;
+  const invalid = () => error('The inspected prepared file must match this recipe and use a permanent Google Drive file link.', 'FDM_INSPECTION_INVALID', 422);
+  if (hasGcode !== true || !value || typeof value !== 'object' || Array.isArray(value)) throw invalid();
+  let source;
+  try { source = new URL(value.sourceFileUrl); } catch (_) { throw invalid(); }
+  const fileId = source.pathname.match(/^\/file\/d\/([A-Za-z0-9_-]+)(?:\/|$)/)?.[1] || source.searchParams.get('id');
+  if (source.protocol !== 'https:' || source.username || source.password || source.port
+    || !['drive.google.com', 'docs.google.com'].includes(source.hostname) || !/^[A-Za-z0-9_-]{10,200}$/.test(fileId || '')
+    || [...source.searchParams.keys()].some(key => /^(?:access_token|refresh_token|token|api_?key|password|secret|authorization|x-amz-signature|x-goog-signature)$/i.test(key))) throw invalid();
+  if (typeof value.sourceFileName !== 'string' || value.sourceFileName.length > 255
+    || /[\\/\x00-\x1f]/.test(value.sourceFileName) || !/\.gcode\.3mf$/i.test(value.sourceFileName.trim())
+    || !whole(value.quantityPerPlate) || value.quantityPerPlate !== recipe.quantityPerPlate
+    || !whole(value.plateIndex) || value.plateIndex !== recipe.plateIndex) throw invalid();
+  return { sourceFileUrl: source.href, sourceFileName: value.sourceFileName.trim(),
+    quantityPerPlate: value.quantityPerPlate, plateIndex: value.plateIndex };
+}
 function model(value) {
   const result = upper(value);
   if (!MODELS.has(result)) throw error('Choose an H2S, H2D or X1C printer model.', 'FDM_INVALID', 400);
@@ -296,6 +313,11 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
         && inspected.plateIndex === recipe.plateIndex) recipe.inspection = { ...decode(inspected.inspectionJson), id: inspected.id, createdAt: inspected.createdAt };
       return recipe;
     });
+  function withPreparedSource(recipe) {
+    const selected = preparedFileReference(recipe.inspection?.preparedFile, recipe, recipe.inspection?.hasGcode);
+    return selected ? { ...recipe, ...selected, layoutMode: 'saved_plate',
+      sourceSha256: recipe.inspection.sourceSha256, filamentDefinitions: recipe.inspection.filamentDefinitions } : recipe;
+  }
   function recipeMatches(recipe, target) {
     if (!recipe.enabled || !recipe.processProfile || !recipe.filamentProfile || target.isRework || target.remaining <= 0) return false;
     return recipe.queueItemId != null ? Number(recipe.queueItemId) === target.queueItemId && target.componentKey === 'root'
@@ -376,7 +398,7 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
     const first = selected.values().next().value;
     const filamentRouting = definitions.map(definition => selected.get(definition.filamentIndex)
       || { ...first, filamentIndex: definition.filamentIndex });
-    const result = { ...recipe, dispatchMode: 'lan_start', routingSource: supplied ? 'operator' : 'reported',
+    const result = { ...withPreparedSource(recipe), dispatchMode: 'lan_start', routingSource: supplied ? 'operator' : 'reported',
       mode: options.mode, sourceSha256: recipe.inspection?.sourceSha256 || recipe.sourceSha256,
       filamentDefinitions: definitions, filamentRouting,
       filamentSlots: filamentRouting.map(({ amsId, slotId }) => ({ amsId, slotId })),
@@ -490,7 +512,7 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
           remaining -= quantity;
           if (!remaining) break;
         }
-        return { recipe, allocations: proposed };
+        return { recipe: withPreparedSource(recipe), allocations: proposed };
       }
     }
     return null;
@@ -652,7 +674,7 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
     if (!recipe.inspection?.sourceSha256) throw Object.assign(error('Read this recipe’s source file before sending it.', 'FDM_INSPECTION_REQUIRED'), {
       recipeId: recipe.id, recipeRevision: recipe.revision, uploadFingerprint: options.fingerprint,
     });
-    const selected = { ...recipe, dispatchMode: 'printer_screen', sourceSha256: recipe.inspection.sourceSha256,
+    const selected = { ...withPreparedSource(recipe), dispatchMode: 'printer_screen', sourceSha256: recipe.inspection.sourceSha256,
       filamentDefinitions: recipe.inspection.filamentDefinitions,
       reviewedRequest: { queueItemId: target.queueItemId, componentKey: target.componentKey, sku: target.sku,
         sourcesSignature: sourceSignature(target.requestSources) }, ...(variant ? { selectedVariant: { ...variant, sku: target.sku } } : {}) };
@@ -741,10 +763,12 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
   }
   function retryFailedCandidate(shop, printer, oldRun, oldAllocations, allowSurplus) {
     const original = decode(oldRun.recipeJson), status = decode(printer.statusJson);
-    const candidate = readRecipes(shop).find(recipe => recipe.id === oldRun.recipeId && recipe.revision === original.revision);
+    const configured = readRecipes(shop).find(recipe => recipe.id === oldRun.recipeId && recipe.revision === original.revision);
+    const candidate = configured && withPreparedSource(configured);
     if (!candidate?.enabled || !candidate.inspection?.sourceSha256 || !original.sourceSha256
       || candidate.inspection.sourceSha256 !== original.sourceSha256 || candidate.sourceFileUrl !== original.sourceFileUrl
-      || candidate.plateIndex !== original.plateIndex || candidate.quantityPerPlate !== original.quantityPerPlate) {
+      || candidate.sourceFileName !== original.sourceFileName || candidate.plateIndex !== original.plateIndex
+      || candidate.quantityPerPlate !== original.quantityPerPlate || candidate.layoutMode !== original.layoutMode) {
       throw error('The original prepared recipe has changed or needs its file checked. Return the parts to the queue and select a current recipe.', 'FDM_RETRY_RECIPE');
     }
     const targets = dispatchTargets(shop), proposed = [], sourceSnapshot = original.reviewedRequest;
@@ -1018,8 +1042,11 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
         return readRecipes(tenant).find(entry => entry.id === id);
       }).immediate();
     },
-    saveFdmRecipeInspection({ shop, recipeId, recipeRevision, sourceFileUrl, plateIndex, sourceSha256, filamentDefinitions }) {
+    saveFdmRecipeInspection({ shop, recipeId, recipeRevision, sourceFileUrl, plateIndex, sourceSha256, hasGcode, preparedFile, filamentDefinitions }) {
       const tenant = normalizeShop(shop), id = required(recipeId, 'recipe ID');
+      if (hasGcode !== undefined && typeof hasGcode !== 'boolean') {
+        throw error('The file does not provide valid sliced-file metadata.', 'FDM_INSPECTION_INVALID', 422);
+      }
       if (!/^[a-f0-9]{64}$/.test(sourceSha256 || '') || !Array.isArray(filamentDefinitions)
         || filamentDefinitions.length < 1 || filamentDefinitions.length > 16
         || filamentDefinitions.some((entry, index) => entry.filamentIndex !== index + 1
@@ -1035,7 +1062,9 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
         if (recipe.revision !== recipeRevision || recipe.sourceFileUrl !== sourceFileUrl || recipe.plateIndex !== plateIndex) {
           throw error('The recipe changed while its file was being read. Inspect it again.', 'FDM_INSPECTION_STALE');
         }
-        const inspection = { sourceSha256, filamentCount: filamentDefinitions.length,
+        const selectedFile = preparedFileReference(preparedFile, recipe, hasGcode);
+        const inspection = { sourceSha256, ...(hasGcode === undefined ? {} : { hasGcode }),
+          ...(selectedFile ? { preparedFile: selectedFile } : {}), filamentCount: filamentDefinitions.length,
           filamentDefinitions: filamentDefinitions.map(entry => ({ filamentIndex: entry.filamentIndex,
             material: entry.material == null ? null : material(entry.material),
             colourHex: entry.colourHex == null ? null : colourHex(entry.colourHex), used: entry.used,
@@ -1083,7 +1112,7 @@ function createFdmDispatchStore(db, { now = () => new Date(), createId = crypto.
         if (!choice || mode !== 'multi_colour' && choice.name.toLowerCase() !== label.toLowerCase()) {
           throw error('Choose a colour reported by the verified loaded filament feed, then refresh if it changed.', 'FDM_REVIEW_COLOUR', 400);
         }
-        const reviewId = createId(), at = time(), selectedRecipe = { ...recipe, colour: choice.name, colourHex: hex, reviewId,
+        const reviewId = createId(), at = time(), selectedRecipe = { ...withPreparedSource(recipe), colour: choice.name, colourHex: hex, reviewId,
           reviewedRequest: { queueItemId: itemId, componentKey, sku: target.sku, sourcesSignature: sourceSignature(target.requestSources) },
           ...(variant ? { selectedVariant: { ...variant, sku: target.sku } } : {}) };
         // Inspection and routing are server-derived snapshots. The operator

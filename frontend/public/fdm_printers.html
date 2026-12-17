@@ -33,7 +33,7 @@
     <section id="recipes" class="print-queue-panel fdm-recipes-panel" aria-labelledby="fdmRecipesTitle">
       <div class="fdm-recipes-heading"><div><h2 id="fdmRecipesTitle">Print recipes</h2><p>Start from a queued part below. Each recipe belongs to that part and one printer type.</p></div></div>
       <p class="fdm-recipe-defaults">Workshop defaults: 0.4 mm nozzle · black PLA Basic · 0.2 mm layers · 4 walls · supports for critical regions and overhangs above 45°, from the build plate only · 25% extra part spacing. H2S uses high cooling.</p>
-      <p class="print-queue-muted">Defaults apply when slicing an oriented 3MF. Already sliced plates keep their saved print settings. Prepared layouts are checked for at least 1.25 mm between parts; adjust tight layouts in Bambu Studio.</p>
+      <p class="print-queue-muted">Use a matching sliced file from Google Drive first, checking the part, printer and parts per plate. Valid cached slices are reused; only slice the oriented source when neither is available. Already sliced plates keep their saved print settings. Prepared layouts need at least 1.25 mm between parts.</p>
       <div id="fdmUnconfiguredItems" class="fdm-unconfigured-items"></div>
       <details id="fdmRecipeEditor" hidden><summary id="fdmRecipeEditorTitle">Set up a print recipe</summary>
         <form id="fdmRecipeForm" class="fdm-recipe-form">
@@ -78,7 +78,7 @@
   </main>
   <script src="/js/auth-guard.js"></script>
   <script src="/js/employee-shell.js"></script>
-  <script src="/js/fdm-printers.js?v=fdm-recipe-setup-20261217"></script>
+  <script src="/js/fdm-printers.js?v=fdm-ready-file-20261217"></script>
   <script src="/js/fdm-lookahead.js?v=fdm-lookahead-20261215"></script>
 </body>
 </html>

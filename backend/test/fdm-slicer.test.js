@@ -260,6 +260,13 @@ test('recipe/printer model, material and nozzle compatibility must be explicit',
   assert.equal(f.calls.length, 0);
 });
 
+test('every inspected source hash stays bound even for a legacy recipe without a routing mode', async t => {
+  const f = fixture(t);
+  await assert.rejects(f.prepare({ recipe: { ...f.recipe, sourceSha256: '0'.repeat(64) } }),
+    error => error.code === 'FDM_SOURCE_CHANGED');
+  assert.equal(f.calls.length, 0);
+});
+
 test('incompatible inherited machine, process and material profiles stop before slicing', async t => {
   const f = fixture(t);
   f.writeProfile('machine', { type: 'machine', name: 'Bambu Lab H2S 0.6 nozzle', printer_model: 'Bambu Lab H2S', nozzle_diameter: ['0.6'] });

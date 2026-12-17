@@ -11,7 +11,7 @@ function driveFileId(value) {
 }
 
 function createFdmPrinterRouter({ store, resolveAuth, openFile, refreshQueue = async () => {}, lookahead = null,
-  inspectRecipe = inspectFdmRecipeFile, validateRecipeTarget = null }) {
+  inspectRecipe = inspectFdmRecipeFile, validateRecipeTarget = null, findPreparedFiles = null }) {
   const router = express.Router();
   const fail = (res, error) => {
     const status = Number.isInteger(error.status) && error.status >= 400 && error.status <= 599 ? error.status : 500;
@@ -45,7 +45,7 @@ function createFdmPrinterRouter({ store, resolveAuth, openFile, refreshQueue = a
   async function inspectSource(shop, recipe) {
     const fileId = driveFileId(recipe.sourceFileUrl);
     if (!fileId) throw invalid('Choose a Google Drive model file link.');
-    const inspection = await inspectRecipe({ recipe, fileId, openFile });
+    const inspection = await inspectRecipe({ recipe, fileId, openFile, findPreparedFiles });
     return store.saveFdmRecipeInspection({ shop, recipeId: recipe.id, recipeRevision: recipe.revision,
       sourceFileUrl: recipe.sourceFileUrl, plateIndex: recipe.plateIndex, ...inspection });
   }
@@ -97,7 +97,7 @@ function createFdmPrinterRouter({ store, resolveAuth, openFile, refreshQueue = a
     if (!recipe) throw invalid('Recipe not found.', 404);
     const fileId = driveFileId(recipe.sourceFileUrl);
     if (!fileId) throw invalid('Choose a Google Drive model file link.');
-    const inspection = await inspectRecipe({ recipe, fileId, openFile });
+    const inspection = await inspectRecipe({ recipe, fileId, openFile, findPreparedFiles });
     const saved = store.saveFdmRecipeInspection({ shop: req.fdmAuth.shop, recipeId: recipe.id,
       recipeRevision: recipe.revision, sourceFileUrl: recipe.sourceFileUrl, plateIndex: recipe.plateIndex, ...inspection });
     res.set('Cache-Control', 'no-store'); res.json({ success: true, inspection: saved });
@@ -136,7 +136,7 @@ function createFdmPrinterRouter({ store, resolveAuth, openFile, refreshQueue = a
     if (!(automatic ? options.canStart : options.canSend)) throw Object.assign(new Error(options.blockReason), { status: 409, code: 'FDM_PRINTER_UNAVAILABLE' });
     const choices = options.recipes;
     const recipe = req.body?.recipeId ? choices.find(entry => entry.id === req.body.recipeId) : choices.length === 1 ? choices[0] : null;
-    if (recipe && !recipe.inspection) await inspectSource(req.fdmAuth.shop, recipe);
+    if (recipe && recipe.inspection?.hasGcode !== true) await inspectSource(req.fdmAuth.shop, recipe);
     const request = { shop: req.fdmAuth.shop, userId: req.fdmAuth.userId, printerId: req.params.id,
       expectedCycle: req.body?.expectedCycle, idempotencyKey: req.body?.idempotencyKey, goodQuantity: req.body?.goodQuantity,
       recipeId: req.body?.recipeId, variantKey: req.body?.variantKey, expectedFingerprint: req.body?.expectedFingerprint,

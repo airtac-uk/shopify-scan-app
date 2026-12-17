@@ -72,7 +72,7 @@ const { createPreformProjectRouter, serializePreformProject, prepareAndSavePrefo
 const { checkPreformOperationFiles } = require('./preformBuildPreflight');
 const { createPrintUploadRouter } = require('./printUploadRoutes');
 const { createFdmPrinterRouter } = require('./fdmPrinterRoutes');
-const { openFdmDriveFile } = require('./fdmDriveFiles');
+const { openFdmDriveFile, findFdmSlicedCandidates } = require('./fdmDriveFiles');
 const { createFdmLookaheadService, fetchFdmUnpickedOrders, buildFdmOrderPartVariants } = require('./fdmLookaheadService');
 const { startFdmLookaheadScheduler } = require('./fdmLookaheadScheduler');
 const fdmLookaheadService = createFdmLookaheadService({
@@ -8673,6 +8673,7 @@ router.get('/track/:token', (req, res) => {
 
 router.use(createPrintUploadRouter({ store: sessionsStore, resolveAuth: resolveAuthenticatedRequest, service: { getPrintUploadFolders, uploadPrintModelToDrive } }));
 router.use(createFdmPrinterRouter({ store: sessionsStore, resolveAuth: resolveAuthenticatedRequest, openFile: openFdmDriveFile,
+  findPreparedFiles: findFdmSlicedCandidates,
   lookahead: fdmLookaheadService,
   validateRecipeTarget: async ({ shop, sku, queueItemId, existingRecipe }) => {
     // The store checks immutable identities and scopes uploaded jobs to this

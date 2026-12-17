@@ -10,6 +10,14 @@ function inspectedForSend(f, id = 'recipe-a') {
     sourceFileUrl: recipe.sourceFileUrl, plateIndex: recipe.plateIndex, sourceSha256: 'a'.repeat(64),
     filamentDefinitions: [{ filamentIndex: 1, material: 'PLA', colourHex: '#FF0000', used: true }] });
 }
+function preparedInspection(f, id = 'recipe-a', extra = {}) {
+  const recipe = f.dashboard().recipes.find(entry => entry.id === id);
+  return f.store.saveFdmRecipeInspection({ shop, recipeId: id, recipeRevision: recipe.revision,
+    sourceFileUrl: recipe.sourceFileUrl, plateIndex: recipe.plateIndex, sourceSha256: 'b'.repeat(64), hasGcode: true,
+    preparedFile: { sourceFileUrl: 'https://drive.google.com/file/d/prepared-file-123/view',
+      sourceFileName: 'A-X1Cx2.gcode.3mf', quantityPerPlate: recipe.quantityPerPlate, plateIndex: recipe.plateIndex },
+    filamentDefinitions: [{ filamentIndex: 1, material: 'PLA', colourHex: '#000000', used: true }], ...extra });
+}
 function sendNext(f, extra = {}, printerId = 'p1') {
   return f.store.requestFdmSendNext({ shop, printerId, expectedCycle: f.getPrinter(printerId).cycleId,
     idempotencyKey: `send-${f.options.createId()}`, userId: 'Operator', ...extra });
@@ -1607,6 +1615,113 @@ test('older saved reviews missing a request snapshot or required variant choice 
     assert.throws(() => f.clear({ reviewId: reviewed.id, bedClear: true }), { code: 'FDM_REVIEW_STALE' });
     assert.equal(f.dashboard().runs.length, 0);
     assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM fdm_commands').get().n, 0);
+  }
+});
+
+test('recipe inspection retains verified sliced-file state and leaves older inspections unknown', t => {
+  const f = fixture(t); f.printer(); const recipe = f.recipe();
+  const request = { shop, recipeId: recipe.id, recipeRevision: recipe.revision,
+    sourceFileUrl: recipe.sourceFileUrl, plateIndex: recipe.plateIndex, sourceSha256: 'a'.repeat(64),
+    filamentDefinitions: [{ filamentIndex: 1, material: 'PLA', colourHex: '#000000', used: true }] };
+  for (const hasGcode of [true, false]) {
+    const saved = f.store.saveFdmRecipeInspection({ ...request, hasGcode });
+    assert.equal(saved.hasGcode, hasGcode);
+    assert.equal(f.dashboard().recipes.find(entry => entry.id === recipe.id).inspection.hasGcode, hasGcode);
+  }
+  const legacy = f.store.saveFdmRecipeInspection(request);
+  assert.equal(Object.hasOwn(legacy, 'hasGcode'), false);
+  assert.equal(Object.hasOwn(f.dashboard().recipes.find(entry => entry.id === recipe.id).inspection, 'hasGcode'), false,
+    'an older inspection is not guessed from its recipe filename');
+  for (const hasGcode of [null, 'true', 'false', 1, 0, {}, []]) {
+    assert.throws(() => f.store.saveFdmRecipeInspection({ ...request, hasGcode }),
+      { code: 'FDM_INSPECTION_INVALID', status: 422 });
+    assert.equal(f.dashboard().recipes.find(entry => entry.id === recipe.id).inspection.id, legacy.id,
+      'malformed metadata cannot replace an earlier inspection');
+  }
+});
+
+test('inspected prepared references require verified G-code and the exact recipe plate quantity', t => {
+  const f = fixture(t); f.printer(); f.recipe();
+  const saved = preparedInspection(f), current = () => f.dashboard().recipes[0].inspection;
+  assert.deepEqual(current().preparedFile, saved.preparedFile);
+  const bad = [null, [], {}, { ...saved.preparedFile, sourceFileUrl: 'https://example.com/file/d/prepared-file-123/view' },
+    { ...saved.preparedFile, sourceFileUrl: 'https://user:password@drive.google.com/file/d/prepared-file-123/view' },
+    { ...saved.preparedFile, sourceFileUrl: `${saved.preparedFile.sourceFileUrl}?access_token=private` },
+    { ...saved.preparedFile, sourceFileUrl: 'https://drive.google.com/drive/folders/prepared-file-123' },
+    { ...saved.preparedFile, sourceFileName: '../A.gcode.3mf' }, { ...saved.preparedFile, sourceFileName: 'A.3mf' },
+    { ...saved.preparedFile, quantityPerPlate: 1 }, { ...saved.preparedFile, plateIndex: 2 },
+    { ...saved.preparedFile, quantityPerPlate: '2' }];
+  for (const preparedFile of bad) {
+    assert.throws(() => preparedInspection(f, 'recipe-a', { preparedFile }), { code: 'FDM_INSPECTION_INVALID', status: 422 });
+    assert.equal(current().id, saved.id);
+  }
+  for (const hasGcode of [undefined, false]) {
+    assert.throws(() => preparedInspection(f, 'recipe-a', { hasGcode }), { code: 'FDM_INSPECTION_INVALID', status: 422 });
+    assert.equal(current().id, saved.id);
+  }
+});
+
+test('every dispatch path snapshots the inspected prepared file instead of its oriented fallback', t => {
+  for (const path of ['send', 'automatic', 'review', 'legacy']) {
+    const f = fixture(t); f.bridge(); f.printer();
+    const recipe = f.recipe('recipe-a', { layoutMode: 'repeat_oriented' }); f.card('A', 4);
+    const inspected = preparedInspection(f);
+    let result;
+    if (path === 'send') { uploadStatus(f); result = sendNext(f); }
+    else if (path === 'automatic') {
+      f.report('idle', { dispatchEnabled: true, uploadEnabled: true,
+        filamentFeeds: [{ amsId: 0, slotId: 3, material: 'PLA', colourHex: '#000000', verified: true,
+          observedAt: f.options.now().toISOString() }] });
+      result = sendNext(f, { startAutomatically: true });
+    } else {
+      f.report('idle');
+      result = path === 'review' ? f.clear({ reviewId: f.review().id, bedClear: true }) : f.clear();
+    }
+    const selected = result.run.recipe;
+    assert.equal(selected.sourceFileUrl, inspected.preparedFile.sourceFileUrl, path);
+    assert.equal(selected.sourceFileName, inspected.preparedFile.sourceFileName, path);
+    assert.equal(selected.layoutMode, 'saved_plate', path);
+    assert.equal(selected.sourceSha256, inspected.sourceSha256, path);
+    assert.deepEqual(selected.filamentDefinitions, inspected.filamentDefinitions, path);
+    assert.equal(selected.quantityPerPlate, recipe.quantityPerPlate, path);
+    assert.equal(selected.id, recipe.id, path); assert.equal(selected.revision, recipe.revision, path);
+    assert.equal(f.dashboard().recipes[0].sourceFileUrl, recipe.sourceFileUrl, 'configured source stays unchanged');
+    assert.equal(f.dashboard().recipes[0].layoutMode, 'repeat_oriented', 'fallback layout stays unchanged');
+    assert.equal(result.command.recipe.sourceFileUrl, selected.sourceFileUrl, 'bridge receives the same selected source');
+  }
+});
+
+test('recipe edits invalidate prepared-file inspection and prior review approval', t => {
+  const f = fixture(t); f.bridge(); f.printer(); const recipe = f.recipe('recipe-a', { layoutMode: 'repeat_oriented' });
+  f.card(); f.report('idle'); const inspected = preparedInspection(f), review = f.review();
+  assert.equal(review.recipe.sourceFileUrl, inspected.preparedFile.sourceFileUrl);
+  f.recipe('recipe-a', { layoutMode: 'repeat_oriented', title: 'Changed process' });
+  assert.equal(f.dashboard().recipes[0].inspection, undefined);
+  assert.throws(() => f.clear({ reviewId: review.id, bedClear: true }), { code: 'FDM_REVIEW_STALE' });
+  assert.throws(() => f.store.saveFdmRecipeInspection({ shop, recipeId: recipe.id, recipeRevision: recipe.revision,
+    sourceFileUrl: recipe.sourceFileUrl, plateIndex: recipe.plateIndex, ...inspected }), { code: 'FDM_INSPECTION_STALE' });
+  assert.equal(f.dashboard().runs.length, 0);
+});
+
+test('failed-build retries preserve the effective prepared source and never switch to another file', t => {
+  for (const changed of [false, true]) {
+    const f = automaticFixture(t, { recipeOptions: { layoutMode: 'repeat_oriented' } });
+    const inspected = preparedInspection(f), sent = sendNext(f, { startAutomatically: true }), command = f.claim();
+    f.complete(command); f.reportAuto({ state: 'finished', jobKey: sent.run.jobKey });
+    const request = { shop, printerId: 'p1', runId: sent.run.id, expectedCycle: f.getPrinter().cycleId,
+      idempotencyKey: 'retry-prepared-file', action: 'retry', goodQuantity: 0, bedClear: true, userId: 'Operator' };
+    if (changed) {
+      preparedInspection(f, 'recipe-a', { preparedFile: undefined, hasGcode: false });
+      assert.throws(() => f.store.reportFdmRunFailure(request), { code: 'FDM_RETRY_RECIPE' });
+      assert.equal(f.dashboard().runs.length, 1, 'missing prepared choice cannot silently retry the fallback source');
+    } else {
+      const result = f.store.reportFdmRunFailure(request);
+      assert.equal(result.run.recipe.sourceFileUrl, inspected.preparedFile.sourceFileUrl);
+      assert.equal(result.run.recipe.sourceFileName, inspected.preparedFile.sourceFileName);
+      assert.equal(result.run.recipe.layoutMode, 'saved_plate');
+      assert.equal(result.run.recipe.sourceSha256, inspected.sourceSha256);
+      assert.equal(result.run.retryOfRunId, sent.run.id);
+    }
   }
 });
 

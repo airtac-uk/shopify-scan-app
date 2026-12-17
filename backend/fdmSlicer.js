@@ -571,6 +571,15 @@ function validateCompatibility(inspection, expected) {
   if (!materials.length || [...materials, ...headerMaterials].some(material => !expected.materials.includes(material))) throw fail('The file filament profile does not match the recipe.', 'FDM_PROFILE_MISMATCH');
   return filamentMetadata(inspection).filamentCount;
 }
+function validateFdmPreparedArchive(inspection, recipe) {
+  if (!inspection.hasGcode) throw fail('This file does not contain sliced G-code.', 'FDM_PREPARED_FILE_REQUIRED');
+  const models = recipe.compatibleModels || [recipe.model];
+  if (models.length !== 1 || !models[0]) throw fail('Choose one printer type before finding a prepared file.', 'FDM_PROFILE_MISMATCH');
+  return validateCompatibility(inspection, expectedConfiguration(recipe, {
+    model: models[0], nozzleMm: recipe.nozzleMm || recipe.nozzleDiameter,
+    nozzleDiameters: recipe.nozzleDiameters, material: recipe.material, materials: recipe.materials,
+  }));
+}
 function filamentMetadata(inspection) {
   const projectMaterials = values(inspection.project.filament_type).map(materialName);
   const headerMaterials = String(inspection.headers.filament_type || '').split(/[;,]+/).filter(Boolean).map(materialName);
@@ -606,6 +615,9 @@ function getFdmFilamentDefinitions(inspection) {
 }
 function validateFileRouting(recipe, inspection, inputSha256) {
   const printerScreen = recipe.dispatchMode === 'printer_screen';
+  if (recipe.sourceSha256 != null && String(recipe.sourceSha256).toLowerCase() !== inputSha256) {
+    throw fail('The source file changed after inspection. Read its file and review the mapping again.', 'FDM_SOURCE_CHANGED');
+  }
   if (recipe.mode == null && !printerScreen) return;
   if (!printerScreen && !['single_colour', 'multi_colour'].includes(recipe.mode)) throw fail('Choose single-colour or multicolour routing.', 'FDM_MAPPING_REQUIRED');
   if (!/^[a-f0-9]{64}$/i.test(recipe.sourceSha256 || '') || recipe.sourceSha256.toLowerCase() !== inputSha256) {
@@ -830,4 +842,4 @@ async function prepareFdmFile({ inputPath, outputPath, recipe = {}, printer = {}
 }
 
 module.exports = { buildSlicerArgs, prepareFdmFile, resolveSlicerProfiles, inspectFdmArchive, getFdmFilamentDefinitions,
-  compareFdmPoses, DEFAULT_FDM_POLICY, WORKSHOP_PROFILES };
+  compareFdmPoses, validateFdmPreparedArchive, DEFAULT_FDM_POLICY, WORKSHOP_PROFILES };
