@@ -470,7 +470,31 @@ function fdmApplySoleReviewChoices(review, { variant = true } = {}) {
     && Array.isArray(recipe.compatibleModels) && recipe.compatibleModels.includes(printer.model)
     && Math.abs(Number(recipe.nozzleMm) - Number(printer.nozzleMm)) < 1e-6 && material(recipe.material) === material(printer.material)
     && Number.isSafeInteger(Number(recipe.quantityPerPlate)) && Number(recipe.quantityPerPlate) > 0 && Number(recipe.quantityPerPlate) <= capacity);
-  if (recipes.length === 1) review.recipeId = String(recipes[0].id);
+  if (recipes.some(recipe => String(recipe.id) === String(review.recipeId || ''))) return;
+  review.recipeId = '';
+  if (!fdmCompactFlow()) {
+    if (recipes.length === 1) review.recipeId = String(recipes[0].id);
+    return;
+  }
+  const readiness = recipe => recipe.inspection?.hasGcode === true ? 0
+    : recipe.inspection?.hasGcode == null && /\.gcode\.3mf$/i.test(recipe.sourceFileName || '') ? 1 : 2;
+  const ranked = recipes.slice().sort((left, right) => readiness(left) - readiness(right)
+    || Number(right.quantityPerPlate) - Number(left.quantityPerPlate));
+  const best = ranked[0];
+  if (best && ranked.filter(recipe => readiness(recipe) === readiness(best)
+    && Number(recipe.quantityPerPlate) === Number(best.quantityPerPlate)).length === 1) review.recipeId = String(best.id);
+}
+
+function fdmRenderRecipeBatchPlan(review, recipe) {
+  if (!recipe || !review?.data?.target || review.data.target.variantBlockReason) return '';
+  const variants = fdmReviewVariants(review), selected = fdmSelectedReviewVariant(review);
+  if (variants.length && !selected) return '';
+  const remaining = Math.min(Number(review.data.target.remaining), selected ? Number(selected.remaining) : Infinity);
+  const perPlate = Number(recipe.quantityPerPlate);
+  if (!Number.isSafeInteger(remaining) || !Number.isSafeInteger(perPlate) || perPlate < 1 || remaining < perPlate) return '';
+  const fullPlates = Math.floor(remaining / perPlate), remainder = remaining % perPlate;
+  const text = `${selected ? 'Plan for this variant' : 'Plate plan'}: ${fullPlates}${remainder ? ' full' : ''} ${fullPlates === 1 ? 'plate' : 'plates'} × ${perPlate} ${perPlate === 1 ? 'part' : 'parts'}${remainder ? `; ${remainder} ${remainder === 1 ? 'part remains' : 'parts remain'} for a smaller plate` : ''}. Clear the bed between plates.`;
+  return `<p class="print-queue-muted" data-fdm-batch-plan>${fdmEscape(text)}</p>`;
 }
 
 function fdmAutomaticReceipt(printer) {
@@ -554,10 +578,11 @@ function fdmRenderAutomaticNext(printer, partial) {
       : plan.uploaded ? `<div class="fdm-send-next__ready" role="status"><strong>Uploaded job ready to start</strong><p>Clear the bed and press START THIS JOB below. You do not need to find the file on the printer.</p></div>`
         : error ? `<p class="fdm-printer-request" data-type="error" role="status">${fdmEscape(error)}</p>` : ''}
     ${title ? `<h3>${fdmEscape(title)}${selectedVariant ? ` · ${fdmEscape(selectedVariant.variantTitle || selectedVariant.sourceSku || 'Selected variant')}` : ''}</h3>` : plan.meta ? '<p>No next queued print is available.</p>' : '<p>Loading the next print…</p>'}
-    ${!plan.uploaded && target ? `<p>${fdmEscape(target.remaining)} still needed${plan.recipe ? ` · ${fdmEscape(plan.recipe.quantityPerPlate)} per plate` : ''}</p>${(target.requestSources || []).length ? `<p class="fdm-send-next__source">${target.requestSources.map(source => `${fdmEscape(source.orderNumber || source.orderId || 'Order')} · ${source.type === 'awaiting' ? 'Awaiting parts' : 'Unpicked order'}`).join(' · ')}</p>` : ''}` : ''}
+    ${!plan.uploaded && target ? `<p>${fdmEscape(selectedVariant ? Math.min(Number(target.remaining), Number(selectedVariant.remaining)) : target.remaining)} still needed${selectedVariant ? ' for this variant' : ''}${plan.recipe ? ` · ${fdmEscape(plan.recipe.quantityPerPlate)} per plate` : ''}</p>${(target.requestSources || []).length ? `<p class="fdm-send-next__source">${target.requestSources.map(source => `${fdmEscape(source.orderNumber || source.orderId || 'Order')} · ${source.type === 'awaiting' ? 'Awaiting parts' : 'Unpicked order'}`).join(' · ')}</p>` : ''}` : ''}
     ${!plan.uploaded && variants.filter(entry => Number(entry.remaining) > 0).length > 1 ? `<label>Ordered variant<select data-fdm-review-field="variantKey" data-fdm-review-printer="${fdmEscape(id)}"><option value="">Choose a variant…</option>${variants.map(entry => `<option value="${fdmEscape(entry.key)}" ${entry.key === plan.review.variantKey ? 'selected' : ''} ${Number(entry.remaining) < 1 ? 'disabled' : ''}>${fdmEscape(entry.variantTitle || entry.sourceSku || 'Variant')} · ${fdmEscape(entry.remaining)} remaining</option>`).join('')}</select></label>` : ''}
     ${!plan.uploaded && recipes.length > 1 ? `<label>Recipe<select data-fdm-review-field="recipeId" data-fdm-review-printer="${fdmEscape(id)}"><option value="">Choose a recipe…</option>${recipes.map(entry => `<option value="${fdmEscape(entry.id)}" ${String(entry.id) === String(plan.review?.recipeId) ? 'selected' : ''}>${fdmEscape(entry.title || entry.sku)} · ${fdmEscape(entry.quantityPerPlate)} per plate</option>`).join('')}</select></label>` : plan.recipe ? `<p class="fdm-send-next__recipe">${fdmEscape(plan.recipe.title || plan.recipe.sku)} · ${fdmEscape(fdmRecipeFileName(plan.recipe))}</p>` : ''}
     ${plan.recipe ? `<p class="print-queue-muted">${fdmEscape(fdmRecipeFileStatus(plan.recipe))}</p>` : ''}
+    ${!plan.uploaded ? fdmRenderRecipeBatchPlan(plan.review, plan.recipe) : ''}
     ${!plan.uploaded && target && !setupPrimary ? `<button type="button" class="fdm-send-next__setup" data-fdm-review-recipe="${fdmEscape(id)}" ${setupBusy ? 'disabled' : ''}>${plan.recipe ? 'Change recipe setup' : recipes.length ? 'Set up another recipe' : fdmEscape(setupLabel)}</button>` : ''}
     ${fdmRenderAutomaticMapping(plan, id)}${partial}
     ${setupPrimary ? `<button type="button" class="fdm-send-next__primary" data-fdm-review-recipe="${fdmEscape(id)}">${fdmEscape(setupLabel)}</button><p class="fdm-printer-block">Choose an oriented or sliced file for this part and printer before printing. Setting up a recipe will not start a print.</p>`
@@ -670,10 +695,11 @@ function fdmRenderSendNext(printer, partial = '') {
   return `<section class="fdm-send-next" aria-label="Next file request">
     ${waiting ? `<div class="fdm-send-next__ready" role="status" aria-live="polite"><strong>File uploaded</strong><p>${fdmEscape(openFileInstruction)}</p>${fileName ? `<p class="fdm-send-next__filename">${fdmEscape(fileName)}</p>` : ''}<p>Sending a file does not open a print prompt automatically.</p></div>`
       : errorMessage ? `<p class="fdm-printer-request" data-type="error" role="status">${fdmEscape(errorMessage)}</p>` : ''}
-    ${target ? `<h3>${fdmEscape(target.sku || target.title || 'Uploaded part')}${variant ? ` · ${fdmEscape(variant.variantTitle || variant.sourceSku || 'Selected variant')}` : ''}</h3><p>${fdmEscape(target.remaining)} still needed${recipe ? ` · ${fdmEscape(recipe.quantityPerPlate)} in this file` : ''}</p>${sources.length ? `<p class="fdm-send-next__source">${sources.map(source => `${fdmEscape(source.orderNumber || source.orderId || 'Order')} · ${source.type === 'awaiting' ? 'Awaiting parts' : 'Unpicked order'}`).join(' · ')}</p>` : ''}` : data ? `<p>No next queued request is available.${['finished', 'failed'].includes(run?.state) ? ' Record the finished plate below.' : ''}</p>` : '<p>Loading the next queue request…</p>'}
+    ${target ? `<h3>${fdmEscape(target.sku || target.title || 'Uploaded part')}${variant ? ` · ${fdmEscape(variant.variantTitle || variant.sourceSku || 'Selected variant')}` : ''}</h3><p>${fdmEscape(variant ? Math.min(Number(target.remaining), Number(variant.remaining)) : target.remaining)} still needed${variant ? ' for this variant' : ''}${recipe ? ` · ${fdmEscape(recipe.quantityPerPlate)} in this file` : ''}</p>${sources.length ? `<p class="fdm-send-next__source">${sources.map(source => `${fdmEscape(source.orderNumber || source.orderId || 'Order')} · ${source.type === 'awaiting' ? 'Awaiting parts' : 'Unpicked order'}`).join(' · ')}</p>` : ''}` : data ? `<p>No next queued request is available.${['finished', 'failed'].includes(run?.state) ? ' Record the finished plate below.' : ''}</p>` : '<p>Loading the next queue request…</p>'}
     ${variants.filter(entry => Number(entry.remaining) > 0).length > 1 ? `<label>Ordered variant<select data-fdm-review-field="variantKey" data-fdm-review-printer="${fdmEscape(id)}"><option value="">Choose a variant…</option>${variants.map(entry => `<option value="${fdmEscape(entry.key)}" ${entry.key === review.variantKey ? 'selected' : ''} ${Number(entry.remaining) < 1 ? 'disabled' : ''}>${fdmEscape(entry.variantTitle || entry.sourceSku || 'Variant')} · ${fdmEscape(entry.remaining)} remaining</option>`).join('')}</select></label>` : ''}
     ${recipes.length > 1 ? `<label>Recipe<select data-fdm-review-field="recipeId" data-fdm-review-printer="${fdmEscape(id)}"><option value="">Choose a recipe…</option>${recipes.map(entry => `<option value="${fdmEscape(entry.id)}" ${String(entry.id) === String(review.recipeId) ? 'selected' : ''}>${fdmEscape(entry.title || entry.sku)} · ${fdmEscape(entry.quantityPerPlate)} per file</option>`).join('')}</select></label>` : recipe ? `<p class="fdm-send-next__recipe">${fdmEscape(recipe.title || recipe.sku)} · ${fdmEscape(fdmRecipeFileName(recipe))} · ${fdmEscape(recipe.quantityPerPlate)} per file</p>` : ''}
     ${recipe ? `<p class="print-queue-muted">${fdmEscape(fdmRecipeFileStatus(recipe))}</p>` : ''}
+    ${!waiting ? fdmRenderRecipeBatchPlan(review, recipe) : ''}
     ${target ? `<button type="button" class="fdm-send-next__setup" data-fdm-review-recipe="${fdmEscape(id)}">${recipe ? 'Change recipe setup' : 'Set up recipe'}</button>` : ''}
     ${partial}<button type="button" class="fdm-send-next__primary" data-fdm-send-next="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}" ${control.enabled ? '' : 'disabled'}>${control.label}</button><p class="fdm-printer-block">${fdmEscape(control.reason)}</p>
     <button type="button" class="fdm-send-next__reload" data-fdm-review-open="${fdmEscape(id)}" ${fdmPrinterUi.reviewLoads.has(id) ? 'disabled' : ''}>Reload next request</button>

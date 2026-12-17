@@ -249,6 +249,37 @@ test('compact automatic printing defaults the sole fresh black feed without oper
   assert.equal(f.progress(f.id).good, 0); assert.equal(f.progress(f.id).reserved, 2);
 });
 
+test('an existing single-part H2S recipe fulfils a five-part order across five explicit plate clearances', t => {
+  const f = automaticFixture(t, { quantity: 5, model: 'H2S', recipeOptions: { quantityPerPlate: 1,
+    sourceFileName: 'A-H2Sx1.gcode.3mf' } });
+  f.setSources(f.id, [{ variants: [{ variantTitle: 'Black', quantity: 5, context: 'part' }] }]);
+  const runs = new Set();
+  for (let plate = 0; plate < 5; plate++) {
+    const preview = f.store.getFdmNextJobReview({ shop, printerId: 'p1' });
+    assert.equal(preview.target.remaining, 5 - plate);
+    assert.equal(preview.startNext.recipes[0].quantityPerPlate, 1);
+    const sent = sendNext(f, { startAutomatically: true, recipeId: 'recipe-a',
+      variantKey: preview.startNext.variantChoices[0].key, expectedFingerprint: preview.startNext.fingerprint });
+    assert.equal(sent.run.recipe.quantityPerPlate, 1);
+    assert.equal(sent.run.recipe.compatibleModels[0], 'H2S');
+    assert.equal(sent.run.allocations[0].quantity, 1);
+    assert.equal(f.progress(f.id).good, plate);
+    assert.equal(f.progress(f.id).reserved, 1);
+    runs.add(sent.run.id);
+    const command = f.claim(); f.complete(command);
+    f.reportAuto({ state: 'finished', jobKey: sent.run.jobKey });
+    assert.equal(f.claim(), null, 'the next plate waits for the operator to clear the physical bed');
+    assert.equal(f.db.prepare('SELECT count(*) AS n FROM fdm_commands').get().n, plate + 1);
+  }
+  const cleared = f.clear({ clearOnly: true, bedClear: true });
+  assert.equal(cleared.run, null); assert.equal(runs.size, 5);
+  assert.equal(f.progress(f.id).good, 5); assert.equal(f.progress(f.id).reserved, 0);
+  assert.equal(f.progress(f.id).remaining, 0); assert.equal(f.row(f.id).stageKey, 'complete');
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM print_queue_items').get().n, 1);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM fdm_recipes').get().n, 1,
+    'a smaller prepared recipe is reused instead of creating a five-part recipe');
+});
+
 test('ambiguous fresh feeds need one explicit choice and changing a spool invalidates its displayed start fingerprint', t => {
   const feeds = [0, 1].map(slotId => ({ amsId: 0, slotId, material: 'PLA', colourHex: '#000000', verified: true,
     observedAt: '2026-12-15T12:00:00.001Z' }));

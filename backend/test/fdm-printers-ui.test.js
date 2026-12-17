@@ -1109,6 +1109,76 @@ function automaticPreview(overrides = {}) {
   ...(overrides.startUploaded ? { startUploaded: overrides.startUploaded } : {}) };
 }
 
+test('compact queues prefer an existing sliced single-part recipe over slicing a larger plate', async () => {
+  for (const dispatchFlow of ['automatic', 'printer_screen']) {
+    const f = fixture({ dispatchFlow, reviewReady: false });
+    const ready = reviewRecipe({ id: 'ready-one', sourceFileName: 'TEST-PARTx1.gcode.3mf', quantityPerPlate: 1,
+      inspection: { ...inspection, hasGcode: true } });
+    const master = reviewRecipe({ id: 'master-five', quantityPerPlate: 5, inspection: { ...inspection, hasGcode: false } });
+    const makePreview = dispatchFlow === 'automatic' ? automaticPreview : handoffPreview;
+    f.state.preview = makePreview({ recipes: [master, ready], target: { ...preview().target, remaining: 5 } });
+    await f.refresh();
+    assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").recipeId'), 'ready-one');
+    const html = f.element('fdmPrinterCards').innerHTML;
+    assert.match(html, /data-fdm-batch-plan>Plate plan: 5 plates × 1 part\. Clear the bed between plates\./);
+    assert.doesNotMatch(html, /class="fdm-send-next__primary" data-fdm-review-recipe/);
+    assert.ok(f.calls.every(call => call.method === 'GET'), 'loading never requests a physical plate');
+  }
+});
+
+test('default recipe choice uses verified readiness then the largest fitting plate, keeping equal choices manual', async () => {
+  const combinations = [
+    { recipes: [reviewRecipe({ id: 'unknown-four', sourceFileName: 'part.gcode.3mf', quantityPerPlate: 4 }),
+      reviewRecipe({ id: 'verified-one', quantityPerPlate: 1, inspection: { ...inspection, hasGcode: true } })], expected: 'verified-one' },
+    { recipes: [reviewRecipe({ id: 'master-four', quantityPerPlate: 4, inspection: { ...inspection, hasGcode: false } }),
+      reviewRecipe({ id: 'candidate-one', sourceFileName: 'part.gcode.3mf', quantityPerPlate: 1 })], expected: 'candidate-one' },
+    { recipes: [reviewRecipe({ id: 'ready-two', quantityPerPlate: 2, inspection: { ...inspection, hasGcode: true } }),
+      reviewRecipe({ id: 'ready-four', quantityPerPlate: 4, inspection: { ...inspection, hasGcode: true } }),
+      reviewRecipe({ id: 'too-large', quantityPerPlate: 8, inspection: { ...inspection, hasGcode: true } })], expected: 'ready-four' },
+    { recipes: [reviewRecipe({ id: 'same-a', quantityPerPlate: 2, inspection: { ...inspection, hasGcode: true } }),
+      reviewRecipe({ id: 'same-b', quantityPerPlate: 2, inspection: { ...inspection, hasGcode: true } })], expected: '' },
+  ];
+  for (const { recipes, expected } of combinations) {
+    const f = fixture({ dispatchFlow: 'automatic', reviewReady: false });
+    f.state.preview = automaticPreview({ recipes, target: { ...preview().target, remaining: 5 } });
+    await f.refresh();
+    assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").recipeId'), expected);
+    assert.ok(f.calls.every(call => call.method === 'GET'));
+  }
+});
+
+test('a valid operator-selected smaller recipe survives default selection and polling', async () => {
+  const f = fixture({ dispatchFlow: 'automatic', reviewReady: false });
+  f.state.preview = automaticPreview({ recipes: [reviewRecipe({ id: 'large', quantityPerPlate: 5, inspection: { ...inspection, hasGcode: true } }),
+    reviewRecipe({ id: 'operator-one', quantityPerPlate: 1, inspection: { ...inspection, hasGcode: false } })] });
+  await f.refresh();
+  f.run('fdmChangeReview("test-h2s","recipeId","operator-one"); fdmApplySoleReviewChoices(fdmPrinterUi.reviews.get("test-h2s"))');
+  await f.refresh();
+  assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").recipeId'), 'operator-one');
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+});
+
+test('smaller recipe plans preserve colour capacity and identify a remainder needing a smaller plate', async () => {
+  for (const dispatchFlow of ['automatic', 'printer_screen']) {
+    const f = fixture({ dispatchFlow, reviewReady: false });
+    const makePreview = dispatchFlow === 'automatic' ? automaticPreview : handoffPreview;
+    f.state.preview = makePreview({ recipes: [reviewRecipe({ id: 'four', quantityPerPlate: 4 }), reviewRecipe({ id: 'two', quantityPerPlate: 2 })],
+      target: { ...preview().target, remaining: 13, variantChoices: [
+        { key: 'black', variantTitle: 'Black', remaining: 3 }, { key: 'red', variantTitle: 'Red', remaining: 10 },
+      ] } });
+    await f.refresh();
+    assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").recipeId'), '');
+    assert.doesNotMatch(f.element('fdmPrinterCards').innerHTML, /data-fdm-batch-plan/);
+    f.run('fdmChangeReview("test-h2s","variantKey","black")');
+    assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").recipeId'), 'two');
+    const html = f.element('fdmPrinterCards').innerHTML;
+    assert.match(html, /3 still needed for this variant/);
+    assert.match(html, /Plan for this variant: 1 full plate × 2 parts; 1 part remains for a smaller plate/);
+    assert.doesNotMatch(html, /13 still needed|Plan for this variant: 2 plates/);
+    assert.ok(f.calls.every(call => call.method === 'GET'));
+  }
+});
+
 test('the compact handoff flow defaults its sole recipe and sends one file request without recipe, colour or bed checkboxes', async () => {
   const f = fixture({ dispatchFlow: 'printer_screen', reviewReady: false });
   f.state.preview = handoffPreview(); await f.refresh();
@@ -1142,7 +1212,7 @@ test('ambiguous handoffs require the relevant variant or recipe selection while 
   await f.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
   assert.equal(f.calls.find(call => call.method === 'POST').body.variantKey, 'purple');
   const other = fixture({ dispatchFlow: 'printer_screen', reviewReady: false });
-  other.state.preview = handoffPreview({ recipes: [reviewRecipe(), reviewRecipe({ id: 'recipe-2', quantityPerPlate: 2 })] });
+  other.state.preview = handoffPreview({ recipes: [reviewRecipe(), reviewRecipe({ id: 'recipe-2', quantityPerPlate: 5 })] });
   await other.refresh(); await other.run('fdmSendNextToPrinter("test-h2s","test-cycle-1")');
   assert.ok(other.calls.every(call => call.method === 'GET'));
   other.run('fdmChangeReview("test-h2s","recipeId","recipe-2")');
