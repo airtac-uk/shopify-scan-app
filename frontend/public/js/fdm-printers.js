@@ -5,9 +5,10 @@ const fdmPrinterUi = {
   editingMappings: {}, routingRows: [], printerSaveBusy: false, bridgeSaveBusy: false, reconcileQuantities: new Map(),
   reviews: new Map(), reviewLoads: new Set(), reviewSaves: new Set(), reviewInspections: new Set(), recipeReviewPrinter: null,
   failureForms: new Map(), recipeIdentity: null, recipeMappingModel: null, setupSelectionLoaded: false,
-  printerPanels: new Map(),
+  printerPanels: new Map(), debug: false, debugLoaded: false, debugBound: false,
 };
 const fdmReceiptStorage = 'fdmPrinters.clearNext.v1';
+const fdmDebugStorage = 'fdmPrinters.debug.v1';
 const fdmKnownStates = new Set(['idle', 'printing', 'paused', 'finished', 'failed', 'offline']);
 const fdmModels = new Set(['H2S', 'H2D', 'X1C']);
 const fdmElement = id => document.getElementById(id);
@@ -23,6 +24,50 @@ const fdmFailureKey = (printer, runId = printer.activeRun?.id) => JSON.stringify
 function fdmSetMessage(id, message, type = 'info') {
   const element = fdmElement(id);
   if (element) { element.textContent = message; element.dataset.type = type; }
+}
+
+function fdmReadDebugMode() {
+  if (fdmPrinterUi.debugLoaded) return;
+  fdmPrinterUi.debugLoaded = true;
+  try { fdmPrinterUi.debug = window.localStorage.getItem(fdmDebugStorage) === 'true'; }
+  catch (_) { /* The display preference can remain in memory. */ }
+}
+
+function fdmDebugMarkup(content, tag = 'div') {
+  fdmReadDebugMode();
+  return content ? `<${tag} class="fdm-debug-details" data-fdm-debug-only${fdmPrinterUi.debug ? '' : ' hidden'}>${content}</${tag}>` : '';
+}
+
+function fdmDebugAttributes() {
+  fdmReadDebugMode(); return `data-fdm-debug-only${fdmPrinterUi.debug ? '' : ' hidden'}`;
+}
+
+function fdmUpdateDebugView() {
+  fdmReadDebugMode();
+  const button = fdmElement('fdmPrintersDebug');
+  button?.setAttribute('aria-pressed', String(fdmPrinterUi.debug));
+  for (const element of document.querySelectorAll('[data-fdm-debug-only]')) element.hidden = !fdmPrinterUi.debug;
+  // Open diagnostics in place: polling and the switch must not replace an
+  // operator's typed recovery count or current AMS/variant selection.
+  for (const panel of document.querySelectorAll('[data-fdm-printer-panel]')) {
+    panel.open = fdmPrinterUi.debug || fdmPrinterUi.printerPanels.get(String(panel.dataset.fdmPrinterPanel)) === true;
+  }
+}
+
+function fdmToggleDebugMode() {
+  fdmReadDebugMode(); fdmPrinterUi.debug = !fdmPrinterUi.debug;
+  try { window.localStorage.setItem(fdmDebugStorage, String(fdmPrinterUi.debug)); }
+  catch (_) { /* Changing presentation does not depend on browser storage. */ }
+  fdmUpdateDebugView();
+}
+
+function fdmInitializeDebugMode() {
+  fdmReadDebugMode();
+  const button = fdmElement('fdmPrintersDebug');
+  if (button && !fdmPrinterUi.debugBound) {
+    button.addEventListener('click', fdmToggleDebugMode); fdmPrinterUi.debugBound = true;
+  }
+  fdmUpdateDebugView();
 }
 
 function fdmReadReceipts() {
@@ -176,6 +221,7 @@ function fdmPrinterNeedsAttention(printer) {
 }
 
 function fdmRememberPrinterPanel(event) {
+  if (fdmPrinterUi.debug) return;
   const panel = event.target;
   if (String(panel?.tagName || '').toUpperCase() !== 'DETAILS' || !panel.dataset?.fdmPrinterPanel) return;
   fdmPrinterUi.printerPanels.set(String(panel.dataset.fdmPrinterPanel), panel.open === true);
@@ -213,11 +259,12 @@ function fdmPrinterControl(printer) {
       : 'Confirm the bed is clear and the printer is ready before pressing.' };
 }
 
-function fdmRunTitle(run) {
+function fdmRunTitle(run, { includeVariant = false } = {}) {
   if (!run) return 'No active job';
-  const title = run.title || run.sku || run.sourceFileName || run.recipe?.title || 'Print job';
+  const title = run.title || run.sku || run.recipe?.sku || run.recipe?.title || 'Print job';
+  const variant = includeVariant && (run.selectedVariant?.variantTitle || run.recipe?.selectedVariant?.variantTitle);
   const quantity = Number(run.quantity ?? run.plannedQuantity ?? run.quantityPerPlate ?? run.recipe?.quantityPerPlate);
-  return `${title}${Number.isSafeInteger(quantity) && quantity > 0 ? ` · ${quantity} parts` : ''}`;
+  return `${title}${variant ? ` · ${variant}` : ''}${Number.isSafeInteger(quantity) && quantity > 0 ? ` · ${quantity} parts` : ''}`;
 }
 
 function fdmGoodQuantityValue(printer) {
@@ -411,6 +458,33 @@ function fdmRecipeFileStatus(recipe) {
   return 'Use a matching sliced file from Drive or a valid cached slice first. Slice the oriented source only when neither is available.';
 }
 
+function fdmRenderRecipeDiagnostics(recipe) {
+  if (!recipe) return '';
+  return fdmDebugMarkup(`<p class="print-queue-muted">${fdmEscape(fdmRecipeFileName(recipe))}</p><p class="print-queue-muted">${fdmEscape(fdmRecipeFileStatus(recipe))}</p><p class="print-queue-muted">Process: ${fdmEscape(recipe.processProfile || 'Not set')} · Filament: ${fdmEscape(recipe.filamentProfile || 'Not set')}</p>`);
+}
+
+function fdmRenderActionReason(reason, enabled) {
+  const content = `<p class="fdm-printer-block">${fdmEscape(reason)}</p>`;
+  return enabled ? fdmDebugMarkup(content) : content;
+}
+
+function fdmRenderRequestReload(printerId, review) {
+  const content = `<button type="button" class="fdm-send-next__reload" data-fdm-review-open="${fdmEscape(printerId)}" ${fdmPrinterUi.reviewLoads.has(String(printerId)) ? 'disabled' : ''}>Reload print request</button>`;
+  const printer = fdmPrinterUi.printers.find(entry => String(entry.id) === String(printerId));
+  const receipt = printer && (fdmAutomaticReceipt(printer) || fdmPrinterUi.receipts.get(fdmCycleKey(printer)));
+  return review?.stale || review?.error || ['uncertain', 'retry'].includes(receipt?.phase) ? content : fdmDebugMarkup(content);
+}
+
+function fdmRenderPrinterDiagnostics(printer, controllerLabel, dashboard) {
+  const run = printer.activeRun, fields = [
+    ['Printer ID', printer.id], ['Bridge', printer.bridgeId], ['Reported job', printer.status?.jobKey],
+    ['Run ID', run?.id], ['Source file', run?.recipe?.sourceFileName], ['Process', run?.recipe?.processProfile],
+    ['Filament profile', run?.recipe?.filamentProfile], ['Source SHA-256', run?.recipe?.sourceSha256],
+    ['Last report', printer.status?.observedAt],
+  ].filter(([, value]) => value != null && value !== '');
+  return fdmDebugMarkup(`<p class="fdm-printer-model">${fdmEscape(printer.model || 'Model not configured')} · ${Number(printer.nozzleMm) > 0 ? `${fdmEscape(printer.nozzleMm)} mm` : 'Nozzle not set'} · ${fdmEscape(printer.material || 'Material not set')}</p>${dashboard ? `<div><a class="fdm-printer-settings" href="/fdm_printer_setup.html?printer=${encodeURIComponent(printer.id)}">Printer settings</a></div>` : ''}${fdmRenderCapabilities(printer)}${controllerLabel ? `<p class="fdm-printer-model" data-fdm-controller-status>${fdmEscape(controllerLabel)}</p>` : ''}<dl class="fdm-printer-diagnostics">${fields.map(([label, value]) => `<dt>${label}</dt><dd>${fdmEscape(value)}</dd>`).join('')}</dl>`);
+}
+
 function fdmReviewInspection(recipe) {
   const inspection = recipe?.inspection;
   return inspection?.id && /^[a-f0-9]{64}$/i.test(String(inspection.sourceSha256 || ''))
@@ -493,7 +567,7 @@ function fdmRenderRecipeBatchPlan(review, recipe) {
   const perPlate = Number(recipe.quantityPerPlate);
   if (!Number.isSafeInteger(remaining) || !Number.isSafeInteger(perPlate) || perPlate < 1 || remaining < perPlate) return '';
   const fullPlates = Math.floor(remaining / perPlate), remainder = remaining % perPlate;
-  const text = `${selected ? 'Plan for this variant' : 'Plate plan'}: ${fullPlates}${remainder ? ' full' : ''} ${fullPlates === 1 ? 'plate' : 'plates'} × ${perPlate} ${perPlate === 1 ? 'part' : 'parts'}${remainder ? `; ${remainder} ${remainder === 1 ? 'part remains' : 'parts remain'} for a smaller plate` : ''}. Clear the bed between plates.`;
+  const text = `${selected ? 'Plan for this variant' : 'Plate plan'}: ${fullPlates}${remainder ? ' full' : ''} ${fullPlates === 1 ? 'plate' : 'plates'} × ${perPlate} ${perPlate === 1 ? 'part' : 'parts'}${remainder ? `; ${remainder} ${remainder === 1 ? 'part remains' : 'parts remain'} for a smaller plate` : ''}.${fdmAutomaticStart() ? '' : ' Clear the bed between plates.'}`;
   return `<p class="print-queue-muted" data-fdm-batch-plan>${fdmEscape(text)}</p>`;
 }
 
@@ -574,20 +648,21 @@ function fdmRenderAutomaticNext(printer, partial) {
   const error = ['unknown', 'failed'].includes(run?.state) ? run.error || 'Check the printer before continuing.'
     : ['uncertain', 'retry'].includes(receipt?.phase) ? receipt.message || 'The print request was not confirmed. Retry keeps the same request.' : '';
   return `<section class="fdm-send-next" aria-label="Next print request">
-    ${['running', 'paused'].includes(run?.state) ? `<div class="fdm-send-next__ready" role="status"><strong>${run.state === 'paused' ? 'Print paused' : 'Printing'}</strong><p>${fdmEscape(fdmRunTitle(run))}</p></div>`
+    ${['running', 'paused'].includes(run?.state) ? fdmDebugMarkup(`<div class="fdm-send-next__ready" role="status"><strong>${run.state === 'paused' ? 'Print paused' : 'Printing'}</strong><p>${fdmEscape(fdmRunTitle(run))}</p></div>`)
       : plan.uploaded ? `<div class="fdm-send-next__ready" role="status"><strong>Uploaded job ready to start</strong><p>Clear the bed and press START THIS JOB below. You do not need to find the file on the printer.</p></div>`
         : error ? `<p class="fdm-printer-request" data-type="error" role="status">${fdmEscape(error)}</p>` : ''}
     ${title ? `<h3>${fdmEscape(title)}${selectedVariant ? ` · ${fdmEscape(selectedVariant.variantTitle || selectedVariant.sourceSku || 'Selected variant')}` : ''}</h3>` : plan.meta ? '<p>No next queued print is available.</p>' : '<p>Loading the next print…</p>'}
     ${!plan.uploaded && target ? `<p>${fdmEscape(selectedVariant ? Math.min(Number(target.remaining), Number(selectedVariant.remaining)) : target.remaining)} still needed${selectedVariant ? ' for this variant' : ''}${plan.recipe ? ` · ${fdmEscape(plan.recipe.quantityPerPlate)} per plate` : ''}</p>${(target.requestSources || []).length ? `<p class="fdm-send-next__source">${target.requestSources.map(source => `${fdmEscape(source.orderNumber || source.orderId || 'Order')} · ${source.type === 'awaiting' ? 'Awaiting parts' : 'Unpicked order'}`).join(' · ')}</p>` : ''}` : ''}
     ${!plan.uploaded && variants.filter(entry => Number(entry.remaining) > 0).length > 1 ? `<label>Ordered variant<select data-fdm-review-field="variantKey" data-fdm-review-printer="${fdmEscape(id)}"><option value="">Choose a variant…</option>${variants.map(entry => `<option value="${fdmEscape(entry.key)}" ${entry.key === plan.review.variantKey ? 'selected' : ''} ${Number(entry.remaining) < 1 ? 'disabled' : ''}>${fdmEscape(entry.variantTitle || entry.sourceSku || 'Variant')} · ${fdmEscape(entry.remaining)} remaining</option>`).join('')}</select></label>` : ''}
-    ${!plan.uploaded && recipes.length > 1 ? `<label>Recipe<select data-fdm-review-field="recipeId" data-fdm-review-printer="${fdmEscape(id)}"><option value="">Choose a recipe…</option>${recipes.map(entry => `<option value="${fdmEscape(entry.id)}" ${String(entry.id) === String(plan.review?.recipeId) ? 'selected' : ''}>${fdmEscape(entry.title || entry.sku)} · ${fdmEscape(entry.quantityPerPlate)} per plate</option>`).join('')}</select></label>` : plan.recipe ? `<p class="fdm-send-next__recipe">${fdmEscape(plan.recipe.title || plan.recipe.sku)} · ${fdmEscape(fdmRecipeFileName(plan.recipe))}</p>` : ''}
-    ${plan.recipe ? `<p class="print-queue-muted">${fdmEscape(fdmRecipeFileStatus(plan.recipe))}</p>` : ''}
+    ${!plan.uploaded && recipes.length > 1 ? `<label>Recipe<select data-fdm-review-field="recipeId" data-fdm-review-printer="${fdmEscape(id)}"><option value="">Choose a recipe…</option>${recipes.map(entry => `<option value="${fdmEscape(entry.id)}" ${String(entry.id) === String(plan.review?.recipeId) ? 'selected' : ''}>${fdmEscape(entry.title || entry.sku)} · ${fdmEscape(entry.quantityPerPlate)} per plate</option>`).join('')}</select></label>` : ''}
+    ${fdmRenderRecipeDiagnostics(plan.recipe)}
     ${!plan.uploaded ? fdmRenderRecipeBatchPlan(plan.review, plan.recipe) : ''}
-    ${!plan.uploaded && target && !setupPrimary ? `<button type="button" class="fdm-send-next__setup" data-fdm-review-recipe="${fdmEscape(id)}" ${setupBusy ? 'disabled' : ''}>${plan.recipe ? 'Change recipe setup' : recipes.length ? 'Set up another recipe' : fdmEscape(setupLabel)}</button>` : ''}
+    ${!plan.uploaded && target && !setupPrimary ? (plan.recipe ? fdmDebugMarkup(`<button type="button" class="fdm-send-next__setup" data-fdm-review-recipe="${fdmEscape(id)}" ${setupBusy ? 'disabled' : ''}>Change recipe setup</button>`) : `<button type="button" class="fdm-send-next__setup" data-fdm-review-recipe="${fdmEscape(id)}" ${setupBusy ? 'disabled' : ''}>${recipes.length ? 'Set up another recipe' : fdmEscape(setupLabel)}</button>`) : ''}
     ${fdmRenderAutomaticMapping(plan, id)}${partial}
-    ${setupPrimary ? `<button type="button" class="fdm-send-next__primary" data-fdm-review-recipe="${fdmEscape(id)}">${fdmEscape(setupLabel)}</button><p class="fdm-printer-block">Choose an oriented or sliced file for this part and printer before printing. Setting up a recipe will not start a print.</p>`
-      : `<button type="button" class="fdm-send-next__primary" ${plan.uploaded ? 'data-fdm-start-uploaded' : 'data-fdm-send-next'}="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}" ${control.enabled ? '' : 'disabled'}>${control.label}</button><p class="fdm-printer-block">${fdmEscape(control.reason)}</p>`}
-    <button type="button" class="fdm-send-next__reload" data-fdm-review-open="${fdmEscape(id)}" ${fdmPrinterUi.reviewLoads.has(id) ? 'disabled' : ''}>Reload print request</button>
+    ${control.enabled && !plan.uploaded ? '<p class="fdm-printer-clear-bed">Clear the bed before printing.</p>' : ''}
+    ${setupPrimary ? `<button type="button" class="fdm-send-next__primary" data-fdm-review-recipe="${fdmEscape(id)}">${fdmEscape(setupLabel)}</button><p class="fdm-printer-block">Choose the file and save this part’s ${fdmEscape(printer.model || '')} recipe.</p>`
+      : `<button type="button" class="fdm-send-next__primary" ${plan.uploaded ? 'data-fdm-start-uploaded' : 'data-fdm-send-next'}="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}" ${control.enabled ? '' : 'disabled'}>${control.label}</button>${fdmRenderActionReason(control.reason, control.enabled)}`}
+    ${fdmRenderRequestReload(id, plan.review)}
   </section>`;
 }
 
@@ -672,7 +747,7 @@ function fdmRenderSendNext(printer, partial = '') {
       <span class="fdm-send-progress__spinner" aria-hidden="true"></span>
       <strong class="fdm-send-progress__title">${fdmEscape(sending.title)}</strong>
       <p class="fdm-send-progress__detail">${fdmEscape(sending.detail)}</p>
-      ${sending.job ? `<p class="fdm-send-progress__detail"><strong>${fdmEscape(sending.job)}</strong>${sending.fileName ? `<br>${fdmEscape(sending.fileName)}` : ''}</p>` : ''}
+      ${sending.job ? `<p class="fdm-send-progress__detail"><strong>${fdmEscape(sending.job)}</strong>${sending.fileName ? fdmDebugMarkup(`<br>${fdmEscape(sending.fileName)}`, 'span') : ''}</p>` : ''}
       <progress class="fdm-send-progress__bar" aria-label="${sending.clearOnly ? 'Recording finished plate' : sending.automatic ? 'Preparing and starting print' : 'Preparing and sending file'}"></progress>
     </div>
     <p class="fdm-printer-block">${sending.clearOnly ? 'Please wait while the plate is recorded.'
@@ -697,12 +772,12 @@ function fdmRenderSendNext(printer, partial = '') {
       : errorMessage ? `<p class="fdm-printer-request" data-type="error" role="status">${fdmEscape(errorMessage)}</p>` : ''}
     ${target ? `<h3>${fdmEscape(target.sku || target.title || 'Uploaded part')}${variant ? ` · ${fdmEscape(variant.variantTitle || variant.sourceSku || 'Selected variant')}` : ''}</h3><p>${fdmEscape(variant ? Math.min(Number(target.remaining), Number(variant.remaining)) : target.remaining)} still needed${variant ? ' for this variant' : ''}${recipe ? ` · ${fdmEscape(recipe.quantityPerPlate)} in this file` : ''}</p>${sources.length ? `<p class="fdm-send-next__source">${sources.map(source => `${fdmEscape(source.orderNumber || source.orderId || 'Order')} · ${source.type === 'awaiting' ? 'Awaiting parts' : 'Unpicked order'}`).join(' · ')}</p>` : ''}` : data ? `<p>No next queued request is available.${['finished', 'failed'].includes(run?.state) ? ' Record the finished plate below.' : ''}</p>` : '<p>Loading the next queue request…</p>'}
     ${variants.filter(entry => Number(entry.remaining) > 0).length > 1 ? `<label>Ordered variant<select data-fdm-review-field="variantKey" data-fdm-review-printer="${fdmEscape(id)}"><option value="">Choose a variant…</option>${variants.map(entry => `<option value="${fdmEscape(entry.key)}" ${entry.key === review.variantKey ? 'selected' : ''} ${Number(entry.remaining) < 1 ? 'disabled' : ''}>${fdmEscape(entry.variantTitle || entry.sourceSku || 'Variant')} · ${fdmEscape(entry.remaining)} remaining</option>`).join('')}</select></label>` : ''}
-    ${recipes.length > 1 ? `<label>Recipe<select data-fdm-review-field="recipeId" data-fdm-review-printer="${fdmEscape(id)}"><option value="">Choose a recipe…</option>${recipes.map(entry => `<option value="${fdmEscape(entry.id)}" ${String(entry.id) === String(review.recipeId) ? 'selected' : ''}>${fdmEscape(entry.title || entry.sku)} · ${fdmEscape(entry.quantityPerPlate)} per file</option>`).join('')}</select></label>` : recipe ? `<p class="fdm-send-next__recipe">${fdmEscape(recipe.title || recipe.sku)} · ${fdmEscape(fdmRecipeFileName(recipe))} · ${fdmEscape(recipe.quantityPerPlate)} per file</p>` : ''}
-    ${recipe ? `<p class="print-queue-muted">${fdmEscape(fdmRecipeFileStatus(recipe))}</p>` : ''}
+    ${recipes.length > 1 ? `<label>Recipe<select data-fdm-review-field="recipeId" data-fdm-review-printer="${fdmEscape(id)}"><option value="">Choose a recipe…</option>${recipes.map(entry => `<option value="${fdmEscape(entry.id)}" ${String(entry.id) === String(review.recipeId) ? 'selected' : ''}>${fdmEscape(entry.title || entry.sku)} · ${fdmEscape(entry.quantityPerPlate)} per file</option>`).join('')}</select></label>` : ''}
+    ${fdmRenderRecipeDiagnostics(recipe)}
     ${!waiting ? fdmRenderRecipeBatchPlan(review, recipe) : ''}
-    ${target ? `<button type="button" class="fdm-send-next__setup" data-fdm-review-recipe="${fdmEscape(id)}">${recipe ? 'Change recipe setup' : 'Set up recipe'}</button>` : ''}
-    ${partial}<button type="button" class="fdm-send-next__primary" data-fdm-send-next="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}" ${control.enabled ? '' : 'disabled'}>${control.label}</button><p class="fdm-printer-block">${fdmEscape(control.reason)}</p>
-    <button type="button" class="fdm-send-next__reload" data-fdm-review-open="${fdmEscape(id)}" ${fdmPrinterUi.reviewLoads.has(id) ? 'disabled' : ''}>Reload next request</button>
+    ${target ? (recipe ? fdmDebugMarkup(`<button type="button" class="fdm-send-next__setup" data-fdm-review-recipe="${fdmEscape(id)}">Change recipe setup</button>`) : `<button type="button" class="fdm-send-next__setup" data-fdm-review-recipe="${fdmEscape(id)}">Set up recipe</button>`) : ''}
+    ${partial}<button type="button" class="fdm-send-next__primary" data-fdm-send-next="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}" ${control.enabled ? '' : 'disabled'}>${control.label}</button>${fdmRenderActionReason(control.reason, control.enabled)}
+    ${fdmRenderRequestReload(id, review)}
   </section>`;
 }
 
@@ -840,23 +915,23 @@ function fdmRenderNextReview(printer) {
   const feeds = fdmReviewFeeds(review), feed = fdmSelectedReviewFeed(review), saving = fdmPrinterUi.reviewSaves.has(id);
   const locked = saving || Boolean(review.reviewId) || fdmPrinterUi.reviewInspections.has(id);
   return `${open}<section class="fdm-next-review" aria-label="Next print review" data-fdm-next-review="${fdmEscape(id)}">
-    <h3>${fdmEscape(target.sku || target.title || 'Uploaded part')}</h3><p>${fdmEscape(target.remaining)} parts still needed · Queue request ${fdmEscape(target.queueItemId)}</p>
+    <h3>${fdmEscape(target.sku || target.title || 'Uploaded part')}</h3><p>${fdmEscape(target.remaining)} parts still needed${fdmDebugMarkup(` · Queue request ${fdmEscape(target.queueItemId)}`, 'span')}</p>
     ${fdmReviewSources(target)}
     ${fdmReviewColourProgress(target)}
     ${review.data.canClearOnly ? '<p class="fdm-next-review__warning">Clear the finished plate below first. Its recorded output determines which request and quantity should print next.</p>' : ''}
     ${printerBlockReason ? `<p class="fdm-next-review__warning">${fdmEscape(printerBlockReason)} Recipe and colour can be reviewed while printer setup is completed.</p>` : ''}
     ${review.stale ? '<p class="fdm-next-review__warning">The print request changed. Reload it and review it again.</p>' : ''}
     ${target.variantBlockReason ? `<p class="fdm-next-review__warning">${fdmEscape(target.variantBlockReason)}</p>` : ''}
-    ${variants.length ? `<label>1. Choose the ordered variant<select data-fdm-review-field="variantKey" data-fdm-review-printer="${fdmEscape(id)}" ${locked || target.variantBlockReason ? 'disabled' : ''}><option value="">Choose an ordered variant…</option>${variants.map(entry => `<option value="${fdmEscape(entry.key)}" ${entry.key === review.variantKey ? 'selected' : ''} ${Number(entry.remaining) < 1 ? 'disabled' : ''}>${fdmEscape(entry.orderNumber || entry.orderId || '')} · ${fdmEscape(entry.variantTitle || entry.sourceSku || 'Order variant')} · ${fdmEscape(entry.remaining)} still needed</option>`).join('')}</select></label>${variant ? `<p class="fdm-next-review__recipe">${fdmEscape(variant.variantTitle || variant.sourceSku || 'Selected variant')}: ${fdmEscape(variant.required)} ordered · ${fdmEscape(variant.good)} printed · ${fdmEscape(variant.reserved)} reserved · ${fdmEscape(variant.remaining)} still needed${variant.context === 'parent' && (variant.sourceSku || variant.sourceTitle) ? ` · From ${fdmEscape(variant.sourceSku || variant.sourceTitle)}` : ''}</p>` : ''}` : ''}
+    ${variants.length ? `<label>1. Choose the ordered variant<select data-fdm-review-field="variantKey" data-fdm-review-printer="${fdmEscape(id)}" ${locked || target.variantBlockReason ? 'disabled' : ''}><option value="">Choose an ordered variant…</option>${variants.map(entry => `<option value="${fdmEscape(entry.key)}" ${entry.key === review.variantKey ? 'selected' : ''} ${Number(entry.remaining) < 1 ? 'disabled' : ''}>${fdmEscape(entry.orderNumber || entry.orderId || '')} · ${fdmEscape(entry.variantTitle || entry.sourceSku || 'Order variant')} · ${fdmEscape(entry.remaining)} still needed</option>`).join('')}</select></label>${variant ? `<p class="fdm-next-review__recipe" ${fdmDebugAttributes()}>${fdmEscape(variant.variantTitle || variant.sourceSku || 'Selected variant')}: ${fdmEscape(variant.required)} ordered · ${fdmEscape(variant.good)} printed · ${fdmEscape(variant.reserved)} reserved · ${fdmEscape(variant.remaining)} still needed${variant.context === 'parent' && (variant.sourceSku || variant.sourceTitle) ? ` · From ${fdmEscape(variant.sourceSku || variant.sourceTitle)}` : ''}</p>` : ''}` : ''}
     <label>${variants.length ? '2' : '1'}. Choose the recipe<select data-fdm-review-field="recipeId" data-fdm-review-printer="${fdmEscape(id)}" ${locked ? 'disabled' : ''}><option value="">Choose a recipe…</option>${recipes.map(entry => `<option value="${fdmEscape(entry.id)}" ${String(entry.id) === String(review.recipeId) ? 'selected' : ''}>${fdmEscape(entry.title || entry.sku || 'Recipe')} · ${fdmEscape(entry.quantityPerPlate)} per plate · ${fdmEscape(entry.material)}</option>`).join('')}</select></label>
     ${!recipes.length ? '<p>A prepared file and recipe are needed before this request can print.</p>' : ''}<button type="button" class="fdm-next-review__setup" data-fdm-review-recipe="${fdmEscape(id)}" ${saving ? 'disabled' : ''}>${recipes.length ? 'Create or adjust recipe' : 'Set up recipe for this part'}</button>
-    ${recipe ? `<p class="fdm-next-review__recipe">${fdmEscape(fdmRecipeFileName(recipe))} · Plate ${fdmEscape(recipe.inspection?.preparedFile?.plateIndex ?? recipe.plateIndex)} · ${fdmEscape(recipe.quantityPerPlate)} parts · ${fdmEscape(recipe.nozzleMm)} mm · ${fdmEscape(recipe.material)}</p>${Number(recipe.quantityPerPlate) > Number(target.remaining) ? '<p class="fdm-next-review__warning">This plate contains more parts than this request needs. Choose or prepare a smaller plate.</p>' : variant && Number(recipe.quantityPerPlate) > Number(variant.remaining) ? '<p class="fdm-next-review__warning">This plate contains more parts than the selected variant still needs. Choose or prepare a smaller plate.</p>' : ''}` : ''}
-    ${recipe ? `<p class="print-queue-muted">${fdmEscape(fdmRecipeFileStatus(recipe))}</p><button type="button" data-fdm-review-inspect="${fdmEscape(id)}" ${locked || fdmPrinterUi.reviewInspections.has(id) ? 'disabled' : ''}>${fdmPrinterUi.reviewInspections.has(id) ? 'Checking for a sliced file…' : inspection ? 'Recheck file and filaments' : 'Find sliced file &amp; read filaments'}</button>${inspection ? `<p>${fdmEscape(inspection.filamentCount)} file filaments found. Choose how this plate should print.</p>` : '<p class="fdm-next-review__warning">Read the prepared file’s filament assignments before confirming a print.</p>'}` : ''}
+    ${recipe ? `<p class="fdm-next-review__recipe" ${fdmDebugAttributes()}>${fdmEscape(fdmRecipeFileName(recipe))} · Plate ${fdmEscape(recipe.inspection?.preparedFile?.plateIndex ?? recipe.plateIndex)} · ${fdmEscape(recipe.quantityPerPlate)} parts · ${fdmEscape(recipe.nozzleMm)} mm · ${fdmEscape(recipe.material)}</p>${Number(recipe.quantityPerPlate) > Number(target.remaining) ? '<p class="fdm-next-review__warning">This plate contains more parts than this request needs. Choose or prepare a smaller plate.</p>' : variant && Number(recipe.quantityPerPlate) > Number(variant.remaining) ? '<p class="fdm-next-review__warning">This plate contains more parts than the selected variant still needs. Choose or prepare a smaller plate.</p>' : ''}` : ''}
+    ${recipe ? `<p class="print-queue-muted" ${fdmDebugAttributes()}>${fdmEscape(fdmRecipeFileStatus(recipe))}</p><button type="button" data-fdm-review-inspect="${fdmEscape(id)}" ${locked || fdmPrinterUi.reviewInspections.has(id) ? 'disabled' : ''}>${fdmPrinterUi.reviewInspections.has(id) ? 'Checking for a sliced file…' : inspection ? 'Recheck file and filaments' : 'Find sliced file &amp; read filaments'}</button>${inspection ? `<p>${fdmEscape(inspection.filamentCount)} file filaments found. Choose how this plate should print.</p>` : '<p class="fdm-next-review__warning">Read the prepared file’s filament assignments before confirming a print.</p>'}` : ''}
     <label>Print mode<select data-fdm-review-field="mode" data-fdm-review-printer="${fdmEscape(id)}" ${locked || !inspection ? 'disabled' : ''}><option value="">Choose how to print this file…</option><option value="single_colour" ${review.mode === 'single_colour' ? 'selected' : ''} ${printer.model === 'H2D' ? 'disabled' : ''}>Entire plate in one colour${printer.model === 'H2D' ? ' · Use full file routing on H2D' : ''}</option><option value="multi_colour" ${review.mode === 'multi_colour' ? 'selected' : ''}>Keep file filaments and map each AMS slot</option></select></label>
     ${fdmReviewColourMatch(review)?.message ? `<p class="fdm-next-review__suggestion">${fdmEscape(fdmReviewColourMatch(review).message)}</p>` : ''}
     ${!feeds.length ? '<p class="fdm-next-review__warning">Waiting for verified loaded PLA AMS slots. Load the required filament and reload this request.</p>' : review.mode === 'single_colour' ? `<label>${variants.length ? '3' : '2'}. Choose the AMS slot<select data-fdm-review-field="filamentSlotKey" data-fdm-review-printer="${fdmEscape(id)}" ${locked ? 'disabled' : ''}><option value="">Choose an AMS slot…</option>${feeds.map(entry => `<option value="${fdmEscape(fdmFeedKey(entry))}" ${fdmFeedKey(entry) === review.filamentSlotKey ? 'selected' : ''}>${fdmEscape(fdmFeedLabel(entry))} · ${fdmEscape(entry.name || entry.colourHex)} · ${fdmEscape(entry.material)}${fdmSuggestedReviewFeed(review, entry) ? ' · Suggested colour match' : ''}</option>`).join('')}</select></label>` : ''}
     ${fdmRenderReviewRouting(review, id, locked)}
-    ${feed ? `<p class="fdm-next-review__recipe">Selected feed: ${fdmEscape(fdmFeedLabel(feed))} · ${fdmEscape(feed.name || feed.colourHex)} (${fdmEscape(feed.colourHex)}).</p>` : ''}
+    ${feed ? `<p class="fdm-next-review__recipe" ${fdmDebugAttributes()}>Selected feed: ${fdmEscape(fdmFeedLabel(feed))} · ${fdmEscape(feed.name || feed.colourHex)} (${fdmEscape(feed.colourHex)}).</p>` : ''}
     ${printer.model === 'H2D' ? `<p class="fdm-next-review__warning">H2D keeps the recipe’s explicit physical extruder for each file filament. Select and verify its current AMS slot in the per-filament review above.</p>${inspection ? `<ul class="fdm-next-review__routing">${inspection.filamentDefinitions.map((definition, index) => `<li>File filament ${fdmEscape(definition.filamentIndex)}: extruder ${fdmEscape(recipe.extruderMapping?.[index] ?? 'not set')}${definition.extruder != null ? ` · File expects extruder ${fdmEscape(definition.extruder)}` : ''}${recipe.filamentSlots?.[index] ? ` · Previous ${fdmEscape(fdmFeedLabel(recipe.filamentSlots[index]))}` : ''}</li>`).join('')}</ul>` : ''}${!Array.isArray(recipe?.extruderMapping) || recipe.extruderMapping.length !== inspection?.filamentCount ? '<p class="fdm-next-review__warning">Edit this recipe and enter its explicit H2D physical extruder mapping.</p>' : ''}` : ''}
     <label class="fdm-next-review__check"><input type="checkbox" data-fdm-review-field="filamentSlotVerified" data-fdm-review-printer="${fdmEscape(id)}" ${review.filamentSlotVerified ? 'checked' : ''} ${locked || (review.mode === 'multi_colour' ? !fdmFilamentRoutingReady(review) : !feed) ? 'disabled' : ''} /> ${review.mode === 'multi_colour' ? 'I checked every file filament’s AMS assignment and its physical loaded spool.' : 'I checked this physical AMS slot and its loaded filament against the ordered colour.'} A suggestion alone is not confirmation.</label>
     ${review.mode === 'single_colour' ? `<label class="fdm-next-review__check"><input type="checkbox" data-fdm-review-field="singleColourPlateConfirmed" data-fdm-review-printer="${fdmEscape(id)}" ${review.singleColourPlateConfirmed ? 'checked' : ''} ${locked ? 'disabled' : ''} /> This entire prepared plate prints in one colour. ${printer.model === 'H2D' ? 'Its explicit H2D routing has been checked.' : 'Every file filament may use the selected AMS slot.'}</label>` : ''}
@@ -973,12 +1048,13 @@ async function fdmInspectReviewRecipe(printerId) {
     }));
     if (!fdmReviewInspection({ inspection: result.inspection })) throw new Error('The file did not return complete filament definitions. No print was requested.');
     await fdmLoadNextReview(id);
-    fdmSetMessage('fdmPrintersStatus', `File filaments read. ${fdmRecipeFileStatus({ inspection: result.inspection })} Review the recipe and its AMS assignments. No print was started.`, 'success');
+    fdmSetMessage('fdmPrintersStatus', fdmPrinterUi.debug ? `File filaments read. ${fdmRecipeFileStatus({ inspection: result.inspection })} Review the recipe and its AMS assignments.` : 'File checked. Review its filament slots.', 'success');
   } catch (error) { review.error = error.message; }
   finally { fdmPrinterUi.reviewInspections.delete(id); fdmRenderPrinters(); }
 }
 
 function fdmRenderPrinters({ background = false } = {}) {
+  fdmReadDebugMode();
   const container = fdmElement('fdmPrinterCards');
   if (!container) return;
   // Keep the iPad's number keyboard and typed value while an operator counts
@@ -1032,20 +1108,19 @@ function fdmRenderPrinters({ background = false } = {}) {
     const reconcile = run?.state === 'unknown' && dashboard ? `<fieldset class="fdm-printer-reconcile"><legend>Check uncertain print</legend><p>Check the actual printer and bed. Confirm whether this job ran; resolving the record will not start another print.</p><label class="fdm-printer-partial">Good parts if the job printed<input type="number" min="0" step="1" inputmode="numeric" data-fdm-reconcile-good="${fdmEscape(id)}" data-fdm-run="${fdmEscape(run.id)}" value="${fdmEscape(fdmPrinterUi.reconcileQuantities.get(run.id) || '')}" placeholder="Enter quantity, including zero" /></label><div class="fdm-reconcile-actions"><button type="button" data-fdm-reconcile="not_started" data-fdm-printer-id="${fdmEscape(id)}" data-fdm-run="${fdmEscape(run.id)}" ${fdmCanReconcile(printer) ? '' : 'disabled'}>It did not start</button><button type="button" data-fdm-reconcile="printed" data-fdm-printer-id="${fdmEscape(id)}" data-fdm-run="${fdmEscape(run.id)}" ${fdmCanReconcile(printer) ? '' : 'disabled'}>It printed</button></div>${fdmCanReconcile(printer) ? '' : '<p>Wait for fresh idle status or the stopped job matching this run before confirming an outcome.</p>'}</fieldset>` : '';
     const capability = fdmPrinterCapabilities(printer);
     const compact = !available && !fdmPrinterNeedsAttention(printer);
-    const panelStart = compact ? `<details class="fdm-printer-panel" data-fdm-printer-panel="${fdmEscape(id)}"${fdmPrinterUi.printerPanels.get(id) === true ? ' open' : ''}><summary class="fdm-printer-panel__summary"><span class="fdm-printer-panel__identity"><strong>${fdmEscape(printer.name || printer.model || 'Printer')}</strong><small>${fdmEscape(printer.model || 'Model not configured')} · ${fdmEscape(capability.developer.label)}</small></span><span class="fdm-printer-panel__status">${fdmEscape(capability.control.label)}</span><span class="fdm-printer-panel__state">${fdmEscape(displayStateLabel)}</span><span class="fdm-printer-panel__hint">Details</span></summary><div class="fdm-printer-panel__body">` : '';
+    const panelStart = compact ? `<details class="fdm-printer-panel" data-fdm-printer-panel="${fdmEscape(id)}"${fdmPrinterUi.debug || fdmPrinterUi.printerPanels.get(id) === true ? ' open' : ''}><summary class="fdm-printer-panel__summary"><span class="fdm-printer-panel__identity"><strong>${fdmEscape(printer.name || printer.model || 'Printer')}</strong><small>${fdmEscape(printer.model || 'Model not configured')}${fdmDebugMarkup(` · ${fdmEscape(capability.developer.label)}`, 'span')}</small></span><span class="fdm-printer-panel__status">${fdmEscape(capability.control.label)}</span><span class="fdm-printer-panel__state">${fdmEscape(displayStateLabel)}</span><span class="fdm-printer-panel__hint">Details</span></summary><div class="fdm-printer-panel__body">` : '';
     return `<article class="fdm-printer-card${compact ? ' fdm-printer-card--compact' : ''}" data-fdm-printer="${fdmEscape(id)}" data-control="${capability.control.tone}">
       ${panelStart}
       <div class="fdm-printer-card__head"><h2>${fdmEscape(printer.name || printer.model || 'Printer')}</h2><span class="fdm-printer-state" data-state="${displayState}">${fdmEscape(displayStateLabel)}</span></div>
-      <p class="fdm-printer-model">${fdmEscape(printer.model || 'Model not configured')} · ${Number(printer.nozzleMm) > 0 ? `${fdmEscape(printer.nozzleMm)} mm` : 'Nozzle not set'} · ${fdmEscape(printer.material || 'Material not set')}</p>${dashboard ? `<div><a class="fdm-printer-settings" href="/fdm_printer_setup.html?printer=${encodeURIComponent(id)}">Printer settings</a></div>` : ''}
-      ${fdmRenderCapabilities(printer)}
-      ${controllerLabel ? `<p class="fdm-printer-model" data-fdm-controller-status>${fdmEscape(controllerLabel)}</p>` : ''}
-      <dl><dt>Current job</dt><dd>${fdmEscape(run ? fdmRunTitle(run) : printer.status?.jobKey || 'No active job')}${run?.retryOfRunId ? '<small class="fdm-failure-retry-note">Retry of failed print</small>' : ''}</dd>${dashboard && !fdmCompactFlow() ? `<dt>Next job</dt><dd>${fdmEscape(next ? fdmRunTitle(next) : 'Next eligible job is selected when you press Clear & Next.')}</dd>` : ''}</dl>
+      ${fdmRenderPrinterDiagnostics(printer, controllerLabel, dashboard)}
+      ${run || ['printing', 'paused'].includes(state) || next ? `<dl class="fdm-printer-job"><dt>Current job</dt><dd>${fdmEscape(run ? fdmRunTitle(run, { includeVariant: true }) : ['printing', 'paused'].includes(state) ? 'Manual print' : 'No active job')}${run?.retryOfRunId ? '<small class="fdm-failure-retry-note">Retry of failed print</small>' : ''}</dd>${dashboard && !fdmCompactFlow() && next ? `<dt>Next job</dt><dd>${fdmEscape(fdmRunTitle(next))}</dd>` : ''}</dl>` : ''}
       ${(state === 'printing' || state === 'paused') && !['unknown', 'sent'].includes(run?.state) ? `<progress class="fdm-printer-progress" max="100" ${hasProgress ? `value="${progress}"` : ''} aria-label="${fdmEscape(printer.name || printer.model)} print progress"></progress><p class="fdm-printer-progress-text">${fdmEscape(progressLabel)}</p>` : ''}
-      ${dashboard ? fdmFailureOpen(printer) ? fdmRenderFailure(printer) : (fdmCompactFlow() ? `${fdmRenderSendNext(printer, partial)}${reconcile}` : `${fdmRenderNextReview(printer)}<div class="fdm-printer-action">${partial}${canClearOnly ? `<label class="fdm-next-review__check"><input type="checkbox" data-fdm-review-field="bedClear" data-fdm-review-printer="${fdmEscape(id)}" ${review?.bedClear ? 'checked' : ''} /> I removed the finished parts and checked the bed is clear.</label><button type="button" data-fdm-clear-finished="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}" ${control.enabled && review?.bedClear && (!receipt || receipt.clearOnly) ? '' : 'disabled'}>${receipt?.clearOnly ? 'RETRY CLEAR FINISHED PLATE' : 'Clear finished plate'}</button><p class="fdm-printer-block">Records the parts from this plate. No next print starts.</p>` : ''}<button type="button" data-fdm-clear-next="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}" ${control.enabled && reviewReady ? '' : 'disabled'}>${control.label}</button><p class="fdm-printer-block">${fdmEscape(dispatchReason)}</p><p class="fdm-printer-request" data-type="${receipt?.phase === 'uncertain' || receipt?.phase === 'retry' ? 'error' : 'info'}" role="status">${fdmEscape(receipt?.phase === 'uncertain' || receipt?.phase === 'retry' ? receipt.message || '' : '')}</p></div>${reconcile}`) + fdmRenderFailure(printer) : ''}
-      ${dashboard ? fdmRenderFailureHistory(printer) : ''}
+      ${dashboard ? fdmFailureOpen(printer) ? fdmRenderFailure(printer) : (fdmCompactFlow() ? `${fdmRenderSendNext(printer, partial)}${reconcile}` : `${fdmRenderNextReview(printer)}<div class="fdm-printer-action">${partial}${canClearOnly ? `<label class="fdm-next-review__check"><input type="checkbox" data-fdm-review-field="bedClear" data-fdm-review-printer="${fdmEscape(id)}" ${review?.bedClear ? 'checked' : ''} /> I removed the finished parts and checked the bed is clear.</label><button type="button" data-fdm-clear-finished="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}" ${control.enabled && review?.bedClear && (!receipt || receipt.clearOnly) ? '' : 'disabled'}>${receipt?.clearOnly ? 'RETRY CLEAR FINISHED PLATE' : 'Clear finished plate'}</button><p class="fdm-printer-block">Records the parts from this plate. No next print starts.</p>` : ''}<button type="button" data-fdm-clear-next="${fdmEscape(id)}" data-fdm-cycle="${fdmEscape(printer.cycleId || '')}" ${control.enabled && reviewReady ? '' : 'disabled'}>${control.label}</button>${fdmRenderActionReason(dispatchReason, control.enabled && reviewReady)}<p class="fdm-printer-request" data-type="${receipt?.phase === 'uncertain' || receipt?.phase === 'retry' ? 'error' : 'info'}" role="status">${fdmEscape(receipt?.phase === 'uncertain' || receipt?.phase === 'retry' ? receipt.message || '' : '')}</p></div>${reconcile}`) + fdmRenderFailure(printer) : ''}
+      ${dashboard ? fdmDebugMarkup(fdmRenderFailureHistory(printer)) : ''}
       ${compact ? '</div></details>' : ''}
     </article>`;
   }).join('');
+  fdmUpdateDebugView();
 }
 
 function fdmItemIdentity(item) {
@@ -1566,6 +1641,7 @@ function fdmAddPrinterRecipe(recipe) {
 function fdmInitializePrinters() {
   if (fdmMode() === 'setup') { fdmInitializePrinterSetup(); return; }
   if (!fdmElement('fdmPrinterCards')) return;
+  fdmInitializeDebugMode();
   fdmReadReceipts();
   fdmElement('fdmPrintersRefresh')?.addEventListener('click', () => fdmRefreshPrinters());
   fdmElement('fdmPrinterCards').addEventListener('toggle', fdmRememberPrinterPanel, true);

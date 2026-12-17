@@ -26,11 +26,13 @@ const preview = (overrides = {}) => ({ printerId: 'test-h2s', cycleId: 'test-cyc
   target: { queueItemId: 17, componentKey: 'root', sku: 'TEST-PART', title: 'Test part', remaining: 10, requestSources: [] },
   recipes: [reviewRecipe()], filamentFeeds: [feed()], colours: [{ name: 'Black', hex: '#000000' }], printerBlockReason: null, canClearOnly: false, ...overrides });
 
-function fixture({ mode = 'dashboard', storage = new Map(), printers = [printer()], reviewReady = true, dispatchFlow = '', locationHref = 'https://test.example/fdm_printers.html' } = {}) {
+function fixture({ mode = 'dashboard', storage = new Map(), printers = [printer()], reviewReady = true, dispatchFlow = '', debug = false, locationHref = 'https://test.example/fdm_printers.html' } = {}) {
+  if (debug) storage.set('fdmPrinters.debug.v1', 'true');
   const elements = new Map(), documentEvents = new Map(), timers = [], calls = [];
   const models = ['H2S', 'H2D', 'X1C'].map(value => ({ value, checked: false }));
   const state = { data: { success: true, printers: clone(printers), recipes: [], runs: [], unconfiguredItems: [] },
-    postHandler: null, getError: null, storageFails: false, uuids: 0, confirmed: true, prompts: [], preview: preview(), previewError: null };
+    postHandler: null, getError: null, storageFails: false, uuids: 0, confirmed: true, prompts: [], preview: preview(), previewError: null,
+    diagnosticNodes: [], printerPanels: [] };
   const element = id => {
     if (mode === 'summary' && /^fdmRecipe|^fdmUnconfigured/.test(id)) return null;
     if (mode === 'setup' && (id === 'fdmPrinterCards' || /^fdmRecipe|^fdmUnconfigured/.test(id))) return null;
@@ -44,7 +46,8 @@ function fixture({ mode = 'dashboard', storage = new Map(), printers = [printer(
   class FakeDate extends Date { constructor(value) { super(value === undefined ? timestamp : value); } static now() { return Date.parse(timestamp); } }
   const context = vm.createContext({ console, Date: FakeDate, URL, Map, Set,
     document: { body: { dataset: { fdmPrintersMode: mode, fdmDispatchFlow: dispatchFlow } }, hidden: false, getElementById: element,
-      querySelector: () => null, querySelectorAll: selector => selector === '[name="fdmRecipeModel"]' ? models : [],
+      querySelector: () => null, querySelectorAll: selector => selector === '[name="fdmRecipeModel"]' ? models
+        : selector === '[data-fdm-debug-only]' ? state.diagnosticNodes : selector === '[data-fdm-printer-panel]' ? state.printerPanels : [],
       addEventListener: (name, callback) => documentEvents.set(name, callback) },
     window: { location: { href: locationHref }, confirm: text => { state.prompts.push(text); return state.confirmed; },
       crypto: { randomUUID: () => `00000000-0000-4000-8000-${String(++state.uuids).padStart(12, '0')}` },
@@ -86,6 +89,98 @@ function fixture({ mode = 'dashboard', storage = new Map(), printers = [printer(
   };
 }
 
+function visiblePrinterMarkup(html) {
+  // Treat hidden diagnostic components as the browser does, including nested
+  // markup. This avoids counting an invisible raw ID as operator-facing text.
+  const hidden = /<(div|span|p)\b(?=[^>]*data-fdm-debug-only)(?=[^>]*\bhidden\b)[^>]*>/i;
+  let found;
+  while ((found = hidden.exec(html))) {
+    const tags = new RegExp(`<\\/?${found[1]}\\b[^>]*>`, 'gi');
+    tags.lastIndex = found.index + found[0].length;
+    let depth = 1, end;
+    while (depth && (end = tags.exec(html))) depth += /^<\//.test(end[0]) ? -1 : 1;
+    assert.equal(depth, 0, 'diagnostic markup is balanced');
+    html = html.slice(0, found.index) + html.slice(tags.lastIndex);
+  }
+  return html;
+}
+
+test('simple printer view keeps the job, colour and ETA while hiding diagnostic IDs and file details', async () => {
+  const f = fixture({ mode: 'summary', printers: [printer({ activeRun: { id: 'raw-run-uuid', state: 'running',
+    recipe: recipe({ sku: 'SIDEWINDER-GLK', title: 'Sidewinder', sourceFileName: 'raw-checksum-file.gcode.3mf',
+      selectedVariant: { variantTitle: 'Tan' } }) }, status: { state: 'printing', observedAt: timestamp,
+    jobKey: 'raw-job-uuid', progress: 25, remainingSeconds: 79 * 60, lanConnected: true, developerModeConfirmed: true,
+    dispatchEnabled: true, controllerAvailable: true, controllerOwner: 'Development' } })] });
+  await f.refresh(); const html = f.element('fdmPrinterCards').innerHTML, visible = visiblePrinterMarkup(html);
+  assert.match(visible, /Test H2S|printing/); assert.match(visible, /SIDEWINDER-GLK · Tan/);
+  assert.match(visible, /25% · about 1h 19m remaining/);
+  assert.doesNotMatch(visible, /LAN connected|Developer confirmed|Controlled by|raw-run-uuid|raw-job-uuid|raw-checksum-file|test-bridge|Printer settings/);
+  assert.match(html, /data-fdm-debug-only hidden/); assert.match(html, /raw-job-uuid/);
+  assert.equal(f.run('fdmPrinterUi.debug'), false);
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+});
+
+test('Debug mode switches presentation in place, preserves edits and fold choices, and persists only its boolean', async () => {
+  const f = fixture({ dispatchFlow: 'automatic', reviewReady: false }); f.state.preview = automaticPreview(); await f.refresh();
+  const diagnostic = { hidden: true }, panel = { dataset: { fdmPrinterPanel: 'off-printer' }, open: false };
+  f.state.diagnosticNodes.push(diagnostic); f.state.printerPanels.push(panel);
+  f.run('fdmPrinterUi.printerPanels.set("off-printer", false); fdmInitializeDebugMode()');
+  const original = f.element('fdmPrinterCards').innerHTML, calls = f.calls.length;
+  f.element('fdmRecipeTitle').value = 'Unsaved recipe';
+  f.context.document.activeElement = { value: '3', dataset: { fdmFailureField: 'goodQuantity' }, type: 'number' };
+  f.element('fdmPrintersDebug').listeners.get('click')();
+  assert.equal(f.run('fdmPrinterUi.debug'), true); assert.equal(diagnostic.hidden, false); assert.equal(panel.open, true);
+  assert.equal(f.element('fdmPrintersDebug').attributes['aria-pressed'], 'true');
+  assert.equal(f.element('fdmPrinterCards').innerHTML, original, 'switching does not rebuild any form');
+  assert.equal(f.context.document.activeElement.value, '3'); assert.equal(f.element('fdmRecipeTitle').value, 'Unsaved recipe');
+  assert.equal(f.calls.length, calls, 'the Debug switch makes no server or printer request');
+  f.run('fdmRememberPrinterPanel({target:{tagName:"DETAILS",dataset:{fdmPrinterPanel:"off-printer"},open:true}})');
+  assert.equal(f.run('fdmPrinterUi.printerPanels.get("off-printer")'), false, 'debug expansion does not replace the operator’s normal fold choice');
+  assert.deepEqual([...f.storage.entries()], [['fdmPrinters.debug.v1', 'true']]);
+  const restored = fixture({ storage: f.storage }); await restored.refresh();
+  assert.equal(restored.run('fdmPrinterUi.debug'), true);
+  assert.doesNotMatch(restored.element('fdmPrinterCards').innerHTML, /data-fdm-debug-only hidden/);
+  f.element('fdmPrintersDebug').listeners.get('click')();
+  assert.equal(diagnostic.hidden, true); assert.equal(panel.open, false);
+  assert.equal(f.element('fdmPrintersDebug').attributes['aria-pressed'], 'false');
+});
+
+test('Debug mode works without storage and critical blockers and required AMS choices remain in simple view', async () => {
+  const f = fixture({ dispatchFlow: 'automatic', reviewReady: false });
+  f.state.preview = automaticPreview({ startNext: { filamentOptions: [{ recipeId: 'recipe-1', requiresMapping: true,
+    requiredFilaments: [{ filamentIndex: 1, label: 'Black PLA', choices: [feed(), feed({ slotId: 1 })] }] }] } });
+  await f.refresh(); const visible = visiblePrinterMarkup(f.element('fdmPrinterCards').innerHTML);
+  assert.match(visible, /Choose an AMS slot/); assert.match(visible, /autoFilamentRoute:1/);
+  assert.match(visible, /Choose the AMS slot for each file filament/);
+  f.state.storageFails = true; f.run('fdmToggleDebugMode()'); assert.equal(f.run('fdmPrinterUi.debug'), true);
+  f.run('fdmToggleDebugMode()'); assert.equal(f.run('fdmPrinterUi.debug'), false);
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+  const failed = fixture({ printers: [failurePrinter()] }); await failed.refresh();
+  const recovery = visiblePrinterMarkup(failed.element('fdmPrinterCards').innerHTML);
+  assert.match(recovery, /Good parts recovered|good parts/i); assert.match(recovery, /Retry|Return remaining parts/i);
+});
+
+test('simple automatic mode retains one concise bed-clear instruction and hides verbose ready help', async () => {
+  const f = fixture({ dispatchFlow: 'automatic', reviewReady: false }); f.state.preview = automaticPreview(); await f.refresh();
+  const visible = visiblePrinterMarkup(f.element('fdmPrinterCards').innerHTML);
+  assert.match(visible, /Clear the bed before printing\./);
+  assert.doesNotMatch(visible, /The selected job will be sent and started automatically|Reload print request|Change recipe setup|No slicing needed|test-part\.3mf/);
+  assert.match(visible, /PRINT NEXT/); assert.match(visible, /TEST-PART/);
+});
+
+test('simple view keeps uncertain-request recovery and required recipe inputs available', async () => {
+  const f = fixture({ dispatchFlow: 'automatic', reviewReady: false }); f.state.preview = automaticPreview(); await f.refresh();
+  f.run('fdmPrinterUi.receipts.set(fdmCycleKey(fdmPrinterUi.printers[0]), { phase:"uncertain",sendOnly:true,message:"Check the previous request" }); fdmRenderPrinters()');
+  const visible = visiblePrinterMarkup(f.element('fdmPrinterCards').innerHTML);
+  assert.match(visible, /Check the previous request/); assert.match(visible, /Reload print request/);
+  f.fillRecipe();
+  assert.equal(f.element('fdmRecipeEditor').hidden, false);
+  assert.equal(f.element('fdmRecipeSourceUrl').hidden, false);
+  assert.equal(f.element('fdmRecipeSourceName').hidden, false);
+  assert.equal(f.element('fdmRecipeQuantity').hidden, false);
+  assert.ok(f.calls.every(call => call.method === 'GET'));
+});
+
 test('loading, polling and restoring an interrupted request never send a printer command', async () => {
   const storage = new Map([['fdmPrinters.clearNext.v1', JSON.stringify([{ printerId: 'test-h2s', cycleId: 'test-cycle-1',
     idempotencyKey: '11111111-1111-4111-8111-111111111111', phase: 'pending' }])]]);
@@ -117,8 +212,8 @@ test('remaining time uses hours and minutes on both the FDM queue and printer da
   }
 });
 
-test('recorded failures stay visible after refresh with recovered quantities and safely escaped reasons', async () => {
-  const f = fixture();
+test('recorded failure history is available in Debug mode with recovered quantities and safely escaped reasons', async () => {
+  const f = fixture({ debug: true });
   f.state.data.runs = [{ id: 'failed-run', printerId: 'test-h2s', state: 'cleared', failedAt: timestamp,
     failedBy: 'Operator', failureAction: 'requeue', goodQuantity: 1, failureReason: '<img src=x onerror=alert(1)>',
     recipe: { title: 'Test plate', quantityPerPlate: 5, selectedVariant: { variantTitle: 'Black' } } }];
@@ -261,7 +356,7 @@ test('compact unavailable rows keep native keyboard disclosure semantics and esc
 test('printer cards distinguish live LAN/developer access from queue enablement', async () => {
   const status = { state: 'idle', observedAt: timestamp, lanConnected: true, developerModeConfirmed: true,
     printingEnabled: true, dispatchEnabled: true, controllerAvailable: true };
-  const f = fixture({ printers: [printer({ status })] }); await f.refresh();
+  const f = fixture({ debug: true, printers: [printer({ status })] }); await f.refresh();
   let html = f.element('fdmPrinterCards').innerHTML;
   assert.match(html, /data-fdm-mode="lan" data-tone="ready">LAN connected/);
   assert.match(html, /data-fdm-mode="developer" data-tone="ready">Developer confirmed/);
@@ -289,10 +384,10 @@ test('monitoring-only modes cannot start a print despite an optimistic server pr
 });
 
 test('stale and unknown mode evidence is never shown as confirmed LAN/developer access', async () => {
-  const legacy = fixture(); await legacy.refresh();
+  const legacy = fixture({ debug: true }); await legacy.refresh();
   assert.match(legacy.element('fdmPrinterCards').innerHTML, /LAN unconfirmed/);
   assert.match(legacy.element('fdmPrinterCards').innerHTML, /Developer unconfirmed/);
-  const f = fixture({ mode: 'summary', printers: [printer({ status: { state: 'finished', observedAt: '2026-12-15T11:58:00.000Z',
+  const f = fixture({ debug: true, mode: 'summary', printers: [printer({ status: { state: 'finished', observedAt: '2026-12-15T11:58:00.000Z',
     lanConnected: true, developerModeConfirmed: true, printingEnabled: true, dispatchEnabled: true } })] });
   await f.refresh(); const html = f.element('fdmPrinterCards').innerHTML;
   assert.match(html, /LAN status stale/); assert.match(html, /Developer status unconfirmed/);
@@ -319,7 +414,7 @@ test('disabled queue printers cannot transfer files even if their preview says s
 });
 
 test('a foreign shared controller is visible and prevents Clear & Next even with an old enabled response', async () => {
-  const f = fixture({ printers: [printer({ status: { state: 'idle', observedAt: timestamp,
+  const f = fixture({ debug: true, printers: [printer({ status: { state: 'idle', observedAt: timestamp,
     controllerAvailable: false, controllerOwner: 'Production' } })] });
   await f.refresh();
   const html = f.element('fdmPrinterCards').innerHTML;
@@ -338,14 +433,14 @@ test('a foreign shared controller is visible and prevents Clear & Next even with
 });
 
 test('controller ownership is escaped and remains read only in the queue summary', async () => {
-  const f = fixture({ mode: 'summary', printers: [printer({ status: { state: 'idle', observedAt: timestamp,
+  const f = fixture({ debug: true, mode: 'summary', printers: [printer({ status: { state: 'idle', observedAt: timestamp,
     controllerAvailable: false, controllerOwner: '<img src=x onerror=alert(1)>' } })] });
   await f.refresh();
   const html = f.element('fdmPrinterCards').innerHTML;
   assert.match(html, /Controlled by &lt;img src=x onerror=alert\(1\)&gt;/);
   assert.doesNotMatch(html, /<img|data-fdm-clear-next|data-fdm-reconcile/);
   assert.ok(f.calls.every(call => call.method === 'GET'));
-  const legacy = fixture(); await legacy.refresh();
+  const legacy = fixture({ debug: true }); await legacy.refresh();
   assert.doesNotMatch(legacy.element('fdmPrinterCards').innerHTML, /data-fdm-controller-status/);
   assert.equal(legacy.run('fdmPrinterControl(fdmPrinterUi.printers[0]).enabled'), true);
 });
@@ -1024,7 +1119,7 @@ test('reading prepared file filaments is explicit, coalesces taps and reloads th
   assert.deepEqual(f.calls.filter(call => call.method === 'POST').map(call => call.url), ['/api/fdm/recipes/recipe-1/inspect']);
   complete(); await first;
   assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").recipeId'), 'recipe-1');
-  assert.match(f.element('fdmPrintersStatus').textContent, /File filaments read.*No print was started/);
+  assert.match(f.element('fdmPrintersStatus').textContent, /File checked\. Review its filament slots/);
   assert.doesNotMatch(f.calls.map(call => call.url).join(' '), /clear-next/);
 });
 
@@ -1120,7 +1215,8 @@ test('compact queues prefer an existing sliced single-part recipe over slicing a
     await f.refresh();
     assert.equal(f.run('fdmPrinterUi.reviews.get("test-h2s").recipeId'), 'ready-one');
     const html = f.element('fdmPrinterCards').innerHTML;
-    assert.match(html, /data-fdm-batch-plan>Plate plan: 5 plates × 1 part\. Clear the bed between plates\./);
+    assert.match(html, /data-fdm-batch-plan>Plate plan: 5 plates × 1 part\./);
+    assert.match(html, dispatchFlow === 'automatic' ? /Clear the bed before printing/ : /Clear the bed between plates/);
     assert.doesNotMatch(html, /class="fdm-send-next__primary" data-fdm-review-recipe/);
     assert.ok(f.calls.every(call => call.method === 'GET'), 'loading never requests a physical plate');
   }

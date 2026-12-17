@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>FDM Print Queue</title>
   <link rel="stylesheet" href="css/style.css?v=upload-feedback-20261214" />
-  <link rel="stylesheet" href="/css/fdm-printers.css?v=fdm-smaller-plates-20261217" />
+  <link rel="stylesheet" href="/css/fdm-printers.css?v=fdm-debug-view-20261217" />
   <link rel="stylesheet" href="/css/fdm-lookahead.css?v=fdm-separated-variants-20261216" />
   <script type="importmap">
     {
@@ -52,7 +52,7 @@
     </section>
 
     <section class="print-queue-panel fdm-printers-summary" aria-labelledby="fdmPrinterSummaryTitle" data-fdm-printers-mode="summary">
-      <div class="fdm-printers-toolbar"><div><h2 id="fdmPrinterSummaryTitle">FDM printers</h2><p id="fdmPrintersUpdated" class="print-queue-muted">Waiting for printer status.</p></div><a class="print-queue-status-action" href="/fdm_printers.html">Open printer dashboard</a></div>
+      <div class="fdm-printers-toolbar"><div><h2 id="fdmPrinterSummaryTitle">FDM printers</h2><p id="fdmPrintersUpdated" class="print-queue-muted" data-fdm-debug-only hidden>Waiting for printer status.</p></div><div class="fdm-printers-toolbar__actions"><button id="fdmPrintersDebug" class="fdm-debug-toggle" type="button" aria-pressed="false" aria-controls="fdmPrinterCards">Debug mode</button><a class="print-queue-status-action" href="/fdm_printers.html">Open printer dashboard</a></div></div>
       <p id="fdmPrintersStatus" class="fdm-printers-status" role="status" aria-live="polite">Loading printers…</p>
       <div id="fdmPrinterCards" class="fdm-printer-grid" aria-label="Workshop printer status"></div>
     </section>
@@ -99,7 +99,7 @@
   <script src="js/preform-task-progress.js?v=build-progress-20261214"></script>
   <script src="js/print-queue.js?v=fdm-file-handoff-20261216"></script>
   <script src="js/print-file-drop.js?v=upload-feedback-20261214"></script>
-  <script src="/js/fdm-printers.js?v=fdm-smaller-plates-20261217"></script>
+  <script src="/js/fdm-printers.js?v=fdm-debug-view-20261217"></script>
   <script src="/js/fdm-lookahead.js?v=fdm-lookahead-20261215"></script>
 </body>
 </html>

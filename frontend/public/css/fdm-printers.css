@@ -1,6 +1,14 @@
 .fdm-printers-layout { max-width: 1500px; }
 .fdm-printers-toolbar, .fdm-recipes-heading, .fdm-printer-card__head { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .fdm-printers-toolbar { margin: 18px 0; }
+.fdm-printers-toolbar__actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.fdm-printers-toolbar .fdm-debug-toggle { background: #283b50; border: 1px solid #62778d; color: #d8e5f1; }
+.fdm-printers-toolbar .fdm-debug-toggle[aria-pressed="true"] { background: #62410f; border-color: #d8a14f; color: #ffe1a8; }
+[data-fdm-debug-only][hidden] { display: none !important; }
+.fdm-printer-diagnostics dd { font-size: 13px; }
+.fdm-debug-details { overflow-wrap: anywhere; }
+html.theme-light .fdm-printers-toolbar .fdm-debug-toggle { background: #e8edf2; color: #31465c; border-color: #8496a8; }
+html.theme-light .fdm-printers-toolbar .fdm-debug-toggle[aria-pressed="true"] { background: #fff0d0; color: #754c05; border-color: #b88a35; }
 .fdm-printers-toolbar button, .fdm-recipes-panel button { width: auto; margin: 0; min-height: 44px; padding: 10px 16px; }
 .fdm-printers-status { margin: 8px 0 0; font-size: 15px; }
 .fdm-printers-status[data-type="error"], .fdm-printer-request[data-type="error"] { color: #ffaba5; }
