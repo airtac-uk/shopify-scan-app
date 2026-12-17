@@ -78,6 +78,7 @@ const nextTurn = () => new Promise(resolve => setImmediate(resolve));
 const chooseComponent = (f, key, checked = true) => f.element('buildComponentsGroups').emit('change', {
   target: { dataset: { buildComponentKey: key }, checked },
 });
+const selectedComponentKeys = (f, operation = 'prepare') => JSON.parse(f.stored.get(`slsBuilds.componentSelection.${operation}.v2`)).selectedKeys;
 
 test('sub-part choices precede all file checks and show grouped parent and child stock locations', async () => {
   const f = fixture(); f.state.componentReview = componentReview();
@@ -91,9 +92,12 @@ test('sub-part choices precede all file checks and show grouped parent and child
   assert.match(html, /Main: B-02-C · Overstock: S-03-D/);
   assert.match(html, /Main: C-03-D · Secondary: SPARE&lt;&amp;/);
   assert.equal((html.match(/data-build-component-key=/g) || []).length, 2, 'only source children get checkboxes');
-  assert.doesNotMatch(html, /\bchecked\b/); assert.equal(f.element('buildComponentsChanged').hidden, true);
-  assert.equal(f.element('buildComponentsContinue').textContent, 'Continue with top-level files only');
-  chooseComponent(f, componentKey());
+  const inputs = html.match(/<input\b[^>]*data-build-component-key[^>]*>/g);
+  assert.doesNotMatch(inputs[0], /\bchecked\b/, 'child with overstock is initially unchecked');
+  assert.match(inputs[1], /\bchecked\b/, 'a permanent secondary location does not imply overstock');
+  assert.equal(f.element('buildComponentsChanged').hidden, true);
+  assert.equal(f.element('buildComponentsContinue').textContent, 'Continue with 4 sub-parts');
+  chooseComponent(f, componentKey()); chooseComponent(f, componentKey(10), false);
   assert.match(f.element('buildComponentsSummary').textContent, /1 of 2.*3 parts/);
   f.element('buildComponentsContinue').emit('click'); await pending;
   const selection = { fingerprint: 'chosen-snapshot', selectedKeys: [componentKey()] };
@@ -101,16 +105,40 @@ test('sub-part choices precede all file checks and show grouped parent and child
     assert.deepEqual(JSON.parse(f.calls.find(call => call.url.endsWith(endpoint)).options.body).componentSelection, selection);
   }
   assert.equal(f.element('buildComponentsDialog').open, false);
-  assert.equal(f.stored.has('slsBuilds.componentSelection.prepare.v1'), false, 'successful build clears its draft');
+  assert.equal(f.stored.has('slsBuilds.componentSelection.prepare.v2'), false, 'successful build clears its draft');
 });
 
-test('cancelling sub-parts or continuing with none never silently selects children', async () => {
+test('fresh child defaults exclude only their own nonempty overstock location and ignore old unchecked drafts', async () => {
+  const f = fixture(), review = componentReview();
+  const cases = [
+    { sku: 'OVERSTOCK', isOverstock: true, secondaryLocation: 'O-01-A', expected: false },
+    { sku: 'EMPTY-OVERSTOCK', isOverstock: true, secondaryLocation: '', expected: true },
+    { sku: 'NO-SECONDARY', isOverstock: false, secondaryLocation: '', expected: true },
+    { sku: 'PERMANENT-SECONDARY', isOverstock: false, secondaryLocation: 'S-01-A', expected: true },
+    { sku: 'WHITESPACE-ONLY', isOverstock: true, secondaryLocation: '   ', expected: true },
+  ];
+  review.groups[0].parts = cases.map((part, index) => ({ ...part, quantity: 1, key: componentKey(9, index, part.sku) }));
+  review.componentCount = cases.length; review.componentQuantity = cases.length;
+  f.state.componentReview = review;
+  f.stored.set('slsBuilds.componentSelection.prepare.v1', JSON.stringify({ scope: { operation: 'prepare' },
+    fingerprint: review.fingerprint, selectedKeys: [] }));
+  const pending = f.run('prepareSlsBuilds()'); await nextTurn();
+  assert.equal(review.groups[0].isOverstock, true, 'parent overstock must not uncheck unrelated child entries');
+  assert.deepEqual(selectedComponentKeys(f), review.groups[0].parts.filter((_, index) => cases[index].expected).map(part => part.key));
+  const inputs = f.element('buildComponentsGroups').innerHTML.match(/<input\b[^>]*data-build-component-key[^>]*>/g);
+  inputs.forEach((input, index) => assert.equal(/\bchecked\b/.test(input), cases[index].expected, cases[index].sku));
+  f.element('buildComponentsContinue').emit('click'); await pending;
+  assert.deepEqual(JSON.parse(f.calls.find(call => call.url.endsWith('/preform-build')).options.body).componentSelection.selectedKeys,
+    review.groups[0].parts.filter((_, index) => cases[index].expected).map(part => part.key));
+});
+
+test('cancelling sub-parts or explicitly clearing every choice never silently selects children', async () => {
   for (const cancel of [true, false]) {
     const f = fixture(); f.state.componentReview = componentReview();
     f.run(`savedProject = ${JSON.stringify(project('old-project'))}; activeBuildKey = 'old-project-scene';`);
     const pending = f.run('prepareSlsBuilds()'); await nextTurn();
     if (cancel) f.element('buildComponentsDialog').emit('cancel');
-    else f.element('buildComponentsContinue').emit('click');
+    else { chooseComponent(f, componentKey(10), false); f.element('buildComponentsContinue').emit('click'); }
     await pending;
     if (cancel) {
       assert.equal(f.calls.some(call => call.url.endsWith('/preform-preflight') || call.url.endsWith('/preform-build')), false);
@@ -125,7 +153,8 @@ test('orientation round trips restore checked sub-parts only for the identical f
   const first = fixture(); first.state.componentReview = componentReview();
   first.state.preflight.orientationRequired = [{ sku: 'SHIM' }];
   const pending = first.run('prepareSlsBuilds()'); await nextTurn();
-  chooseComponent(first, componentKey(10)); first.element('buildComponentsContinue').emit('click'); await pending;
+  chooseComponent(first, componentKey()); chooseComponent(first, componentKey(10), false);
+  first.element('buildComponentsContinue').emit('click'); await pending;
   assert.match(first.location.href, /print_config\.html.*walkthrough=urgent/);
   assert.equal(first.calls.some(call => call.url.endsWith('/preform-build')), false);
   for (const changed of [false, true]) {
@@ -133,11 +162,13 @@ test('orientation round trips restore checked sub-parts only for the identical f
     restored.state.componentReview = componentReview(changed ? 'changed-quantity-or-location' : 'chosen-snapshot');
     const retry = restored.run('prepareSlsBuilds()'); await nextTurn();
     const html = restored.element('buildComponentsGroups').innerHTML;
-    assert.equal((html.match(/\bchecked\b/g) || []).length, changed ? 0 : 1);
+    assert.equal((html.match(/\bchecked\b/g) || []).length, 1);
+    assert.deepEqual(selectedComponentKeys(restored), changed ? [componentKey(10)] : [componentKey()],
+      'same snapshot keeps explicit opt-in/out choices; a changed snapshot resets to stock-aware defaults');
     assert.equal(restored.element('buildComponentsChanged').hidden, !changed);
     restored.element('buildComponentsContinue').emit('click'); await retry;
     assert.deepEqual(JSON.parse(restored.calls.find(call => call.url.endsWith('/preform-build')).options.body).componentSelection,
-      { fingerprint: changed ? 'changed-quantity-or-location' : 'chosen-snapshot', selectedKeys: changed ? [] : [componentKey(10)] });
+      { fingerprint: changed ? 'changed-quantity-or-location' : 'chosen-snapshot', selectedKeys: changed ? [componentKey(10)] : [componentKey()] });
   }
 });
 
@@ -148,7 +179,8 @@ test('incoming top-ups review only the selected jobs and keep their selection th
   const pending = first.run('actOnBuild("fill_queue", {queueItemIds:[9]})'); await nextTurn();
   const scope = { operation: 'fill_queue', projectId: 'top-up', revision: 2, sceneKey: 'top-up-scene', queueItemIds: [9] };
   assert.deepEqual(JSON.parse(first.calls[0].options.body), scope);
-  chooseComponent(first, componentKey()); first.element('buildComponentsContinue').emit('click'); await pending;
+  chooseComponent(first, componentKey()); chooseComponent(first, componentKey(10), false);
+  first.element('buildComponentsContinue').emit('click'); await pending;
   assert.equal(first.calls.some(call => call.url.endsWith('/actions')), false);
   const restored = fixture({ stored: first.stored }); restored.state.componentReview = componentReview();
   restored.state.incoming = [9, 10].map(id => ({ id, sku: 'PARENT', stageKey: 'needs_printed', quantity: 2, childItems: [] }));
@@ -161,17 +193,17 @@ test('incoming top-ups review only the selected jobs and keep their selection th
   const selection = { fingerprint: 'chosen-snapshot', selectedKeys: [componentKey()] };
   assert.deepEqual(JSON.parse(restored.calls.find(call => call.url.endsWith('/preform-preflight')).options.body), { ...scope, componentSelection: selection });
   assert.deepEqual(JSON.parse(restored.calls.find(call => call.url.endsWith('/actions')).options.body).componentSelection, selection);
-  assert.equal(restored.stored.has('slsBuilds.componentSelection.fill_queue.v1'), false);
+  assert.equal(restored.stored.has('slsBuilds.componentSelection.fill_queue.v2'), false);
 });
 
 test('draft choices cannot cross project scopes even when source keys and fingerprints happen to match', async () => {
   const f = fixture(); f.state.componentReview = componentReview();
   const draft = { scope: { operation: 'fill_queue', projectId: 'another', revision: 2, sceneKey: 'another-scene', queueItemIds: [9] },
     fingerprint: 'chosen-snapshot', selectedKeys: [componentKey()] };
-  f.stored.set('slsBuilds.componentSelection.fill_queue.v1', JSON.stringify(draft));
+  f.stored.set('slsBuilds.componentSelection.fill_queue.v2', JSON.stringify(draft));
   f.run(`savedProject = ${JSON.stringify(project('chosen'))}; activeBuildKey = 'chosen-scene';`);
   const pending = f.run('actOnBuild("fill_queue", {queueItemIds:[9]})'); await nextTurn();
-  assert.doesNotMatch(f.element('buildComponentsGroups').innerHTML, /\bchecked\b/);
+  assert.deepEqual(selectedComponentKeys(f, 'fill_queue'), [componentKey(10)], 'new project uses fresh defaults, not the other project’s explicit choice');
   f.element('buildComponentsDialog').emit('cancel'); await pending;
 });
 
@@ -180,15 +212,16 @@ test('an accepted async preparation keeps its choices through refresh and consum
   f.state.postData = { success: true, task: { id: 'chosen-task', operation: 'prepare', status: 'queued' } };
   f.run('initializeBuildTasks()');
   const pending = f.run('prepareSlsBuilds()'); await nextTurn();
-  chooseComponent(f, componentKey()); f.element('buildComponentsContinue').emit('click'); await pending;
+  chooseComponent(f, componentKey()); chooseComponent(f, componentKey(10), false);
+  f.element('buildComponentsContinue').emit('click'); await pending;
   assert.equal(f.stored.get('slsBuilds.prepareTask'), 'chosen-task');
-  assert.equal(f.stored.has('slsBuilds.componentSelection.prepare.v1'), true, 'late orientation failures can still restore the draft');
+  assert.equal(f.stored.has('slsBuilds.componentSelection.prepare.v2'), true, 'late orientation failures can still restore the draft');
   const restored = fixture({ stored: f.stored }); restored.run('initializeBuildTasks()');
   await restored.state.monitorOptions.onFinished({ id: 'chosen-task', operation: 'prepare', status: 'succeeded',
     result: { success: true, project: project('async-result') } });
   assert.equal(restored.run('savedProject.id'), 'async-result');
   assert.equal(restored.calls.some(call => call.options.method === 'POST'), false, 'refresh only reads the saved result');
-  assert.equal(restored.stored.has('slsBuilds.componentSelection.prepare.v1'), false);
+  assert.equal(restored.stored.has('slsBuilds.componentSelection.prepare.v2'), false);
 });
 
 test('component errors and unsupported dialogs stop safely before file or build work', async () => {

@@ -115,7 +115,7 @@
 </main>
 <dialog id="buildComponentsDialog" class="build-preflight-dialog build-components-dialog" aria-labelledby="buildComponentsTitle" aria-describedby="buildComponentsDescription">
   <h2 id="buildComponentsTitle">Choose sub-parts for these builds</h2>
-  <p id="buildComponentsDescription">Check stock, then select only the sub-parts you need to print. Top-level model files are included automatically.</p>
+  <p id="buildComponentsDescription">Check stock, then select only the sub-parts you need to print. Parts with a recorded overstock location start unchecked. Top-level model files are included automatically.</p>
   <p id="buildComponentsChanged" class="build-components-changed" role="status" hidden>The queued parts or their stock information changed. Check the choices again.</p>
   <div id="buildComponentsGroups" class="build-component-groups"></div>
   <p id="buildComponentsSummary" class="build-components-summary" role="status" aria-live="polite"></p>
@@ -136,6 +136,6 @@
 <script src="/js/auth-guard.js"></script>
 <script src="/js/employee-shell.js"></script>
 <script src="/js/preform-task-progress.js?v=cage-review-20261214-2"></script>
-<script src="/js/print-build.js?v=build-component-choices-20261217"></script>
+<script src="/js/print-build.js?v=build-component-defaults-20261217"></script>
 </body>
 </html>

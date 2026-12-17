@@ -25,7 +25,7 @@ let buildRecovery = null;
 let buildRecoverySequence = 0;
 let otherBuildRecoverySequence = 0;
 const buildComponentDrafts = new Map();
-const buildComponentDraftKey = operation => `slsBuilds.componentSelection.${operation}.v1`;
+const buildComponentDraftKey = operation => `slsBuilds.componentSelection.${operation}.v2`;
 const $ = (id) => document.getElementById(id);
 const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
 const percent = (value) => `${Math.round((Number(value) || 0) * 100)}%`;
@@ -768,7 +768,8 @@ function confirmBuildComponents(review, scope) {
   const draft = readBuildComponentDraft(scope.operation);
   const sameScope = draft && JSON.stringify(draft.scope) === JSON.stringify(scope);
   const compatible = sameScope && draft.fingerprint === review.fingerprint;
-  const selected = new Set(compatible ? draft.selectedKeys.filter(key => parts.some(part => part.key === key)) : []);
+  const selected = new Set(compatible ? draft.selectedKeys.filter(key => parts.some(part => part.key === key))
+    : parts.filter(part => !(part.isOverstock === true && String(part.secondaryLocation || '').trim())).map(part => part.key));
   const selection = () => ({ fingerprint: review.fingerprint, selectedKeys: [...selected] });
   if (!parts.length) { rememberBuildComponentDraft(scope, selection()); return Promise.resolve(selection()); }
   const dialog = $('buildComponentsDialog');
