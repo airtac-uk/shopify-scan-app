@@ -5,11 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Part Explorer</title>
   <link rel="stylesheet" href="css/style.css" />
+  <link rel="stylesheet" href="css/part-explorer.css?v=workspace-20261218" />
   <script src="/js/theme-secret.js" defer></script>
 </head>
 <body data-enable-hid-scan="true" class="pick-list-page putting-away-page">
   <main class="pick-list-layout putting-away-layout">
-    <header class="pick-list-floating-header">
+    <header class="pick-list-floating-header part-explorer-header">
       <div class="pick-list-floating-header__top">
         <nav class="pick-list-link-row" aria-label="Part Explorer navigation">
           <a href="/pick_list.html" class="pick-list-link">Order Viewer</a>
@@ -29,28 +30,30 @@
           <div class="pick-list-input-row">
             <input id="putAwaySkuInput" type="text" placeholder="Search or scan SKU" autocomplete="off" autocapitalize="characters" aria-label="Search or scan SKU" />
             <button id="putAwayLookupBtn" type="button" title="Look Up SKU">Lookup</button>
+            <button id="putAwayClearBtn" type="button" class="part-explorer-clear-btn">Clear</button>
           </div>
           <div class="pick-list-status-row">
             <span id="putAwaySpinner" class="loader" style="display:none;"></span>
             <p id="putAwayStatus" data-type="info">Ready to scan.</p>
           </div>
-          <div id="partExplorerCatalogList" class="part-explorer-catalog-list" aria-live="polite"></div>
         </section>
-
-        <section class="put-away-actions" aria-label="Part Explorer actions">
-          <button id="putAwayClearBtn" type="button" class="pick-list-action-btn pick-list-action-btn--hold">Clear</button>
-        </section>
+        <button id="partExplorerBrowseBtn" type="button" class="part-explorer-browse-btn" aria-controls="partExplorerCatalogList" aria-expanded="true" hidden>Hide matches</button>
       </div>
     </header>
 
-    <section>
-      <div id="putAwayResults" class="put-away-list"></div>
-    </section>
+    <div id="partExplorerWorkspace" class="part-explorer-workspace">
+      <aside class="part-explorer-browser" aria-label="Matching parts">
+        <div id="partExplorerCatalogList" class="part-explorer-catalog-list" aria-live="polite"></div>
+      </aside>
+      <section id="partExplorerDetails" class="part-explorer-details" aria-label="Selected part details" tabindex="0">
+        <div id="putAwayResults" class="put-away-list"></div>
+      </section>
+    </div>
   </main>
 
   <script src="/js/auth-guard.js"></script>
   <script src="/js/employee-shell.js"></script>
   <script src="js/secondary-locations.js?v=request-clears-overstock-20261214"></script>
-  <script src="js/putting-away.js?v=cage-flags-20261214"></script>
+  <script src="js/putting-away.js?v=part-explorer-workspace-20261218"></script>
 </body>
 </html>

@@ -5,6 +5,7 @@ let partExplorerCatalogLoading = false;
 let partExplorerCatalogItems = [];
 let partExplorerSheetFetchedAt = '';
 let partExplorerSheetSkuCount = null;
+let partExplorerCatalogCollapsed = false;
 let hidBuffer = '';
 let hidLastKeyAt = 0;
 let hidBufferTimeoutId = null;
@@ -31,7 +32,7 @@ function escapeHtmlAttribute(value) {
 function focusSkuInput({ selectAll = false } = {}) {
   const input = document.getElementById('putAwaySkuInput');
   if (!input) return;
-  input.focus();
+  input.focus({ preventScroll: true });
   if (selectAll) {
     input.select();
   }
@@ -399,6 +400,15 @@ function renderPartExplorerCatalog() {
 
   const searchInput = document.getElementById('putAwaySkuInput');
   const search = String(searchInput?.value || '').trim();
+  const workspace = document.getElementById('partExplorerWorkspace');
+  workspace?.classList.toggle('has-catalog-results', Boolean(search));
+  workspace?.classList.toggle('is-catalog-collapsed', partExplorerCatalogCollapsed);
+  const browseButton = document.getElementById('partExplorerBrowseBtn');
+  if (browseButton) {
+    browseButton.hidden = !search;
+    browseButton.textContent = partExplorerCatalogCollapsed ? 'Show matches' : 'Hide matches';
+    browseButton.setAttribute('aria-expanded', String(!partExplorerCatalogCollapsed));
+  }
 
   if (!search) {
     container.innerHTML = '';
@@ -835,6 +845,8 @@ async function lookupSku(rawSku) {
 
     const data = await readJsonResponse(response, 'Failed to look up SKU');
 
+    const compactLayout = Boolean(window.matchMedia?.('(max-width: 900px), (max-height: 600px)').matches);
+    partExplorerCatalogCollapsed = compactLayout;
     addScannedItem(data.item);
     renderScannedItems();
     updateSummary({
@@ -844,7 +856,12 @@ async function lookupSku(rawSku) {
     setStatus(`${data.item.sku} loaded in Part Explorer.`, 'success');
 
     renderPartExplorerCatalog();
-    focusSkuInput();
+    const details = document.getElementById('partExplorerDetails');
+    if (details) details.scrollTop = 0;
+    if (compactLayout) {
+      document.getElementById('putAwaySkuInput')?.blur();
+      details?.scrollIntoView?.({ block: 'start', behavior: 'auto' });
+    } else focusSkuInput();
   } catch (err) {
     setStatus(`Error: ${err.message}`, 'error');
     focusSkuInput({ selectAll: true });
@@ -918,6 +935,12 @@ document.addEventListener('DOMContentLoaded', () => {
   const lookupButton = document.getElementById('putAwayLookupBtn');
   const clearButton = document.getElementById('putAwayClearBtn');
   const catalogList = document.getElementById('partExplorerCatalogList');
+  const browseButton = document.getElementById('partExplorerBrowseBtn');
+
+  browseButton?.addEventListener('click', () => {
+    partExplorerCatalogCollapsed = !partExplorerCatalogCollapsed;
+    renderPartExplorerCatalog();
+  });
 
   if (lookupButton) {
     lookupButton.addEventListener('click', () => lookupSku(resolvePartExplorerLookupSku(input?.value || '')));
@@ -935,7 +958,10 @@ document.addEventListener('DOMContentLoaded', () => {
   if (input) {
     input.addEventListener('focus', () => focusSkuInput({ selectAll: true }));
     input.addEventListener('click', () => focusSkuInput({ selectAll: true }));
-    input.addEventListener('input', renderPartExplorerCatalog);
+    input.addEventListener('input', () => {
+      partExplorerCatalogCollapsed = false;
+      renderPartExplorerCatalog();
+    });
     input.addEventListener('keydown', (event) => {
       if (event.key === 'Escape') {
         input.value = '';
