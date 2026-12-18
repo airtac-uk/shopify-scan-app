@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createPreformCaging } = require('../preformCaging');
 const { withPreformProgress } = require('../preformProgress');
+const { createPreformCandidatePlanner } = require('../preformCandidatePlanner');
 
 const clone = value => JSON.parse(JSON.stringify(value));
 const axes = ['x', 'y', 'z'];
@@ -211,6 +212,20 @@ function minimumSeparation(models) {
   return gap;
 }
 
+async function packAcrossFreshScenes(requested, options) {
+  const rounds = [], fitted = [];
+  let pending = requested;
+  while (pending.length) {
+    assert(rounds.length < requested.length, 'Every fresh build must make progress');
+    const f = fixture(options), result = await f.pack(pending);
+    assert(result.buildJobs.length > 0);
+    rounds.push(f); fitted.push(...result.buildJobs); pending = result.overflowJobs;
+  }
+  assert.deepEqual(fitted.map(value => value.instanceName).sort(), requested.map(value => value.instanceName).sort());
+  assert.equal(new Set(fitted.map(value => value.instanceName)).size, requested.length);
+  return { rounds, fitted };
+}
+
 test('PreForm packs cage contents in the final scene at 1.5 mm, then selects each whole cage once', async () => {
   const f = fixture(), jobs = Array.from({ length: 8 }, () => job('TINY', { requiresCage: true }));
   const result = await f.pack(jobs);
@@ -321,18 +336,24 @@ test('populated scenes are rejected before any import or mutation, including ord
   }
 });
 
-test('a singleton blocked by completed cages is deferred cleanly instead of being reported too large', async () => {
+test('a complete SKU batch blocked by earlier cages stays together for the next fresh build', async () => {
   const f = fixture({ internalCapacity: 3 });
   const requested = [job('FIRST', { requiresCage: true }), job('FIRST', { requiresCage: true }),
     job('SECOND', { requiresCage: true }), job('SECOND', { requiresCage: true }), job('NORMAL')];
   const progress = [];
   const result = await withPreformProgress(value => progress.push(value), () => f.pack(requested));
-  assert.equal(result.buildJobs.length, 4);
-  assert.equal(result.overflowJobs.length, 1);
-  assert.equal(result.overflowJobs[0].sku, 'SECOND');
-  assert.equal(result.overflowJobs[0].modelId, undefined);
-  assert.equal(result.overflowJobs[0].cageModelId, undefined);
-  assert.equal(f.scene.models.length, 4);
+  assert.equal(result.buildJobs.length, 3);
+  assert.equal(result.overflowJobs.length, 2);
+  assert(result.overflowJobs.every(value => value.sku === 'SECOND' && !value.modelId && !value.cageModelId));
+  assert.equal(f.scene.models.length, 3);
+  assert.deepEqual(f.scene.groups.map(group => group.name), ['FIRST x2']);
+  assert.deepEqual(f.calls.filter(call => call.path === '/v1/scene/model/auto-pack/'
+    && call.body.packing_mode === 'PACK_VOLUME').map(call => call.body.model_ids.length), [2, 2],
+  'A crowded scene must not retry singleton fragments of the second SKU');
+  const next = fixture({ internalCapacity: 3 }), later = await next.pack(result.overflowJobs);
+  assert.equal(later.buildJobs.length, 2);
+  assert.equal(later.overflowJobs.length, 0);
+  assert.deepEqual(next.scene.groups.map(group => group.name), ['SECOND x2']);
   const names = [...result.buildJobs, ...result.overflowJobs].map(value => value.instanceName);
   assert.deepEqual([...names].sort(), requested.map(value => value.instanceName).sort());
   assert.equal(new Set(names).size, requested.length);
@@ -439,15 +460,13 @@ test('cage fit failures split batches and account for every real part', async ()
 });
 
 test('a partial native internal pack retries smaller cages without losing or repeating any part', async () => {
-  const f = fixture({ partialInternalPack: true });
   const jobs = Array.from({ length: 7 }, () => job('SMALL', { requiresCage: true }));
-  const result = await f.pack(jobs);
-  assert.equal(result.buildJobs.length, jobs.length);
-  assert.equal(new Set(result.buildJobs.map(value => value.modelId)).size, jobs.length);
-  assert.equal(f.scene.models.length, jobs.length);
-  assert(f.scene.groups.every(group => group.model_ids.length <= 2));
-  assert.equal(f.scenes.size, 1);
-  assert.equal(f.calls.some(call => call.path === '/v1/scene/model/translate/'), false);
+  const { rounds, fitted } = await packAcrossFreshScenes(jobs, { partialInternalPack: true });
+  assert.equal(fitted.length, jobs.length);
+  assert.equal(rounds.reduce((sum, f) => sum + f.scene.models.length, 0), jobs.length);
+  assert(rounds.flatMap(f => f.scene.groups).every(group => group.model_ids.length <= 2));
+  assert(rounds.every(f => f.scenes.size === 1));
+  assert.equal(rounds.flatMap(f => f.calls).some(call => call.path === '/v1/scene/model/translate/'), false);
 });
 
 test('a single part rejected by native caging retains the cause without blaming its orientation', async () => {
@@ -523,15 +542,47 @@ test('physical labels show the contents of each balanced cage rather than the en
 });
 
 test('a native fit rejection caused by the physical label splits the cage and never prints it bare', async () => {
-  const f = fixture({ labelFitFailure: body => body.generate_mesh_label === true && body.model_ids.length > 2 });
-  const result = await f.pack(Array.from({ length: 7 }, () => job('LABELED-PART', { requiresCage: true })));
-  assert.equal(result.buildJobs.length, 7);
-  assert.equal(f.scene.models.length, 7);
-  assert.equal(f.scene.groups.length, 4);
-  assert(f.scene.groups.every(group => group.model_ids.length <= 2));
-  assert(result.buildJobs.every(value => value.cageSettings.embossedLabel === true));
-  assert(f.calls.some(call => call.path === '/v1/scene/model/cage/' && call.body.model_ids.length === 7));
-  assert(f.calls.filter(call => call.path === '/v1/scene/model/cage/').every(call => call.body.generate_mesh_label === true));
+  const requested = Array.from({ length: 7 }, () => job('LABELED-PART', { requiresCage: true }));
+  const { rounds, fitted } = await packAcrossFreshScenes(requested,
+    { labelFitFailure: body => body.generate_mesh_label === true && body.model_ids.length > 2 });
+  const cages = rounds.flatMap(f => f.scene.groups), calls = rounds.flatMap(f => f.calls);
+  assert.equal(fitted.length, 7);
+  assert.equal(cages.length, 4);
+  assert(cages.every(group => group.model_ids.length <= 2));
+  assert(fitted.every(value => value.cageSettings.embossedLabel === true));
+  assert(calls.some(call => call.path === '/v1/scene/model/cage/' && call.body.model_ids.length === 7));
+  assert(calls.filter(call => call.path === '/v1/scene/model/cage/').every(call => call.body.generate_mesh_label === true));
+});
+
+test('automatic candidates pool one shim cage across adapter body spill and retain every parent contribution', async () => {
+  const requested = [];
+  for (let index = 0; index < 11; index++) {
+    const planning = { familyKey: 'ADAPTER', bundleKey: `adapter:${index}`, queuedAt: '2026-12-18' };
+    requested.push(job('ADAPTER', { queueItemIds: [index + 1], planning,
+      planningEstimate: { massKg: .1, envelopeMl: 20, confidence: 'native' } }));
+    for (let shim = 0; shim < 2; shim++) requested.push(job('SHIM', { queueItemIds: [index + 1], planning,
+      requiresCage: true, planningEstimate: { massKg: .02, envelopeMl: 2, confidence: 'native' } }));
+  }
+  const planner = createPreformCandidatePlanner({ jobs: requested, options: { targetMassKg: .5 } });
+  const fitted = [], scenes = [];
+  while (planner.remainingCount) {
+    assert(scenes.length < requested.length);
+    let bodies = 0;
+    const f = fixture({ fitsRoot: ({ group }) => Boolean(group) || ++bodies <= 4 });
+    const offer = planner.next(), packed = await f.pack(offer.jobs);
+    planner.recordResult({ offered: offer.jobs, buildJobs: packed.buildJobs, overflowJobs: packed.overflowJobs });
+    fitted.push(...packed.buildJobs); scenes.push(f.scene);
+  }
+  assert(scenes.length > 1, 'Adapter bodies genuinely spill across multiple builds');
+  const cages = scenes.flatMap(scene => scene.groups);
+  assert.equal(cages.length, 1, 'An overflowing adapter must not get a separate two-shim cage');
+  assert.equal(cages[0].name, 'SHIM x22');
+  assert.equal(cages[0].model_ids.length, 22);
+  assert.equal(fitted.length, requested.length);
+  assert.equal(new Set(fitted.map(value => value.instanceName)).size, requested.length);
+  for (let index = 1; index <= 11; index++) {
+    assert.equal(fitted.filter(value => value.sku === 'SHIM' && value.queueItemIds[0] === index).length, 2);
+  }
 });
 
 test('a malformed native cage response cannot silently drop a recorded part', async () => {

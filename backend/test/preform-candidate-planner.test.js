@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { CANDIDATE_POLICY, assignPlanningPriorities, createPreformCandidatePlanner } = require('../preformCandidatePlanner');
+const { CANDIDATE_POLICY, assignPlanningPriorities, createPreformCandidatePlanner, getPreformCageCohortKey } = require('../preformCandidatePlanner');
 
 function copies(sku, count, extra = {}) {
   return Array.from({ length: count }, (_, index) => ({
@@ -59,8 +59,110 @@ test('cage frame and label reserves are charged once per native-sized cohort bat
 test('raw model count remains bounded even for extremely small measured caged parts', () => {
   const planner = createPreformCandidatePlanner({ jobs: copies('PIN', 3000, { requiresCage: true,
     planningEstimate: { massKg: 0.00001, envelopeMl: 0.1, confidence: 'native' } }) });
-  assert.equal(planner.next().jobs.length, 1200);
+  assert.equal(planner.next().jobs.length, 1000, 'three balanced batches stay under the 1200-model hard cap');
   assert.equal(planner.remainingCount, 3000);
+});
+
+test('an adapter spill does not divide its project-wide shim cohort into per-body cages', () => {
+  const bodies = copies('ADAPTER', 3, { planningEstimate: { massKg: 1.1, envelopeMl: 10, confidence: 'native' } })
+    .map((job, index) => ({ ...job, planning: { bundleKey: `adapter-${index}`, familyKey: 'ADAPTER', queuedAt: '2026-01-01' } }));
+  const shims = copies('SHIM', 6, { requiresCage: true,
+    planningEstimate: { massKg: .05, envelopeMl: 1, confidence: 'native' } })
+    .map((job, index) => ({ ...job, planning: { bundleKey: `adapter-${Math.floor(index / 2)}`, familyKey: 'ADAPTER', queuedAt: '2026-01-02' } }));
+  const planner = createPreformCandidatePlanner({ jobs: [...bodies, ...shims] });
+  const first = planner.next();
+  assert.deepEqual(first.jobs.map(job => job.sku), ['ADAPTER', 'ADAPTER'],
+    'the whole shim cohort defers instead of using a body batch\'s remaining budget for a few shims');
+  fit(planner, first);
+  const second = planner.next();
+  assert.equal(second.jobs.filter(job => job.sku === 'SHIM').length, 6);
+  assert.equal(second.jobs.filter(job => job.sku === 'ADAPTER').length, 1);
+  fit(planner, second);
+  assert.equal(planner.remainingCount, 0);
+  assert.equal(planner.summary().cageGrouping, 'project-sku-cohorts');
+  assert.equal(planner.summary().fittedModels, 9);
+});
+
+test('same-SKU cage contents pool across parent families, queue dates and printer windows', () => {
+  const caged = copies('FEED-LIP', 12, { requiresCage: true,
+    planningEstimate: { massKg: .001, envelopeMl: 1, confidence: 'native' } })
+    .map((job, index) => ({ ...job, planning: { familyKey: index < 2 ? 'ADAPTER-A' : 'ADAPTER-B',
+      bundleKey: `different-kit-${index}`, queuedAt: `2026-01-${index < 2 ? '01' : '02'}` } }));
+  const planner = createPreformCandidatePlanner({ jobs: [...copies('BODY', 1, { planning: { familyKey: 'ADAPTER-A' } }), ...caged] });
+  const offer = planner.next({ buildIndex: 3 });
+  assert.equal(offer.jobs.filter(job => job.requiresCage).length, 12);
+  assert.equal(offer.estimated.cageUnits, 1);
+  fit(planner, offer);
+  assert.equal(planner.remainingCount, 0);
+});
+
+test('a complete equally dated cage cohort travels with the first bodies instead of after every body batch', () => {
+  const planning = { familyKey: 'ADAPTER', queuedAt: '2026-12-18T10:00:00Z' };
+  const planner = createPreformCandidatePlanner({ jobs: [...copies('BODY', 200, { planning }),
+    ...copies('SHIM', 100, { planning, requiresCage: true,
+      planningEstimate: { massKg: .001, envelopeMl: 1, confidence: 'native' } })] });
+  const first = planner.next();
+  assert.equal(first.jobs.filter(job => job.sku === 'SHIM').length, 100);
+  assert(first.jobs.some(job => job.sku === 'BODY'));
+  assert.equal(first.jobs[0].sku, 'SHIM');
+  fit(planner, first);
+  assert.equal(planner.remainingJobs.filter(job => job.sku === 'SHIM').length, 0);
+  while (planner.remainingCount) fit(planner, planner.next());
+  assert.equal(planner.summary().fittedModels, 300);
+});
+
+test('a cohort exceeding an empty candidate is balanced instead of leaving a one-model tail', () => {
+  const planner = createPreformCandidatePlanner({ jobs: copies('SHIM', 13, { requiresCage: true,
+    planningEstimate: { massKg: .001, envelopeMl: 1, confidence: 'native' } }), options: { maxModelInstances: 12 } });
+  const counts = [];
+  while (planner.remainingCount) { const offer = planner.next(); counts.push(offer.jobs.length); fit(planner, offer); }
+  assert.deepEqual(counts, [7, 6]);
+  assert.equal(planner.summary().fittedModels, 13);
+});
+
+test('independent SKU and purpose cohorts can fit separately without being combined or fragmented', () => {
+  const planner = createPreformCandidatePlanner({ jobs: [
+    ...copies('SHIM', 10, { requiresCage: true, planningEstimate: { massKg: .15, envelopeMl: 1, confidence: 'native' } }),
+    ...copies('LIP', 10, { requiresCage: true, planningEstimate: { massKg: .15, envelopeMl: 1, confidence: 'native' } }),
+    ...copies('SHIM-stock', 1, { sku: 'SHIM', purpose: 'overstock', requiresCage: true }),
+  ] });
+  const first = planner.next();
+  assert.equal(first.jobs.filter(job => job.sku === 'SHIM' && job.purpose !== 'overstock').length, 10);
+  assert.equal(first.jobs.filter(job => job.sku === 'LIP').length, 0);
+  assert.equal(first.estimated.cageUnits, 2, 'queued and overstock shims retain separate cages');
+  fit(planner, first);
+  assert.equal(planner.next().jobs.filter(job => job.sku === 'LIP').length, 10);
+});
+
+test('prototype and awaiting cohorts retain priority over ordinary cage stock', () => {
+  const small = { requiresCage: true, planningEstimate: { massKg: .001, envelopeMl: 1, confidence: 'native' } };
+  const jobs = [...copies('STOCK', 2, small),
+    ...copies('AWAITED', 2, { ...small, planning: { awaiting: true, waitingSince: '2026-01-01' } }),
+    ...copies('PROTOTYPE', 2, { ...small, sourceType: 'custom', customFileUrl: 'https://drive.google.com/file/d/proto/view' })];
+  const planner = createPreformCandidatePlanner({ jobs, options: { maxModelInstances: 2 } });
+  const order = [];
+  while (planner.remainingCount) { const offer = planner.next(); order.push(offer.jobs[0].sku); fit(planner, offer); }
+  assert.deepEqual(order, ['PROTOTYPE', 'AWAITED', 'STOCK']);
+});
+
+test('cage cohort identity preserves exact custom files, catalogue revisions, orientations and queued purpose', () => {
+  const catalog = { sku: 'SHIM', sourceType: 'catalog', driveFileId: 'file-1', driveModifiedTime: 'v1',
+    orientation: { x: 1, y: 2, z: 3 } };
+  const key = getPreformCageCohortKey(catalog);
+  for (const changed of [{ driveFileId: 'file-2' }, { driveModifiedTime: 'v2' }, { purpose: 'overstock' },
+    { orientation: { x: 1, y: 2, z: 4 } }, { sourceType: 'custom', customFileUrl: 'https://drive.google.com/file/d/file-1/view' }]) {
+    assert.notEqual(getPreformCageCohortKey({ ...catalog, ...changed }), key);
+  }
+  assert.equal(getPreformCageCohortKey({ ...catalog, localPath: '/old/cache.stl' }),
+    getPreformCageCohortKey({ ...catalog, localPath: '/new/cache.stl' }), 'same Drive revision can use another local cache path');
+  const custom = { sourceType: 'custom', customFileUrl: 'https://drive.google.com/file/d/MiXeD_42/view' };
+  assert.equal(getPreformCageCohortKey(custom), getPreformCageCohortKey({ ...custom,
+    customFileUrl: 'https://drive.google.com/open?id=MiXeD_42' }));
+  assert.equal(getPreformCageCohortKey({ ...custom, localPath: '/old/upload.stl' }),
+    getPreformCageCohortKey({ ...custom, localPath: '/new/upload.stl', driveFileId: 'MiXeD_42' }),
+    'the exact custom Drive file remains authoritative across saved cache paths');
+  assert.notEqual(getPreformCageCohortKey(custom), getPreformCageCohortKey({ ...custom,
+    customFileUrl: 'https://drive.google.com/open?id=mixed_42' }));
 });
 
 test('unknown files consume real budgets and only a bounded number of copies are admitted', () => {

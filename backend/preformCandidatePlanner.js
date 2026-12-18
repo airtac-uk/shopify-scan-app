@@ -1,7 +1,8 @@
 const { CAGE_POLICY } = require('./preformCagePolicy');
+const { isCustomPreformFile, getCustomPreformFileKey } = require('./preformFilePreflight');
 
 const CANDIDATE_POLICY = Object.freeze({
-  version: 1,
+  version: 2,
   batchSize: 4,
   targetMassKg: 1.2,
   targetMassDensity: 0.3,
@@ -31,8 +32,18 @@ const jobName = job => typeof job?.instanceName === 'string' && job.instanceName
 const purpose = job => job?.purpose === 'overstock' ? 'overstock' : 'queued';
 const sourceKey = job => String(job?.planningEstimate?.key || job?.planningEstimate?.sourceKey
   || job?.driveFileId || job?.localPath || job?.customFileUrl || job?.sku || jobName(job) || '');
-const cageKey = job => job?.sourceType === 'custom'
-  ? `CUSTOM:${job.customFileUrl || job.title || sourceKey(job)}` : `${purpose(job)}:${normalizeSku(job?.sku) || sourceKey(job)}`;
+function getPreformCageCohortKey(job = {}) {
+  const custom = isCustomPreformFile(job);
+  const identity = custom ? getCustomPreformFileKey(job) : normalizeSku(job.sku) || sourceKey(job);
+  const file = job.file || job.driveFile || {};
+  const fileId = custom && identity.startsWith('DRIVEFILE:') ? identity : job.driveFileId || file.id;
+  const geometry = fileId ? ['drive', fileId, job.driveModifiedTime || file.modifiedTime || '', job.driveFileSize || file.size || '']
+    : ['local', job.localPath || job.planningEstimate?.key || job.planningEstimate?.sourceKey || ''];
+  return JSON.stringify([custom ? 'custom' : 'catalog', purpose(job),
+    identity, geometry,
+    job.orientationSource || '', job.orientation ? [job.orientation.x, job.orientation.y, job.orientation.z] : null]);
+}
+const cageKey = getPreformCageCohortKey;
 const families = job => unique([job?.planning?.familyKey, ...(Array.isArray(job?.planning?.familyKeys) ? job.planning.familyKeys : []),
   job?.rootSku, job?.parentSku]);
 const clamp = (value, minimum, maximum) => Math.min(maximum, Math.max(minimum, value));
@@ -179,10 +190,13 @@ function createPreformCandidatePlanner({ jobs = [], packingConfig = {}, options 
     const activeFamilies = new Set(windows.get(batchIndex) || []);
     const bundleRanks = new Map();
     for (const entry of pending.values()) {
+      if (entry.job.requiresCage) continue;
       const key = entry.job.planning?.bundleKey;
       if (key) bundleRanks.set(key, Math.min(bundleRanks.get(key) ?? Infinity, entry.index));
     }
-    const familyMatch = entry => families(entry.job).some(key => activeFamilies.has(key));
+    // Cage contents are pooled across the project. Their parent adapter's
+    // bundle/four-printer window must not split that pool into little cages.
+    const familyMatch = entry => entry.job.requiresCage || families(entry.job).some(key => activeFamilies.has(key));
     const category = entry => entry.job.sourceType === 'custom' && purpose(entry.job) !== 'overstock' ? 0
       : entry.job.planning?.awaiting === true ? 1
         : purpose(entry.job) === 'overstock' ? 3 : 2;
@@ -207,49 +221,81 @@ function createPreformCandidatePlanner({ jobs = [], packingConfig = {}, options 
       if (!aForced && !bForced && familyMatch(a) !== familyMatch(b)) return Number(familyMatch(b)) - Number(familyMatch(a));
       const queued = compareTime(a.job.planning?.queuedAt || a.job.createdAt, b.job.planning?.queuedAt || b.job.createdAt);
       if (queued) return queued;
-      const aRank = bundleRanks.get(a.job.planning?.bundleKey) ?? a.index;
-      const bRank = bundleRanks.get(b.job.planning?.bundleKey) ?? b.index;
+      // When equally urgent work arrived together, offer the complete cage
+      // cohort first so repeated body batches do not postpone it to the end.
+      const cage = Number(Boolean(b.job.requiresCage)) - Number(Boolean(a.job.requiresCage));
+      if (cage) return cage;
+      const aRank = a.job.requiresCage ? a.index : bundleRanks.get(a.job.planning?.bundleKey) ?? a.index;
+      const bRank = b.job.requiresCage ? b.index : bundleRanks.get(b.job.planning?.bundleKey) ?? b.index;
       return aRank - bRank || b.overflowCount - a.overflowCount || a.index - b.index;
     }
     let ordered = [...pending.values()].sort(compare);
-    if (!activeFamilies.size && ordered.length) {
+    const anchor = ordered.find(entry => !entry.job.requiresCage);
+    if (!activeFamilies.size && anchor) {
       // An anchor is a preference for this printer batch, not an allocation or
       // a spatial arrangement. Urgent jobs still sort ahead of family affinity.
-      for (const key of families(ordered[0].job).slice(0, policy.maxAnchorFamilies)) activeFamilies.add(key);
+      for (const key of families(anchor.job).slice(0, policy.maxAnchorFamilies)) activeFamilies.add(key);
       ordered = ordered.sort(compare);
     }
     const budget = { targetMassKg, offeredMassKg: targetMassKg * offerMassFactor * expansion,
       envelopeMl: envelopeBudgetMl * expansion, packingUnits: Math.floor(policy.maxOrdinaryUnits * expansion),
       modelInstances: policy.maxModelInstances, unknownPerSource: policy.maxUnknownPerSource,
       unknownModels: policy.maxUnknownModels };
-    const selected = [], unknownCounts = new Map(), cohortCounts = new Map();
-    let costs = totalEstimate([]), isolatedOversize = false;
+    const selected = [], cohorts = new Map(), groups = [];
     for (const entry of ordered) {
-      if (selected.length === budget.modelInstances) break;
+      if (!entry.job.requiresCage) { groups.push([entry]); continue; }
+      const key = cageKey(entry.job);
+      if (!cohorts.has(key)) { const group = []; cohorts.set(key, group); groups.push(group); }
+      cohorts.get(key).push(entry);
+    }
+    const emptyState = () => ({ costs: totalEstimate([]), unknownCounts: new Map(), cohortCounts: new Map(), isolatedOversize: false });
+    const cloneState = state => ({ costs: { ...state.costs }, unknownCounts: new Map(state.unknownCounts),
+      cohortCounts: new Map(state.cohortCounts), isolatedOversize: state.isolatedOversize });
+    function admit(entry, state) {
+      const { costs, unknownCounts, cohortCounts } = state;
+      if (state.isolatedOversize || costs.models >= budget.modelInstances) return false;
       const job = entry.job, value = estimate(job), source = sourceKey(job), key = cageKey(job);
       const cohortCount = job.requiresCage ? cohortCounts.get(key) || 0 : 0;
-      const newCage = job.requiresCage && cohortCount % CAGE_POLICY.maximumPartsPerCage === 0;
+      const newCage = Boolean(job.requiresCage && cohortCount % CAGE_POLICY.maximumPartsPerCage === 0);
       const massIncrement = value.massKg + (newCage ? value.cageOverheadMassKg : 0);
       const envelopeIncrement = value.envelopeMl + (newCage ? value.cageOverheadMl : 0);
       const unitsIncrement = job.requiresCage ? Number(newCage) : 1;
       if (value.unknown && ((unknownCounts.get(source) || 0) >= budget.unknownPerSource
-        || costs.unknownModels >= budget.unknownModels)) continue;
-      if (costs.packingUnits + unitsIncrement > budget.packingUnits) continue;
+        || costs.unknownModels >= budget.unknownModels)) return false;
+      if (costs.packingUnits + unitsIncrement > budget.packingUnits) return false;
       const softExceeded = costs.massKg + massIncrement > budget.offeredMassKg + 1e-9
         || costs.envelopeMl + envelopeIncrement > budget.envelopeMl + 1e-6;
-      if (softExceeded && selected.length) continue;
+      if (softExceeded && costs.models) return false;
       // An oversized first candidate gets its native fit test alone. Estimates
       // never reject a long, Z-rotatable part or discard a queued model.
-      isolatedOversize = softExceeded;
-      selected.push(job);
+      state.isolatedOversize = softExceeded;
       costs.massKg += massIncrement; costs.usefulMassKg += value.massKg;
       costs.envelopeMl += envelopeIncrement; costs.packingUnits += unitsIncrement;
       costs.ordinaryUnits += Number(!job.requiresCage); costs.cageUnits += Number(newCage);
       costs.unknownModels += Number(value.unknown); costs.models++;
       if (value.unknown) unknownCounts.set(source, (unknownCounts.get(source) || 0) + 1);
       if (job.requiresCage) cohortCounts.set(key, cohortCount + 1);
-      if (isolatedOversize) break;
+      return true;
     }
+    let state = emptyState();
+    for (const group of groups) {
+      if (state.costs.models === budget.modelInstances || state.isolatedOversize) break;
+      let batch = group;
+      if (group[0].job.requiresCage) {
+        // Only split a cohort when it exceeds an empty candidate's bounded
+        // budget. Balance those batches so a hard cap does not leave a tiny tail.
+        const capacity = emptyState();
+        let count = 0;
+        for (const entry of group) { if (!admit(entry, capacity)) break; count++; }
+        if (!count) continue;
+        if (count < group.length) batch = group.slice(0, Math.ceil(group.length / Math.ceil(group.length / count)));
+      }
+      const trial = cloneState(state);
+      if (!batch.every(entry => admit(entry, trial))) continue;
+      state = trial;
+      selected.push(...batch.map(entry => entry.job));
+    }
+    const { costs, isolatedOversize } = state;
     const offer = { jobs: selected, deferredCount: pending.size - selected.length, budget, batchIndex,
       buildIndex, expansion, isolatedOversize, estimated: Object.fromEntries(Object.entries(costs).map(([key, value]) => [key, round(value)])),
       familyKeys: [...activeFamilies] };
@@ -280,7 +326,7 @@ function createPreformCandidatePlanner({ jobs = [], packingConfig = {}, options 
       else { entry.deferredBuilds++; if (overflowSet.has(name)) entry.overflowCount++; }
     }
     const anchors = new Set(windows.get(offer.batchIndex) || []);
-    for (const job of fitted) for (const key of families(job)) {
+    for (const job of fitted.filter(job => !job.requiresCage)) for (const key of families(job)) {
       if (anchors.size < policy.maxAnchorFamilies) anchors.add(key);
     }
     windows.set(offer.batchIndex, anchors);
@@ -327,6 +373,7 @@ function createPreformCandidatePlanner({ jobs = [], packingConfig = {}, options 
     get policy() { return { ...policy }; },
     summary() {
       return { version: policy.version, batchSize: policy.batchSize, requestedModels: sources.length,
+        cageGrouping: 'project-sku-cohorts',
         fittedModels: sources.length - pending.size, remainingModels: pending.size, buildCount: history.length,
         targetMassKg: round(targetMassKg), offerMassFactor: round(offerMassFactor),
         maximumOfferedModels: Math.max(0, ...history.map(event => event.offered)),
@@ -335,4 +382,4 @@ function createPreformCandidatePlanner({ jobs = [], packingConfig = {}, options 
   };
 }
 
-module.exports = { CANDIDATE_POLICY, assignPlanningPriorities, createPreformCandidatePlanner };
+module.exports = { CANDIDATE_POLICY, assignPlanningPriorities, createPreformCandidatePlanner, getPreformCageCohortKey };

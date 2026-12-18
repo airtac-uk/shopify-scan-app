@@ -1,5 +1,6 @@
 const { CAGE_POLICY, planCageBatches } = require('./preformCagePolicy');
 const { reportPreformProgress } = require('./preformProgress');
+const { getPreformCageCohortKey } = require('./preformCandidatePlanner');
 
 // All parts and cages remain in the final scene. Native PreForm arranges each
 // current batch, creates its cage, then packs all whole cages and ordinary parts
@@ -11,7 +12,7 @@ function cleanCageJob(job) {
 }
 
 function createPreformCaging({ request, getScene, importModel, deleteModel,
-  partitionPackResult, partKey, partLabel, lockMode, refreshScene: defaultRefreshScene, validateCage, validateScene }) {
+  partitionPackResult, partLabel, lockMode, refreshScene: defaultRefreshScene, validateCage, validateScene }) {
   const label = job => job.sku || job.title || partLabel(job);
   const fail = (message, code = 'PREFORM_CAGE_INVALID', status = 502) => {
     const error = new Error(message); error.code = code; error.status = status; return error;
@@ -148,6 +149,13 @@ function createPreformCaging({ request, getScene, importModel, deleteModel,
         // half must not obstruct the native arrangement of the current half.
         for (const id of memberIds) await deleteModel(sceneId, id);
         templates.clear();
+        // A previous cage can crowd this scene without the new batch being
+        // intrinsically too large. Keep the whole batch for a fresh build;
+        // splitting here creates tiny cages for an adapter's trailing parts.
+        if (units.length) {
+          overflowJobs.push(...sourceJobs.map(cleanCageJob));
+          return;
+        }
         if (sourceJobs.length === 1) overflowJobs.push(cleanCageJob(sourceJobs[0]));
         else {
           const middle = Math.ceil(sourceJobs.length / 2);
@@ -180,7 +188,7 @@ function createPreformCaging({ request, getScene, importModel, deleteModel,
     }
     const cohorts = new Map();
     for (const job of cagedJobs) {
-      const key = partKey(job);
+      const key = getPreformCageCohortKey(job);
       if (!cohorts.has(key)) cohorts.set(key, []);
       cohorts.get(key).push(job);
     }

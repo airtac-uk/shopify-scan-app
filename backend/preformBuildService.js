@@ -33,14 +33,15 @@ const PREFORM_MODEL_SPACING_MM = 4;
 const PREFORM_WALL_SPACING_MM = 5;
 const PREFORM_ROTATION_LOCK = 'LOCKED_XY_ROTATION_FREE_TRANSLATION';
 const PREFORM_PACKING_POLICY = {
-  algorithm: 'v2-bounded-native-candidates',
+  algorithm: 'v3-pooled-cage-candidates',
   grouping: 'soft-four-build-family-windows',
   candidateMassFactor: 2,
   batchSize: 4,
   packingMode: 'PACK_HEIGHT',
   savedTiltLocked: true,
   zRotationUnlocked: true,
-  caging: { sheetFlag: 'CAGE', ...CAGE_POLICY, savedTiltLocked: true, zRotationUnlocked: true },
+  caging: { sheetFlag: 'CAGE', ...CAGE_POLICY, savedTiltLocked: true, zRotationUnlocked: true,
+    batching: 'project-sku-cohorts', crowdedScene: 'defer-whole-batch' },
 };
 const PREFORM_LOG_PREFIX = '[PreForm]';
 
@@ -1701,7 +1702,7 @@ const preformNativeValidation = createPreformNativeValidation({ request: (...arg
 const preformCaging = createPreformCaging({
   request: (...args) => preformRequest(...args), getScene: getPreformScene,
   importModel: importPreformModel, deleteModel: deletePreformModel,
-  partitionPackResult: partitionPreformPackResult, partKey: getBuildPartKey,
+  partitionPackResult: partitionPreformPackResult,
   partLabel: getPreformJobLabel, lockMode: PREFORM_ROTATION_LOCK,
   validateScene: args => preformNativeValidation.validateCages(args),
   validateCage: args => preformNativeValidation.validateCage(args),
