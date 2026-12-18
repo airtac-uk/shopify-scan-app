@@ -1,5 +1,5 @@
 const crypto = require('node:crypto');
-const { canReworkSheetRow, isManualCadQueueItem, isPreformQueueItemEligible } = require('./printQueueService');
+const { canReworkSheetRow, isManualCadQueueItem, isPreformQueueItemEligible, isPreformPartFileRequired } = require('./printQueueService');
 const { isOverstockType } = require('./secondaryLocations');
 
 const skuKey = value => String(value || '').trim().toUpperCase();
@@ -18,9 +18,15 @@ function locations(row, fallback = {}) {
   return { primaryLocation, secondaryLocation, hasSecondaryLocation: Boolean(secondaryLocation),
     isOverstock: isOverstockType(row?.type || row?.typeRaw || fallback.typeRaw) };
 }
-function sourceSnapshot(item) {
+function requiresModelFile(part, row) {
+  return isPreformPartFileRequired(row ? { ...part, requiresModelFile: row.hideOwnPickRow !== true,
+    hideOwnPickRow: row.hideOwnPickRow === true } : part);
+}
+function sourceSnapshot(item, skuMap) {
+  const custom = String(item.sourceType || '').trim().toLowerCase() === 'custom';
   const part = value => ({ sku: skuKey(value.sku), parentSku: skuKey(value.parentSku),
-    quantity: quantity(value.quantity), isRework: Boolean(value.isRework) });
+    quantity: quantity(value.quantity), isRework: Boolean(value.isRework),
+    ...(!custom ? { requiresModelFile: requiresModelFile(value, skuMap.get(skuKey(value.sku))) } : {}) });
   return { ...part(item), id: Number(item.id), rootSku: skuKey(item.rootSku), sourceType: item.sourceType,
     stageKey: item.stageKey, customFileName: item.customFileName, customFileUrl: item.customFileUrl,
     childItems: (item.childItems || []).map(part) };
@@ -45,7 +51,7 @@ function createPreformComponentReview({ items = [], skuMap = new Map(), scope = 
     const sku = skuKey(item.rootSku || item.sku), parentRow = skuMap.get(sku);
     const parts = (item.childItems || []).flatMap((child, childIndex) => {
       const childSku = skuKey(child.sku), row = skuMap.get(childSku);
-      if (!childSku || (row ? canReworkSheetRow(row) : child.isRework)) return [];
+      if (!childSku || !requiresModelFile(child, row) || (row ? canReworkSheetRow(row) : child.isRework)) return [];
       return [{ key: componentKey(item, childIndex, child), queueItemId: Number(item.id), childIndex,
         sku: childSku, title: String(row?.title || child.title || childSku).trim(), quantity: quantity(child.quantity),
         ...(Object.prototype.hasOwnProperty.call(choices, componentKey(item, childIndex, child))
@@ -64,7 +70,7 @@ function createPreformComponentReview({ items = [], skuMap = new Map(), scope = 
     group.queueItemIds.sort((a, b) => a - b);
     group.parts.sort((a, b) => a.sku.localeCompare(b.sku) || a.queueItemId - b.queueItemId || a.childIndex - b.childIndex);
   }
-  const sources = items.map(sourceSnapshot).sort((a, b) => a.id - b.id);
+  const sources = items.map(item => sourceSnapshot(item, skuMap)).sort((a, b) => a.id - b.id);
   const receiptGroups = grouped.map(group => ({ ...group,
     parts: group.parts.map(({ suggestedQuantity, ...part }) => part) }));
   const fingerprint = crypto.createHash('sha256').update(JSON.stringify(stable({ version: 1, scope, sources, groups: receiptGroups }))).digest('hex');

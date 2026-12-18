@@ -3,7 +3,8 @@ const fs = require('fs');
 const path = require('path');
 const fetch = require('node-fetch');
 const { normalizeSku } = require('./pickListService');
-const { isPreformQueueItemEligible, isManualCadQueueItem, getPreformChildBuildQuantity } = require('./printQueueService');
+const { isPreformQueueItemEligible, isManualCadQueueItem, getPreformChildBuildQuantity,
+  isPreformPartFileRequired } = require('./printQueueService');
 const { getBuildReadiness, projectError } = require('./preformProjects');
 const { createPreformCaging, cleanCageJob } = require('./preformCaging');
 const { rebuildCagedTopUp } = require('./preformCageTopUp');
@@ -828,7 +829,7 @@ function expandQueueItemToBuildParts(item) {
         familyKey: `CUSTOM:${getCustomPreformFileKey(item)}`, queuedAt: item.createdAt || null }] }];
   }
 
-  if (!item?.isRework && sourceType === 'catalog' && item?.sku) {
+  if (!item?.isRework && sourceType === 'catalog' && item?.sku && shouldResolvePartFile(item)) {
     parts.push({
       sourceType: 'catalog',
       sku: normalizeSku(item.sku),
@@ -845,7 +846,7 @@ function expandQueueItemToBuildParts(item) {
 
   (Array.isArray(item?.childItems) ? item.childItems : []).forEach((childItem) => {
     const sku = normalizeSku(childItem?.sku);
-    if (!sku || childItem.isRework || childItem.preformBuildExcluded === true) return;
+    if (!sku || childItem.isRework || childItem.preformBuildExcluded === true || !shouldResolvePartFile(childItem)) return;
     const buildQuantity = getPreformChildBuildQuantity(childItem);
     if (!buildQuantity) return;
     parts.push({
@@ -866,9 +867,27 @@ function expandQueueItemToBuildParts(item) {
   return parts;
 }
 
-function getPrintQueueOrientationKeys(items) {
-  return Array.from(new Set((Array.isArray(items) ? items : [])
-    .flatMap(expandQueueItemToBuildParts)
+function applyPartFileRequirement(part, settings = {}) {
+  if (isCustomPreformFile(part) || part?._preflightSaved === true) return part;
+  const sku = normalizeSku(part?.sku), requirement = settings.partFileRequirements?.[sku];
+  return typeof requirement === 'boolean' ? { ...part, requiresModelFile: requirement, hideOwnPickRow: !requirement } : part;
+}
+
+function shouldResolvePartFile(part, settings = {}) {
+  return part?._preflightSaved === true || isCustomPreformFile(part)
+    || isPreformPartFileRequired(applyPartFileRequirement(part, settings));
+}
+
+function applyQueueItemFileRequirements(item, settings = {}) {
+  return { ...applyPartFileRequirement(item, settings), childItems: (item.childItems || []).map(child => applyPartFileRequirement(child, settings)) };
+}
+
+function expandQueueItemsToBuildParts(items, settings = {}) {
+  return (Array.isArray(items) ? items : []).flatMap(item => expandQueueItemToBuildParts(applyQueueItemFileRequirements(item, settings)));
+}
+
+function getPrintQueueOrientationKeys(items, settings = {}) {
+  return Array.from(new Set(expandQueueItemsToBuildParts(items, settings)
     .map(getPartOrientationKey)
     .filter(Boolean)));
 }
@@ -2380,9 +2399,10 @@ async function inspectPreformBuildParts(buildParts, settings) {
   const skippedCustomItems = [];
   const entries = [];
   let checkedCount = 0;
-  reportPreformProgress({ stage: 'checking_files', completed: 0, total: buildParts.length, unit: 'files' });
+  const requiredParts = buildParts.map(part => applyPartFileRequirement(part, settings)).filter(part => shouldResolvePartFile(part, settings));
+  reportPreformProgress({ stage: 'checking_files', completed: 0, total: requiredParts.length, unit: 'files' });
 
-  for (const input of buildParts) {
+  for (const input of requiredParts) {
     const part = normalizeBuildPartSource(input);
     try {
       let file = null;
@@ -2448,7 +2468,7 @@ async function inspectPreformBuildParts(buildParts, settings) {
       missingFiles.push({ ...part, reason });
       entries.push(preflightEntry(part, { status: 'missing', reason }));
     } finally {
-      reportPreformProgress({ stage: 'checking_files', completed: ++checkedCount, total: buildParts.length, unit: 'files' });
+      reportPreformProgress({ stage: 'checking_files', completed: ++checkedCount, total: requiredParts.length, unit: 'files' });
     }
   }
 
@@ -2465,7 +2485,8 @@ function preflightEntry(part, values) {
 }
 
 async function getPreformBuildPreflight({ items = [], parts = [], settings = {}, scope = {} } = {}) {
-  const eligibleParts = parts.filter(part => isCustomPreformFile(part) || !part.isRework).map(normalizeBuildPartSource);
+  const eligibleParts = parts.filter(part => (isCustomPreformFile(part) || !part.isRework) && shouldResolvePartFile(part, settings))
+    .map(part => normalizeBuildPartSource(applyPartFileRequirement(part, settings)));
   // Saved geometry and fresh pending quantities can share a SKU while using
   // different file revisions. Never let a cached job hide that fresh lookup.
   const saved = new Map();
@@ -2475,7 +2496,7 @@ async function getPreformBuildPreflight({ items = [], parts = [], settings = {},
     saved.set(key, previous ? { ...previous, quantity: previous.quantity + Math.max(1, Number(part.quantity) || 1) } : { ...part });
   }
   const requested = [...saved.values(), ...mergeBuildParts([
-    ...items.filter(isPreformQueueItemEligible).flatMap(expandQueueItemToBuildParts),
+    ...expandQueueItemsToBuildParts(items, settings),
     ...eligibleParts.filter(part => part._preflightSaved !== true),
   ])];
   const inspected = await inspectPreformBuildParts(requested, settings);
@@ -2555,14 +2576,15 @@ async function resolvePreformBuildParts(buildParts, settings, buildDir) {
   return { resolvedParts, missingFiles, skippedCustomItems };
 }
 
-function getPendingPreformProjectParts(manifest) {
-  const issues = [...(manifest.missingFiles || []), ...(manifest.skippedCustomItems || [])];
+function getPendingPreformProjectParts(manifest, settings = {}) {
+  const issues = [...(manifest.missingFiles || []), ...(manifest.skippedCustomItems || [])]
+    .map(part => applyPartFileRequirement(part, settings)).filter(part => shouldResolvePartFile(part, settings));
   if (!manifest.sourceQueueItems?.length) {
     return mergeBuildParts(issues.map((part) => ({ ...part,
       sourceType: part.sourceType || (part.customFileUrl ? 'custom' : 'catalog'),
     })));
   }
-  const expected = mergeBuildParts(manifest.sourceQueueItems.flatMap(expandQueueItemToBuildParts));
+  const expected = mergeBuildParts(expandQueueItemsToBuildParts(manifest.sourceQueueItems, settings));
   const planned = new Map();
   const plannedBySource = new Map();
   for (const build of manifest.preformBuilds || []) {
@@ -2599,12 +2621,12 @@ function getPendingPreformProjectParts(manifest) {
         queueItemIds: [...new Set(planningSources.map(source => source.queueItemId))] };
     })
       .filter((part) => part.quantity > 0),
-    ...(manifest.missingFiles || []).filter((part) => part.purpose === 'overstock'),
+    ...issues.filter((part) => part.purpose === 'overstock'),
   ];
 }
 
 async function getPreformProjectRecoveryStatus({ manifest, settings = {} }) {
-  const pending = getPendingPreformProjectParts(manifest);
+  const pending = getPendingPreformProjectParts(manifest, settings);
   const files = new Map();
   const entries = [];
   for (const part of pending) {
@@ -2642,6 +2664,7 @@ async function getPreformProjectRecoveryStatus({ manifest, settings = {} }) {
 async function preparePreformBuildFromQueueItems(items, settings = {}) {
   reportPreformProgress({ stage: 'starting' });
   const needsPrintedItems = (Array.isArray(items) ? items : [])
+    .map(item => applyQueueItemFileRequirements(item, settings))
     .filter((item) => isPreformQueueItemEligible(item) && String(item?.stageKey || '').trim() === 'needs_printed');
   const createdAt = new Date().toISOString();
   const buildId = `sls-build-${createdAt.replace(/[:.]/g, '-')}-${crypto.randomBytes(3).toString('hex')}`;
@@ -2650,7 +2673,7 @@ async function preparePreformBuildFromQueueItems(items, settings = {}) {
   const buildDir = path.join(buildRoot, buildId);
   fs.mkdirSync(buildDir, { recursive: true });
 
-  const buildParts = mergeBuildParts(needsPrintedItems.flatMap(expandQueueItemToBuildParts));
+  const buildParts = mergeBuildParts(expandQueueItemsToBuildParts(needsPrintedItems, settings));
   const { resolvedParts, missingFiles, skippedCustomItems } = await resolvePreformBuildParts(buildParts, settings, buildDir);
   const manifest = {
     buildId,
@@ -2704,12 +2727,19 @@ async function preparePreformBuildFromQueueItems(items, settings = {}) {
 
 async function updateSavedPreformProject({ project, sceneKey, operation, parts = [], queueItems = [], settings = {} }) {
   reportPreformProgress({ stage: 'starting' });
-  queueItems = queueItems.filter(isPreformQueueItemEligible);
+  queueItems = queueItems.map(item => applyQueueItemFileRequirements(item, settings)).filter(isPreformQueueItemEligible);
   const manifest = JSON.parse(JSON.stringify(project.manifest));
   const builds = manifest.preformBuilds || [];
   const repacking = operation === 'repack';
   const rebuilding = operation === 'rebuild';
   const planning = repacking || rebuilding;
+  let obsoleteWarningCount = 0;
+  for (const collection of ['missingFiles', 'skippedCustomItems']) {
+    const warnings = manifest[collection] || [];
+    manifest[collection] = warnings.map(part => applyPartFileRequirement(part, settings))
+      .filter(part => shouldResolvePartFile(part, settings));
+    obsoleteWarningCount += warnings.length - manifest[collection].length;
+  }
   if (planning) {
     for (const build of builds) for (const job of build.jobs || []) {
       if (isCustomPreformFile(job)) { Object.assign(job, normalizeBuildPartSource(job)); continue; }
@@ -2722,7 +2752,11 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
   }
   const targetIndex = planning ? (builds.length ? 0 : -1) : builds.findIndex((build) => build.buildId === sceneKey);
   const hasIssues = Boolean(manifest.missingFiles?.length || manifest.skippedCustomItems?.length);
-  if (rebuilding && !hasIssues) throw projectError('There are no missing model files to retry.');
+  if (rebuilding && !hasIssues) {
+    if (obsoleteWarningCount) return { manifest, addedCount: 0, createdBuildCount: 0, repackedBuildCount: 0,
+      recoveredParts: [], unavailableParts: [], layoutRepacked: false };
+    throw projectError('There are no missing model files to retry.');
+  }
   if (repacking && targetIndex < 0) throw projectError('There are no builds to repack.');
   if (targetIndex < 0) throw projectError('Saved build not found.', 404);
   if (!planning && builds[targetIndex].releasedAt) throw projectError('A released build cannot be changed.');
@@ -2750,7 +2784,7 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
   let unavailableParts = [];
   let recoveredParts = [];
   if (rebuilding || (repacking && settings.recoverMissingParts === true)) {
-    const requested = getPendingPreformProjectParts(manifest);
+    const requested = getPendingPreformProjectParts(manifest, settings);
     const resolved = await resolvePreformBuildParts(requested, settings, directory);
     manifest.missingFiles = resolved.missingFiles;
     manifest.skippedCustomItems = resolved.skippedCustomItems;
@@ -2758,7 +2792,7 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
     recoveredParts = summarizeBuildJobs(additions);
   } else if (operation === 'overstock' || operation === 'fill_queue') {
     const requested = operation === 'fill_queue'
-      ? mergeBuildParts(queueItems.flatMap(expandQueueItemToBuildParts))
+      ? mergeBuildParts(expandQueueItemsToBuildParts(queueItems, settings))
       : parts.map((part) => ({ ...part, quantity: part.fillRemaining === true ? 1 : part.quantity, sourceType: 'catalog', purpose: 'overstock', queueItemIds: [] }));
     if (!requested.length) throw projectError('Choose some parts to add first.', 400);
     if (requested.filter((part) => part.fillRemaining === true).length > 1) throw projectError('Choose one overstock part to fill the remaining space.', 400);

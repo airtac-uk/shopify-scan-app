@@ -30,7 +30,7 @@ function fixture({ stored = new Map() } = {}) {
     watched: [], monitorOptions: null, clears: 0, recoveries: {},
     preflight: { fingerprint: 'checked-files', missingFiles: [], orientationRequired: [] },
     componentReview: { quantitySelectionVersion: 1, fingerprint: 'checked-components', groups: [], componentCount: 0, componentQuantity: 0 },
-    componentError: null, incoming: [], confirm: false, confirmations: [] };
+    componentError: null, incoming: [], stockItems: [], confirm: false, confirmations: [] };
   const location = { origin: 'http://workspace.fixture', href: 'http://workspace.fixture/print_build.html', search: '' };
   const context = vm.createContext({ console, URL, URLSearchParams, Map, Set,
     document: { body: { dataset: {} }, hidden: false, getElementById: element, querySelectorAll: () => [], addEventListener() {} },
@@ -57,6 +57,7 @@ function fixture({ stored = new Map() } = {}) {
         recovery: state.recoveries[url.split('/')[3]] || { entries: [] } };
       else if (url.startsWith('/api/preform-projects/')) data = { success: true, project: project(url.split('/').at(-1)) };
       else if (url.startsWith('/api/print-queue?')) data = { success: true, items: state.incoming };
+      else if (url === '/api/print-catalog?queue=sls') data = { success: true, items: state.stockItems };
       else data = { success: true, items: [] };
       return { ok, json: async () => clone(data) };
     },
@@ -65,6 +66,22 @@ function fixture({ stored = new Map() } = {}) {
   const run = code => vm.runInContext(code, context);
   return { state, calls, stored, element, run, context, location };
 }
+
+test('overstock search omits no-file assemblies while retaining their printable catalogue parts', async () => {
+  const f = fixture();
+  f.state.stockItems = [
+    { sku: 'ASSEMBLY', title: 'Assembly', typeRaw: 'ADAPTER', requiresModelFile: false },
+    { sku: 'ASSEMBLY-LIPS', title: 'Feed lips', typeRaw: 'SLS', requiresModelFile: true },
+    { sku: 'ASSEMBLY-OLD', title: 'Historical hidden assembly', typeRaw: 'SLS', hideOwnPickRow: true },
+    { sku: 'ASSEMBLY-REWORK', title: 'Rework part', typeRaw: 'SLS', isRework: true },
+  ];
+  await f.run('loadStockCatalog()');
+  f.element('buildStockSearch').value = 'ASSEMBLY'; f.run('renderStockSearch()');
+  assert.deepEqual(clone(f.run('stockMatches.map(item=>item.sku)')), ['ASSEMBLY-LIPS']);
+  assert.doesNotMatch(f.element('buildStockMatches').innerHTML, /data-stock-sku="ASSEMBLY"/);
+  assert.equal(f.state.stockItems.length, 4, 'filtering overstock choices does not edit the general catalogue');
+  assert.ok(f.calls.every(call => !call.options.method || call.options.method === 'GET'));
+});
 
 const componentKey = (id = 9, child = 0, sku = 'SHIM') => JSON.stringify([id, child, sku]);
 const componentReview = (fingerprint = 'chosen-snapshot') => ({ quantitySelectionVersion: 1, fingerprint, componentCount: 2, componentQuantity: 7,
@@ -116,7 +133,7 @@ test('zero unchecks a child and checking it restores its previous positive quant
   assert.equal(f.element('buildComponentCheck-0').checked, false);
   chooseComponent(f, componentKey()); assert.equal(f.element('buildComponentQuantity-0').value, '2');
   setComponentQuantity(f, componentKey(), 0); setComponentQuantity(f, componentKey(10), 0);
-  assert.equal(f.element('buildComponentsContinue').textContent, 'Continue with top-level files only');
+  assert.equal(f.element('buildComponentsContinue').textContent, 'Continue without sub-parts');
   f.element('buildComponentsContinue').emit('click'); await pending;
   assert.deepEqual(JSON.parse(f.calls.find(call => call.url.endsWith('/preform-build')).options.body).componentSelection.selectedKeys, []);
 });

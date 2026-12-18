@@ -11,7 +11,7 @@ function fixture(t) {
   const choices = createPreformComponentChoicesStore(db);
   db.exec(`CREATE TABLE print_queue_items(id INTEGER PRIMARY KEY,shop TEXT,queueKey TEXT,sourceType TEXT,
     sku TEXT,rootSku TEXT,parentSku TEXT,quantity INTEGER,childItemsJson TEXT,stageKey TEXT,
-    removedAt TEXT,putAwayAt TEXT,updatedAt TEXT);
+    removedAt TEXT,putAwayAt TEXT,updatedAt TEXT,requiresModelFile INTEGER NOT NULL DEFAULT 1);
     CREATE TABLE preform_project_items(shop TEXT,queueItemId INTEGER,projectId TEXT);`);
   const sheet = new Map([
     ['PARENT', { type: 'Adapter', componentItems: [{ sku: 'LIPS', quantityMultiplier: 1, note: '2PCS' }] }],
@@ -56,10 +56,31 @@ test('quantity synchronization leaves custom files, saved builds, historical sta
 
 test('an unavailable notes response cannot overwrite already queued quantities', t => {
   const f = fixture(t); f.add(1);
-  for (const notesLoaded of [undefined, false]) {
-    assert.deepEqual(f.store.syncPreformQueueRequirements({ shop: 'shop', skuMap: f.sheet, notesLoaded }), { updatedCount: 0 });
-  }
+  f.store.syncPreformQueueRequirements({ shop: 'shop', skuMap: f.sheet });
+  assert.deepEqual(f.store.syncPreformQueueRequirements({ shop: 'shop', skuMap: f.sheet, notesLoaded: false }), { updatedCount: 0 });
   assert.equal(f.item(1).childItems[0].quantity, 3);
+});
+
+test('sheet file eligibility refreshes without notes and includes reserved cards without changing their quantities', t => {
+  const f = fixture(t); f.add(1); f.add(2); f.add(3, { sourceType: 'custom' });
+  f.add(4, { shop: 'elsewhere' }); f.add(5, { stageKey: 'in_build' });
+  f.db.prepare('INSERT INTO preform_project_items VALUES(?,?,?)').run('shop', 2, 'saved-project');
+  f.sheet.get('PARENT').hideOwnPickRow = true;
+  f.sheet.get('LIPS').hideOwnPickRow = true;
+  assert.deepEqual(f.store.syncPreformQueueRequirements({ shop: 'shop', skuMap: f.sheet }), { updatedCount: 2 });
+  for (const id of [1, 2]) {
+    assert.equal(f.item(id).requiresModelFile, 0);
+    assert.equal(f.item(id).childItems[0].requiresModelFile, false);
+    assert.equal(f.item(id).childItems[0].quantity, 3);
+  }
+  for (const id of [3, 4, 5]) assert.equal(f.item(id).requiresModelFile, 1);
+  f.sheet.get('PARENT').hideOwnPickRow = false;
+  f.sheet.get('LIPS').hideOwnPickRow = false;
+  f.store.syncPreformQueueRequirements({ shop: 'shop', skuMap: f.sheet, notesLoaded: true });
+  assert.equal(f.item(1).requiresModelFile, 1);
+  assert.equal(f.item(1).childItems[0].requiresModelFile, true);
+  assert.equal(f.item(1).childItems[0].quantity, 6);
+  assert.equal(f.item(2).childItems[0].quantity, 3, 'reserved geometry keeps its prepared quantity');
 });
 
 test('a running build retains its source quantities even before it has saved a reservation', t => {

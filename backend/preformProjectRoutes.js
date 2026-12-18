@@ -3,10 +3,10 @@ const fs = require('fs');
 const path = require('path');
 const { getBuildReadiness, projectError } = require('./preformProjects');
 const { getPreformReviewStatus, getPreformReviewFilename } = require('./preformReviewStatus');
-const { applySheetPackingFlags, canCageSheetRow, isPreformQueueItemEligible } = require('./printQueueService');
+const { applySheetPackingFlags, canCageSheetRow, isPreformQueueItemEligible, isPreformPartFileRequired } = require('./printQueueService');
 const { preformErrorDiagnostics } = require('./preformPackingDiagnostics');
 const { getPreformPlanningContext, getPreformProjectPlanningItems } = require('./preformPlanningContext');
-const { FILE_CHECK_OPERATIONS, checkPreformOperationFiles } = require('./preformBuildPreflight');
+const { FILE_CHECK_OPERATIONS, checkPreformOperationFiles, setPreformSheetFileRequirements } = require('./preformBuildPreflight');
 const { preformBuildName, preformProjectName, preformDownloadName } = require('./preformBuildNames');
 const { createPreformComponentReview, applyPreformComponentSelection, getPreformComponentScope } = require('./preformComponentSelection');
 
@@ -144,7 +144,9 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, fetchCompo
   }
   async function checkRecovery(shop, project, force = false) {
     const settings = store.getPrintQueueSettings({ shop });
-    const pending = service.getPendingPreformProjectParts(project.manifest);
+    const sheet = await fetchSheet();
+    setPreformSheetFileRequirements(settings, sheet.skuMap);
+    const pending = service.getPendingPreformProjectParts(project.manifest, settings);
     const skus = service.getPrintQueueOrientationKeys(pending.map((part) => ({ ...part,
       sourceType: part.sourceType || (part.customFileUrl ? 'custom' : 'catalog'),
     })));
@@ -257,6 +259,7 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, fetchCompo
       }
       const settings = store.getPrintQueueSettings({ shop: auth.shop });
       const sheet = ['prepare', 'fill_queue'].includes(operation) ? await componentSheet(auth.shop) : await fetchSheet();
+      setPreformSheetFileRequirements(settings, sheet.skuMap);
       if (project && ['repack', 'rebuild'].includes(operation)) {
         project = { ...project, manifest: { ...project.manifest,
           sourceQueueItems: applySheetPackingFlags({ items: project.manifest.sourceQueueItems || [], skuMap: sheet.skuMap }) } };
@@ -280,7 +283,7 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, fetchCompo
         const requested = Array.isArray(req.body?.parts) ? req.body.parts : [];
         if (!requested.length || requested.length > 100) throw projectError('Choose the overstock parts to add.', 400);
         const catalog = new Map(buildCatalog({ skuMap: sheet.skuMap, queueKey: 'sls' })
-          .filter(item => !item.isRework).map(item => [item.sku, item]));
+          .filter(item => !item.isRework && isPreformPartFileRequired(item)).map(item => [item.sku, item]));
         parts = requested.map(entry => {
           const sku = String(entry.sku || '').trim().toUpperCase(), item = catalog.get(sku);
           const quantity = entry.fillRemaining === true ? 1 : Number(entry.quantity);
@@ -425,6 +428,7 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, fetchCompo
         attemptedProject = project;
         attemptedOperation = operation;
         const sheet = await fetchSheet();
+        setPreformSheetFileRequirements(settings, sheet.skuMap);
         const manifest = project.manifest;
         const savedParts = [
           ...(manifest.parts || []), ...(manifest.missingFiles || []),
@@ -440,7 +444,7 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, fetchCompo
           sourceQueueItems: applySheetPackingFlags({ items: manifest.sourceQueueItems || [], skuMap: sheet.skuMap }),
         } };
         if (manifest.missingFiles?.length || manifest.skippedCustomItems?.length) {
-          pendingOrientationItems = service.getPendingPreformProjectParts(project.manifest).map(part => ({ ...part,
+          pendingOrientationItems = service.getPendingPreformProjectParts(project.manifest, settings).map(part => ({ ...part,
             sourceType: part.sourceType || (part.customFileUrl ? 'custom' : 'catalog') }));
           recovery = await checkRecovery(auth.shop, project, true);
           if (Number(recovery.orientationRequiredCount) > 0) {
@@ -458,7 +462,9 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, fetchCompo
         const requested = Array.isArray(req.body.parts) ? req.body.parts : [];
         if (!requested.length || requested.length > 100) throw projectError('Choose the overstock parts to add.', 400);
         const sheet = await fetchSheet();
-        const catalog = new Map(buildCatalog({ skuMap: sheet.skuMap, queueKey: 'sls' }).filter((item) => !item.isRework).map((item) => [item.sku, item]));
+        setPreformSheetFileRequirements(settings, sheet.skuMap);
+        const catalog = new Map(buildCatalog({ skuMap: sheet.skuMap, queueKey: 'sls' })
+          .filter(item => !item.isRework && isPreformPartFileRequired(item)).map(item => [item.sku, item]));
         parts = requested.map((entry) => {
           const sku = String(entry.sku || '').trim().toUpperCase();
           const fillRemaining = entry.fillRemaining === true;
@@ -477,6 +483,7 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, fetchCompo
         const reservations = store.getPrintBuildReservations({ shop: auth.shop });
         const requestedIds = Array.isArray(req.body.queueItemIds) ? new Set(req.body.queueItemIds.map(Number)) : null;
         const sheet = await componentSheet(auth.shop);
+        setPreformSheetFileRequirements(settings, sheet.skuMap);
         queueItems = applySheetPackingFlags({ items: store.getActivePrintQueueItems({ shop: auth.shop, queueKey: 'sls' }), skuMap: sheet.skuMap })
           .filter((item) => isPreformQueueItemEligible(item) && item.stageKey === 'needs_printed' && !reservations[item.id] && (!requestedIds || requestedIds.has(Number(item.id))));
         if (!queueItems.length) throw projectError('There are no unallocated queued jobs to add to this build.', 400);

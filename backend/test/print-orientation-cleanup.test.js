@@ -120,6 +120,32 @@ test('FDM, manual CAD, rework and already-built jobs do not keep obsolete requir
   assert.deepEqual(f.list(), ['PRINT-CHILD']);
 });
 
+test('Show Pick No persisted as SQL zero clears its own urgent flag while keeping printable descendants', t => {
+  const f = fixture(t);
+  const card = f.add('ASSEMBLY', { requiresModelFile: false, childItems: [
+    { sku: 'HIDDEN', quantity: 2, requiresModelFile: false },
+    { sku: 'LIPS', parentSku: 'HIDDEN', quantity: 4, requiresModelFile: true },
+  ] });
+  assert.equal(f.db.prepare('SELECT requiresModelFile FROM print_queue_items WHERE id=?').get(card.id).requiresModelFile, 0);
+  assert.equal(f.store.getPrintQueueItem({ shop, id: card.id }).requiresModelFile, false);
+  f.flag(['ASSEMBLY', 'HIDDEN', 'LIPS']);
+  assert.deepEqual(f.list(), ['LIPS']);
+  f.db.prepare('UPDATE print_queue_items SET requiresModelFile=1 WHERE id=?').run(card.id);
+  f.flag(['ASSEMBLY']);
+  assert.deepEqual(f.list(), ['ASSEMBLY', 'LIPS']);
+});
+
+test('current sheet No removes legacy pending overstock and project suggestion flags without deleting custom file demand', t => {
+  const f = fixture(t);
+  const project = f.saveProject('old-stock', { missingFiles: [{ sku: 'STOCK', quantity: 2, purpose: 'overstock' }] });
+  f.flag(['STOCK'], { projectId: project.id });
+  f.add('STOCK', { sourceType: 'custom', customFileName: 'STOCK.stl', customFileUrl: 'https://drive.google.com/file/d/custom-stock/view' });
+  f.flag([{ sku: driveKey('custom-stock'), driveFile: { id: 'custom-stock', name: 'STOCK.stl', modifiedTime: 'v1' } }]);
+  const remaining = f.store.listPrintOrientationRequests({ shop, partFileRequirements: { STOCK: false } });
+  assert.deepEqual(Array.from(remaining, item => item.sku), [driveKey('custom-stock')]);
+  assert.deepEqual(f.rawFlags(), [driveKey('custom-stock')]);
+});
+
 test('failed overstock suggestions retain explicit project requirements until every relevant saved build is released', t => {
   const f = fixture(t);
   const first = f.saveProject('first');

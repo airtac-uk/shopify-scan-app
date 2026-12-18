@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { checkPreformOperationFiles } = require('../preformBuildPreflight');
+const { setPreformSheetFileRequirements, projectPreflightParts } = require('../preformBuildPreflight');
 const { createPreformFileCheck, filePartKey, normalizePreformFileCheck } = require('../preformFilePreflight');
 
 function fixture() {
@@ -100,6 +101,26 @@ test('packing-only settings do not make endpoint and action file checks disagree
   const second = await f.check({ settings: { driveFolderIds: ['drive'], stlExtensions: ['stl', 'form'],
     cageFlags: { A: true }, recoverMissingParts: true, planning: { ignored: true } }, enforce: false });
   assert.equal(second.fingerprint, first.fingerprint);
+});
+
+test('current sheet own-file requirements reach pending recovery and invalidate an earlier file-check receipt', async () => {
+  const f = fixture();
+  const project = { id: 'sls-build-one', revision: 1, manifest: {
+    preformBuilds: [{ parts: [{ sku: 'SAVED', quantity: 1 }] }],
+  } };
+  const settings = {};
+  setPreformSheetFileRequirements(settings, new Map([['assembly', { hideOwnPickRow: true }], ['LIPS', {}]]));
+  assert.deepEqual(settings.partFileRequirements, { ASSEMBLY: false, LIPS: true });
+  f.service.getPendingPreformProjectParts = (_manifest, current) => {
+    assert.equal(current.partFileRequirements.ASSEMBLY, false);
+    return [{ sku: 'LIPS', quantity: 2 }];
+  };
+  assert.equal(projectPreflightParts(project, f.service, settings)[0]._preflightSaved, true);
+  const first = await f.check({ operation: 'repack', project, settings, enforce: false });
+  f.service.getPendingPreformProjectParts = () => [];
+  const changed = { ...settings, partFileRequirements: { ASSEMBLY: true, LIPS: true } };
+  const second = await f.check({ operation: 'repack', project, settings: changed, enforce: false });
+  assert.notEqual(first.fingerprint, second.fingerprint);
 });
 
 test('a background task retains an accepted download-failure exclusion after replacing the failed task', async () => {

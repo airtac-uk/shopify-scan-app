@@ -3,19 +3,26 @@ const { normalizePreformFileCheck } = require('./preformFilePreflight');
 
 const FILE_CHECK_OPERATIONS = new Set(['prepare', 'repack', 'rebuild', 'fill_queue', 'overstock']);
 
-function projectPreflightParts(project, service) {
+function setPreformSheetFileRequirements(settings, skuMap) {
+  if (skuMap instanceof Map) settings.partFileRequirements = Object.fromEntries([...skuMap]
+    .map(([sku, row]) => [String(sku || '').trim().toUpperCase(), row?.hideOwnPickRow !== true]));
+  return settings;
+}
+
+function projectPreflightParts(project, service, settings = {}) {
   if (!project) return [];
   const manifest = project.manifest;
   const saved = (manifest.preformBuilds || []).flatMap(build => build.jobs?.length
-    ? build.jobs.map(job => ({ ...job, quantity: 1, _preflightSaved: true })) : build.parts || []);
-  return [...saved, ...service.getPendingPreformProjectParts(manifest)].map(part => ({ ...part,
+    ? build.jobs.map(job => ({ ...job, quantity: 1, _preflightSaved: true }))
+    : (build.parts || []).map(part => ({ ...part, _preflightSaved: true })));
+  return [...saved, ...service.getPendingPreformProjectParts(manifest, settings)].map(part => ({ ...part,
     sourceType: part.sourceType || (part.customFileUrl ? 'custom' : 'catalog') }));
 }
 
 async function checkPreformOperationFiles({ store, service, auth, operation, project, items = [], parts = [],
   settings = {}, input = {}, acknowledgment, acceptedPreflight, enforce = true }) {
   if (!FILE_CHECK_OPERATIONS.has(operation)) return null;
-  const requestedParts = [...projectPreflightParts(project, service), ...parts];
+  const requestedParts = [...projectPreflightParts(project, service, settings), ...parts];
   const keys = service.getPrintQueueOrientationKeys([...items, ...requestedParts]);
   settings.partOrientations = store.getPrintPartOrientationsForSkus({ shop: auth.shop, skus: keys });
   // The exact action, queue quantities and saved project revision are part of
@@ -24,7 +31,8 @@ async function checkPreformOperationFiles({ store, service, auth, operation, pro
     sceneKey: input.sceneKey || '', sku: input.sku || '', queueItemIds: input.queueItemIds || null,
     requestedParts: parts.map(part => ({ sku: part.sku, quantity: part.quantity, fillRemaining: part.fillRemaining === true })),
     queueItems: items,
-    settings: { driveFolderIds: settings.driveFolderIds, stlExtensions: settings.stlExtensions, partOrientations: settings.partOrientations } };
+    settings: { driveFolderIds: settings.driveFolderIds, stlExtensions: settings.stlExtensions,
+      partOrientations: settings.partOrientations, partFileRequirements: settings.partFileRequirements } };
   const checked = await service.getPreformBuildPreflight({ items, parts: requestedParts, settings, scope });
   let check = normalizePreformFileCheck(checked);
   // A worker may resolve metadata but fail to download the bytes. Keep that
@@ -67,4 +75,4 @@ async function checkPreformOperationFiles({ store, service, auth, operation, pro
   return check;
 }
 
-module.exports = { FILE_CHECK_OPERATIONS, projectPreflightParts, checkPreformOperationFiles };
+module.exports = { FILE_CHECK_OPERATIONS, projectPreflightParts, checkPreformOperationFiles, setPreformSheetFileRequirements };

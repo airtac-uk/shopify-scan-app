@@ -1,8 +1,10 @@
-function getPrintOrientationDemand({ db, shop, getQueueOrientationKeys, getPendingParts, getComponentSelections }) {
+function getPrintOrientationDemand({ db, shop, partFileRequirements = {}, getQueueOrientationKeys, getPendingParts, getComponentSelections }) {
   const normalizedShop = String(shop || '').trim();
   const skus = new Set();
   const projectIds = new Set();
   const projectRevisions = new Map();
+  const excludedSkus = new Set(Object.entries(partFileRequirements).filter(([, required]) => required === false)
+    .map(([sku]) => String(sku).trim().toUpperCase()));
   if (!normalizedShop) return { skus, projectIds, projectRevisions };
 
   const queued = db.prepare(`
@@ -12,6 +14,7 @@ function getPrintOrientationDemand({ db, shop, getQueueOrientationKeys, getPendi
   `).all(normalizedShop).map(row => ({
     ...row,
     isRework: Boolean(row.isRework),
+    requiresModelFile: row.sourceType === 'custom' || row.requiresModelFile !== 0,
     childItems: JSON.parse(row.childItemsJson || '[]'),
   }));
   const selections = getComponentSelections?.({ shop: normalizedShop }) || {};
@@ -25,7 +28,7 @@ function getPrintOrientationDemand({ db, shop, getQueueOrientationKeys, getPendi
         ? { ...child, preformBuildExcluded: selection.preformBuildExcluded === true } : child;
     }) };
   });
-  getQueueOrientationKeys(selectedQueue).forEach(sku => skus.add(sku));
+  getQueueOrientationKeys(selectedQueue, { partFileRequirements }).forEach(sku => skus.add(sku));
 
   for (const project of db.prepare(`
     SELECT id, revision, manifestJson FROM preform_projects WHERE shop = ? AND status NOT IN ('released', 'returned')
@@ -36,11 +39,11 @@ function getPrintOrientationDemand({ db, shop, getQueueOrientationKeys, getPendi
     // Queued source cards are covered by the live queue above. An old source
     // snapshot must not keep a deleted job urgent. Missing overstock can still
     // need an orientation before it has its own fitted print-list entry.
-    const pendingStock = getPendingParts(manifest).filter(part => part.purpose === 'overstock')
+    const pendingStock = getPendingParts(manifest, { partFileRequirements }).filter(part => part.purpose === 'overstock')
       .map(part => ({ ...part, sourceType: part.sourceType || (part.customFileUrl ? 'custom' : 'catalog') }));
     getQueueOrientationKeys(pendingStock).forEach(sku => skus.add(sku));
   }
-  return { skus, projectIds, projectRevisions };
+  return { skus, projectIds, projectRevisions, excludedSkus };
 }
 
 module.exports = { getPrintOrientationDemand };

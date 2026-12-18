@@ -58,21 +58,21 @@ function createPrintOrientationRequestStore(db, { getDemand } = {}) {
     deleteReferences.run(shop, sku);
     return db.prepare('DELETE FROM print_orientation_requests WHERE shop = ? AND sku = ?').run(shop, sku).changes;
   };
-  const readDemand = (shop) => {
+  const readDemand = (shop, partFileRequirements) => {
     if (typeof getDemand !== 'function') {
       throw Object.assign(new Error('Print orientation demand could not be determined.'), { status: 503 });
     }
-    const demand = getDemand({ shop });
+    const demand = getDemand({ shop, partFileRequirements });
     if (!demand || !demand.skus || !demand.projectIds || typeof demand.projectRevisions?.get !== 'function') {
       throw Object.assign(new Error('Print orientation demand could not be determined.'), { status: 503 });
     }
     return demand;
   };
-  const prune = (shop, { clearSuggestions = false } = {}) => {
+  const prune = (shop, { clearSuggestions = false, partFileRequirements } = {}) => {
     if (!shop) return 0;
     if (typeof getDemand !== 'function' && !clearSuggestions) return 0;
     return db.transaction(() => {
-      const demand = readDemand(shop);
+      const demand = readDemand(shop, partFileRequirements);
       const skus = new Set([...demand.skus].map(normalizeSku));
       const projectIds = new Set([...demand.projectIds].map(id => String(id)));
       const referencedSkus = new Set();
@@ -85,7 +85,7 @@ function createPrintOrientationRequestStore(db, { getDemand } = {}) {
         const savedRevision = Number(reference.projectRevision);
         const current = projectIds.has(reference.projectId) && reference.projectRevision != null
           && Number.isSafeInteger(currentRevision) && currentRevision > 0 && savedRevision === currentRevision;
-        if (current) referencedSkus.add(reference.sku);
+        if (current && !demand.excludedSkus?.has(reference.sku)) referencedSkus.add(reference.sku);
         else db.prepare('DELETE FROM print_orientation_request_projects WHERE shop = ? AND sku = ? AND projectId = ?')
           .run(shop, reference.sku, reference.projectId);
       }
@@ -96,8 +96,8 @@ function createPrintOrientationRequestStore(db, { getDemand } = {}) {
       return removed;
     })();
   };
-  const list = (shop) => {
-    prune(shop);
+  const list = (shop, options) => {
+    prune(shop, options);
     return readList(shop);
   };
 
@@ -158,8 +158,8 @@ function createPrintOrientationRequestStore(db, { getDemand } = {}) {
       return prune(String(shop || '').trim(), { clearSuggestions: true });
     },
 
-    listPrintOrientationRequests({ shop }) {
-      return list(String(shop || '').trim());
+    listPrintOrientationRequests({ shop, partFileRequirements }) {
+      return list(String(shop || '').trim(), { partFileRequirements });
     },
 
     getPrintOrientationRequest({ shop, sku }) {

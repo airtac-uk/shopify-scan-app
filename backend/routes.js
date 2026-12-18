@@ -71,7 +71,7 @@ const { preparePreformBuildFromQueueItems, updateSavedPreformProject, openDriveM
   sendPreformArtifact, isRemotePreformManifest, completePreformWorkerRequest } = require('./preformExecutionService');
 const { createPreformProjectRouter, serializePreformProject, prepareAndSavePreformProject } = require('./preformProjectRoutes');
 const { createPreformComponentReview, applyPreformComponentSelection, getPreformComponentScope } = require('./preformComponentSelection');
-const { checkPreformOperationFiles } = require('./preformBuildPreflight');
+const { checkPreformOperationFiles, setPreformSheetFileRequirements } = require('./preformBuildPreflight');
 const { createPrintUploadRouter } = require('./printUploadRoutes');
 const { createFdmPrinterRouter } = require('./fdmPrinterRoutes');
 const { openFdmDriveFile, findFdmSlicedCandidates } = require('./fdmDriveFiles');
@@ -6048,9 +6048,12 @@ router.get('/api/print-queue/orientation-requests', async (req, res) => {
   try {
     const auth = resolveAuthenticatedRequest(req, res);
     if (!auth) return;
+    const sheet = await fetchPickListSheetWithSecondaryLocations(auth.shop);
+    sessionsStore.syncPreformQueueRequirements?.({ shop: auth.shop, skuMap: sheet.skuMap, notesLoaded: sheet.notesLoaded });
     return res.json({
       success: true,
-      requirements: sessionsStore.listPrintOrientationRequests({ shop: auth.shop }),
+      requirements: sessionsStore.listPrintOrientationRequests({ shop: auth.shop,
+        partFileRequirements: setPreformSheetFileRequirements({}, sheet.skuMap).partFileRequirements }),
     });
   } catch (err) {
     console.error('Error loading urgent print orientations:', err);
@@ -6490,6 +6493,7 @@ router.post('/api/print-queue/preform-build', async function preparePrintQueueBu
     }
 
     const printQueueSettings = sessionsStore.getPrintQueueSettings({ shop: auth.shop });
+    setPreformSheetFileRequirements(printQueueSettings, sheet.skuMap);
     await checkPreformOperationFiles({ store: sessionsStore,
       service: { getPreformBuildPreflight, getPrintQueueOrientationKeys }, auth, operation: 'prepare',
       items: needsPrintedItems, settings: printQueueSettings, input: { queueKey, componentSelection: req.body?.componentSelection }, acknowledgment: req.body?.preflight,

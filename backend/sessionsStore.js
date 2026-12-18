@@ -33,9 +33,9 @@ if (!fs.existsSync(path.dirname(dbPath))) {
 // Open database
 const db = new Database(dbPath);
 const printOrientationRequestStore = createPrintOrientationRequestStore(db, {
-  getDemand: ({ shop }) => {
+  getDemand: ({ shop, partFileRequirements }) => {
     const { getPrintQueueOrientationKeys, getPendingPreformProjectParts } = require('./preformBuildService');
-    return getPrintOrientationDemand({ db, shop,
+    return getPrintOrientationDemand({ db, shop, partFileRequirements,
       getQueueOrientationKeys: getPrintQueueOrientationKeys, getPendingParts: getPendingPreformProjectParts,
       getComponentSelections: args => preformProjectStore.getPreformQueueItemComponentSelections(args) });
   },
@@ -435,6 +435,10 @@ const printQueueItemColumns = db.prepare(`
 
 if (!printQueueItemColumns.some((column) => column?.name === 'isRework')) {
   db.prepare('ALTER TABLE print_queue_items ADD COLUMN isRework INTEGER NOT NULL DEFAULT 0').run();
+}
+
+if (!printQueueItemColumns.some((column) => column?.name === 'requiresModelFile')) {
+  db.prepare('ALTER TABLE print_queue_items ADD COLUMN requiresModelFile INTEGER NOT NULL DEFAULT 1').run();
 }
 
 if (!printQueueItemColumns.some((column) => column?.name === 'putAwayAt')) {
@@ -1013,6 +1017,7 @@ function buildPrintQueueItemRecord(row) {
     queueKey: normalizePrintQueueKey(row.queueKey),
     sourceType: String(row.sourceType || ''),
     isRework: Boolean(row.isRework),
+    requiresModelFile: row.sourceType === 'custom' || row.requiresModelFile !== 0,
     sku: normalizeBarcode(row.sku),
     rootSku: normalizeBarcode(row.rootSku),
     parentSku: normalizeBarcode(row.parentSku),
@@ -1029,6 +1034,7 @@ function buildPrintQueueItemRecord(row) {
         title: String(item?.title || item?.sku || '').trim(),
         typeRaw: String(item?.typeRaw || 'UNKNOWN').trim().toUpperCase(),
         isRework: item?.isRework === true,
+        requiresModelFile: item?.requiresModelFile !== false,
         location: String(item?.location || '').trim(),
         quantity: Math.max(1, Number(item?.quantity) || 1),
         rsq: Number(item?.rsq) > 0 ? Number(item.rsq) : null,
@@ -3220,6 +3226,7 @@ module.exports = {
               title: String(childItem?.title || childItem?.sku || '').trim(),
               typeRaw: String(childItem?.typeRaw || 'UNKNOWN').trim().toUpperCase(),
               isRework: childItem?.isRework === true,
+              requiresModelFile: childItem?.requiresModelFile !== false,
               location: String(childItem?.location || '').trim(),
               quantity: Math.max(1, Math.floor(Number(childItem?.quantity) || 1)),
               rsq: Number(childItem?.rsq) > 0 ? Math.floor(Number(childItem.rsq)) : null,
@@ -3232,6 +3239,7 @@ module.exports = {
           queueKey,
           sourceType,
           isRework: item?.isRework === true,
+          requiresModelFile: sourceType === 'custom' || queueKey === 'fdm' || item?.requiresModelFile !== false,
           sku,
           rootSku,
           parentSku,
@@ -3254,8 +3262,8 @@ module.exports = {
     const insertStmt = db.prepare(`
       INSERT INTO print_queue_items (
         shop, queueKey, sourceType, sku, rootSku, parentSku, title, typeRaw, location, quantity, rsq,
-        stageKey, childItemsJson, customFileName, customFileUrl, notes, createdBy, createdAt, updatedAt, completedAt, isRework
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        stageKey, childItemsJson, customFileName, customFileUrl, notes, createdBy, createdAt, updatedAt, completedAt, isRework, requiresModelFile
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const getStmt = db.prepare(`
       SELECT *
@@ -3288,7 +3296,8 @@ module.exports = {
           nowIso,
           nowIso,
           completedAt,
-          item.isRework ? 1 : 0
+          item.isRework ? 1 : 0,
+          item.requiresModelFile ? 1 : 0
         );
 
         insertedRows.push(buildPrintQueueItemRecord(getStmt.get(Number(result.lastInsertRowid))));

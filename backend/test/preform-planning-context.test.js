@@ -6,7 +6,7 @@ const test = require('node:test');
 const { createPreformPlanningContext, getPreformPlanningContext, getPreformPlanningSkus,
   getPreformProjectPlanningItems, reusePreformPlanningContext } = require('../preformPlanningContext');
 const { createPreformProjectRouter, serializePreformProject } = require('../preformProjectRoutes');
-const { checkPreformOperationFiles } = require('../preformBuildPreflight');
+const { checkPreformOperationFiles, setPreformSheetFileRequirements } = require('../preformBuildPreflight');
 const { createPreformFileCheck } = require('../preformFilePreflight');
 const { createPreformComponentReview, applyPreformComponentSelection, getPreformComponentScope } = require('../preformComponentSelection');
 
@@ -129,6 +129,7 @@ function prepareFixture() {
     createPreformComponentReview, applyPreformComponentSelection, getPreformComponentScope,
     findPrintQueueOrientationRequirements: async () => [], getPrintQueueOrientationKeys: () => [],
     checkPreformOperationFiles,
+    setPreformSheetFileRequirements,
     getPreformBuildPreflight: async ({ scope }) => createPreformFileCheck({ scope, entries: [] }),
     prepareAndSavePreformProject: async args => { calls.push(args); return { project: null, buildResult: { manifest: {} } }; },
     preparePreformBuildFromQueueItems() {}, completePreformWorkerRequest() {}, getPreformBuildDownloads: () => ({}),

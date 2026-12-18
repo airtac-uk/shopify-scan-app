@@ -14,6 +14,8 @@ Component quantities use the note on the component's PL cell in its immediate pa
 
 Custom uploads use their exact Google Drive file ID throughout file checks, orientation, downloads and build summaries. They never expand a matching catalogue SKU's components or inherit its quantities, even when names match. Download filenames include the Drive ID hash to keep different same-name models separate. Remote custom jobs require worker capability `customFileIsolation: 1`; update the worker before enabling those jobs. A saved build affected by an older same-name download collision must be returned to the queue and prepared again: repacking retains the existing downloaded geometry.
 
+`SHOW PICK = No` skips a catalogue SKU's own model, missing-file warning and orientation requirement while retaining its printable sub-SKUs. Blank or Yes keeps the own-file requirement. Current sheet flags refresh queued cards and pending missing-file recovery, including old orientation requests; saved packed geometry is preserved. Rebuilding a project with only obsolete No-file warnings clears those warnings without opening PreForm. Custom uploads always require their exact uploaded file, and FDM behavior is unchanged. Remote jobs carrying these exclusions require worker capability `modelFileEligibility: 1`; deploy the worker before the app.
+
 ## Image and process startup
 
 Build from the repository root with `deploy/preform-worker/Dockerfile`. The Dockerfile pins the official Formlabs Linux/amd64 image and the same Node 20.19.6 runtime currently used by the repository:

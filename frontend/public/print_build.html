@@ -24,7 +24,7 @@
       <button id="buildPrepare" type="button" disabled>Prepare new builds</button>
       <button id="buildRefresh" type="button">Refresh</button>
     </div>
-    <p class="print-queue-muted">Choose the sub-parts needed, then pack work in Needs Printed that isn't already saved in a build. Top-level model files are included automatically.</p>
+    <p class="print-queue-muted">Choose the sub-parts needed, then pack work in Needs Printed that isn't already saved in a build. Top-level files are included when required by the pick list. Parts marked Show Pick: No use their sub-parts instead.</p>
     <div class="print-build-selectors">
       <label>Saved project <select id="buildProjectSelect" aria-label="Saved project"><option value="">Start fresh — no project selected</option></select></label>
       <label id="buildSceneField" hidden>Build <select id="buildSceneSelect" aria-label="Build within project"></select></label>
@@ -105,7 +105,7 @@
         <button id="buildPackStock" type="button" disabled>Try packing selected overstock</button>
         <hr />
         <h2>Top up from new queued work</h2>
-        <p>Select queued jobs below, then choose which of their sub-parts to include. Top-level model files are included automatically. Remaining work is saved in further builds for review.</p>
+        <p>Select queued jobs below, then choose which of their sub-parts to include. Top-level files are included when required by the pick list. Remaining work is saved in further builds for review.</p>
         <p>When a build contains cages, topping up repacks its complete layout. All saved parts are retained. Review the updated FORM before printing.</p>
         <details><summary id="buildIncomingSummary">Loading incoming jobs…</summary><div id="buildIncomingJobs"></div></details>
         <button id="buildFillQueue" type="button" disabled>Try selected queued jobs</button>
@@ -115,13 +115,13 @@
 </main>
 <dialog id="buildComponentsDialog" class="build-preflight-dialog build-components-dialog" aria-labelledby="buildComponentsTitle" aria-describedby="buildComponentsDescription">
   <h2 id="buildComponentsTitle">Choose sub-parts for these builds</h2>
-  <p id="buildComponentsDescription">Check stock, then choose how many of each sub-part to print. Use 0 to skip a part. Parts with a recorded overstock location start unchecked; saved choices apply only to this queued job. Top-level model files are included automatically.</p>
+  <p id="buildComponentsDescription">Check stock, then choose how many of each sub-part to print. Use 0 to skip a part. Parts with a recorded overstock location start unchecked; saved choices apply only to this queued job. Only parts that need model files are listed; Show Pick: No assemblies use their sub-parts.</p>
   <p id="buildComponentsChanged" class="build-components-changed" role="status" hidden>The queued parts or their stock information changed. Check the choices again.</p>
   <div id="buildComponentsGroups" class="build-component-groups"></div>
   <p id="buildComponentsSummary" class="build-components-summary" role="status" aria-live="polite"></p>
   <div class="build-preflight-dialog__actions">
     <button id="buildComponentsCancel" type="button" autofocus>Cancel</button>
-    <button id="buildComponentsContinue" type="button">Continue with top-level files only</button>
+    <button id="buildComponentsContinue" type="button">Continue without sub-parts</button>
   </div>
 </dialog>
 <dialog id="buildPreflightDialog" class="build-preflight-dialog" aria-labelledby="buildPreflightTitle" aria-describedby="buildPreflightDescription">
@@ -136,6 +136,6 @@
 <script src="/js/auth-guard.js"></script>
 <script src="/js/employee-shell.js"></script>
 <script src="/js/preform-task-progress.js?v=cage-review-20261214-2"></script>
-<script src="/js/print-build.js?v=build-component-quantities-2-20261217"></script>
+<script src="/js/print-build.js?v=show-pick-models-20261218"></script>
 </body>
 </html>

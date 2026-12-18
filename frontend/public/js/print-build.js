@@ -602,7 +602,8 @@ async function loadSavedBuild(projectId = undefined) {
 async function loadStockCatalog() {
   try {
     const data = await readBuildResponse(await fetch('/api/print-catalog?queue=sls', { headers: { Accept: 'application/json' } }));
-    stockCatalog = (data.items || []).filter((item) => !item.isRework);
+    stockCatalog = (data.items || []).filter((item) => !item.isRework
+      && item.requiresModelFile !== false && item.hideOwnPickRow !== true);
     renderStockSearch();
   } catch (err) { $('buildStockMatches').textContent = 'Catalog could not load. Refresh to retry.'; }
 }
@@ -823,7 +824,7 @@ function confirmBuildComponents(review, scope) {
     $('buildComponentsContinue').disabled = invalid.length > 0;
     $('buildComponentsSummary').textContent = invalid.length ? 'Check the highlighted print quantities. Use whole numbers between 0 and the required quantity.'
       : `${chosen.length} of ${parts.length} sub-part entries selected · ${quantity} parts`;
-    $('buildComponentsContinue').textContent = chosen.length ? `Continue with ${quantity} sub-parts` : 'Continue with top-level files only';
+    $('buildComponentsContinue').textContent = chosen.length ? `Continue with ${quantity} sub-parts` : 'Continue without sub-parts';
     if (!invalid.length) rememberBuildComponentDraft(scope, selection(true));
     return invalid.length === 0;
   };

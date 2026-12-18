@@ -89,12 +89,13 @@ test('worker requires strong configuration and authenticates all jobs and artifa
   assert.equal(bad.status, 400);
 });
 
-test('component-selection and custom-file isolation capabilities require authentication without changing jobs', async t => {
+test('component-selection, custom-file isolation and model-file eligibility capabilities require authentication without changing jobs', async t => {
   const f = await fixture(t);
   assert.equal((await f.request('/v1/capabilities', { authorized: false })).status, 401);
   const capabilities = await f.request('/v1/capabilities');
   assert.equal(capabilities.status, 200);
-  assert.deepEqual(capabilities.data, { success: true, capabilities: { componentSelection: 2, customFileIsolation: 1 } });
+  assert.deepEqual(capabilities.data, { success: true,
+    capabilities: { componentSelection: 2, customFileIsolation: 1, modelFileEligibility: 1 } });
   assert.match(capabilities.response.headers.get('cache-control'), /no-store/);
   assert.deepEqual(f.storage.listJobs(), []);
   assert.equal(f.service.calls.length, 0);

@@ -213,6 +213,85 @@ test('custom capability failures are unsubmitted while accepted UUIDs reconnect 
   assert.deepEqual(lost.requests.map(request => request.method), ['GET', 'POST']);
 });
 
+test('older workers cannot receive SHOW PICK model exclusions even when all other capabilities are current', async () => {
+  for (const marker of [undefined, false, 0, '1', 1.5]) {
+    const f = fixture([json({ success: true, capabilities: { componentSelection: 2, customFileIsolation: 1,
+      ...(marker === undefined ? {} : { modelFileEligibility: marker }) } })]);
+    await assert.rejects(f.client.runJob({ ...input, payload: { items: [{ sku: 'KIT', requiresModelFile: false,
+      childItems: [{ sku: 'LIP', quantity: 2 }] }] } }), error => {
+      assert.equal(error.status, 409); assert.equal(error.code, 'PREFORM_MODEL_FILE_WORKER_UPDATE_REQUIRED');
+      assert.equal(error.mayStillBeRunning, false); assert.match(error.message, /SHOW PICK/);
+      assert.doesNotMatch(error.message, new RegExp(token)); return true;
+    });
+    assert.deepEqual(f.requests.map(request => request.method), ['GET']);
+    assert.equal(new URL(f.requests[0].url).pathname, '/v1/capabilities');
+    assert.equal(f.requests[0].headers.Authorization, `Bearer ${token}`);
+  }
+  const absent = fixture([json({ success: false, error: 'Not found' }, 404)]);
+  await assert.rejects(absent.client.runJob({ ...input, payload: { settings: { partFileRequirements: { KIT: false } } } }),
+    error => error.code === 'PREFORM_MODEL_FILE_WORKER_UPDATE_REQUIRED' && error.mayStillBeRunning === false);
+  assert.deepEqual(absent.requests.map(request => request.method), ['GET']);
+});
+
+test('model-file guard covers root, child, incoming, saved, direct overstock and recovery requirements', async () => {
+  const excluded = { sku: 'KIT', requiresModelFile: false, quantity: 3, childItems: [{ sku: 'LIP', quantity: 6 }] };
+  const operations = [
+    ['prepare', { items: [excluded] }],
+    ['prepare', { items: [{ sku: 'KIT', childItems: [{ sku: 'LABEL', quantity: 3, requiresModelFile: false }] }] }],
+    ['update', { operation: 'fill_queue', queueItems: [excluded] }],
+    ['update', { operation: 'repack', project: { manifest: { sourceQueueItems: [excluded] } } }],
+    ['update', { operation: 'rebuild', project: { manifest: { preformBuilds: [{ parts: [excluded] }] } } }],
+    ['update', { operation: 'overstock', parts: [{ sku: 'KIT', quantity: 2 }], settings: { partFileRequirements: { KIT: false, LIP: true } } }],
+    ['update', { operation: 'rebuild', project: { manifest: { missingFiles: [{ sku: 'KIT' }] } },
+      settings: { partFileRequirements: { KIT: false } } }],
+    ['preview', { project: { manifest: { parts: [{ sku: 'OLD', hideOwnPickRow: true }] } } }],
+  ];
+  for (const [operation, payload] of operations) {
+    const denied = fixture([json({ success: true, capabilities: {} })]);
+    await assert.rejects(denied.client.runJob({ ...input, operation, payload }),
+      error => error.code === 'PREFORM_MODEL_FILE_WORKER_UPDATE_REQUIRED' && error.mayStillBeRunning === false);
+    assert.deepEqual(denied.requests.map(request => request.method), ['GET']);
+    const supported = fixture([json({ success: true, capabilities: { modelFileEligibility: 1 } }),
+      job('succeeded', { operation, result: { ready: true } })]);
+    assert.deepEqual(await supported.client.runJob({ ...input, operation, payload }), { ready: true });
+    assert.deepEqual(supported.requests.map(request => request.method), ['GET', 'POST']);
+    assert.deepEqual(JSON.parse(supported.requests[1].body).payload, payload);
+  }
+});
+
+test('model, custom and reduced component requirements are checked together against the submitted snapshot', async () => {
+  const payload = { items: [{ sourceType: 'custom', customFileName: 'KIT.stl', requiresModelFile: true,
+    childItems: [{ sku: 'RAW', quantity: 3, preformBuildQuantity: 1, requiresModelFile: false }] }] };
+  const oldComponents = fixture([json({ success: true, capabilities: { customFileIsolation: 1, modelFileEligibility: 1, componentSelection: 1 } })]);
+  await assert.rejects(oldComponents.client.runJob({ ...input, payload }),
+    error => error.code === 'PREFORM_COMPONENT_WORKER_UPDATE_REQUIRED');
+  assert.deepEqual(oldComponents.requests.map(request => request.method), ['GET']);
+  const snapshot = JSON.parse(JSON.stringify(payload));
+  const f = fixture([() => {
+    payload.items[0].childItems[0].requiresModelFile = true;
+    return json({ success: true, capabilities: { customFileIsolation: 1, modelFileEligibility: 1, componentSelection: 2 } });
+  }, job('succeeded', { result: { ready: true } })]);
+  assert.deepEqual(await f.client.runJob({ ...input, payload }), { ready: true });
+  assert.deepEqual(f.requests.map(request => request.method), ['GET', 'POST']);
+  assert.deepEqual(JSON.parse(f.requests[1].body).payload, snapshot);
+});
+
+test('model exclusions reconnect accepted UUIDs without resubmission but absent jobs still require support', async () => {
+  const value = { ...input, jobId: id, resumeExisting: true,
+    payload: { items: [{ sku: 'KIT', requiresModelFile: false }] } };
+  const accepted = fixture([job('succeeded', { result: { original: true } })]);
+  assert.deepEqual(await accepted.client.runJob(value), { original: true });
+  assert.equal(accepted.requests.length, 1); assert.match(accepted.requests[0].url, /\/v1\/jobs\//);
+  const missing = fixture([json({ success: false, error: 'Not found' }, 404), json({ success: true, capabilities: {} })]);
+  await assert.rejects(missing.client.runJob(value), error => error.code === 'PREFORM_MODEL_FILE_WORKER_UPDATE_REQUIRED'
+    && error.mayStillBeRunning === false);
+  assert.deepEqual(missing.requests.map(request => request.method), ['GET', 'GET']);
+  const included = fixture([job('succeeded', { result: { ready: true } })]);
+  assert.deepEqual(await included.client.runJob({ ...input, payload: { items: [{ sku: 'KIT', requiresModelFile: true }],
+    settings: { partFileRequirements: { KIT: true } } } }), { ready: true });
+  assert.deepEqual(included.requests.map(request => request.method), ['POST']);
+});
+
 test('an explicit full component quantity needs no new worker capability', async () => {
   const payload = { items: [{ id: 1, sku: 'A', quantity: 2,
     childItems: [{ sku: 'B', quantity: 4, preformBuildExcluded: false, preformBuildQuantity: 4 }] }] };

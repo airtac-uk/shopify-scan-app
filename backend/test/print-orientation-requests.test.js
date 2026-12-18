@@ -70,6 +70,8 @@ function routes(t) {
     router: { get: (route, fn) => handlers.set(`GET ${route}`, fn), post: (route, fn) => handlers.set(`POST ${route}`, fn) },
     normalizeSku: (sku) => String(sku || '').toUpperCase(),
     resolveAuthenticatedRequest: () => state.auth,
+    fetchPickListSheetWithSecondaryLocations: async () => ({ skuMap: new Map() }),
+    setPreformSheetFileRequirements: require('../preformBuildPreflight').setPreformSheetFileRequirements,
     getDriveModelFileForSku: (sku) => state.getFile(sku),
     getOrientationFileStatus: getPrintPartOrientationStatus,
     sessionsStore: {

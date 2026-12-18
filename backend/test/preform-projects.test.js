@@ -621,6 +621,26 @@ test('repacking an uploaded custom model never reapplies a matching catalogue SK
   assert.equal(f.calls.some(call => call.path === '/v1/scene/model/cage/'), false);
 });
 
+test('rebuilding only obsolete No-own-file warnings cleans the saved manifest without packing or changing its FORM', async t => {
+  const f = fixture(t), formPath = f.project.manifest.preformFormFilePath, bytes = fs.readFileSync(formPath);
+  f.project.manifest.missingFiles = [{ sourceType: 'catalog', sku: 'HIDDEN', quantity: 3 }];
+  const result = await f.act('rebuild', { settings: { ...f.settings, partFileRequirements: { HIDDEN: false } } });
+  assert.deepEqual(clone(result.manifest.missingFiles), []); assert.equal(result.addedCount, 0);
+  assert.equal(result.createdBuildCount, 0); assert.equal(result.repackedBuildCount, 0); assert.equal(result.layoutRepacked, false);
+  assert.equal(result.manifest.preformFormFilePath, formPath); assert.deepEqual(fs.readFileSync(formPath), bytes);
+  assert.equal(f.calls.length, 0); assert.equal(result.project.revision, 2);
+});
+
+test('repacking retains historical packed geometry after its catalogue own-file requirement becomes No', async t => {
+  const f = fixture(t);
+  f.project.manifest.sourceQueueItems[0].requiresModelFile = false;
+  f.project.manifest.preformBuilds[0].jobs[0].requiresModelFile = false;
+  const result = await f.act('repack', { settings: { ...f.settings, partFileRequirements: { A: false } } });
+  assert.equal(result.manifest.preformBuilds.reduce((sum, build) => sum + build.importedCount, 0), 1);
+  assert.equal(result.manifest.preformBuilds[0].jobs[0].sku, 'A');
+  assert.deepEqual(clone(f.service.getPendingPreformProjectParts(result.manifest, { partFileRequirements: { A: false } })), []);
+});
+
 test('an overstock attempt that fits nothing leaves the saved project unchanged', async (t) => {
   const f = fixture(t, { capacity: 1 });
   await assert.rejects(f.act('overstock', { parts: [{ sku: 'B', quantity: 1 }] }), /None of the suggested parts fit/);
@@ -1169,6 +1189,7 @@ test('concurrent recovery checks share one lookup and a failed check can be retr
   a.state.recover = () => new Promise((resolve) => { finish = resolve; });
   const first = a.call('GET', '/api/preform-projects/:id/recovery');
   const second = a.call('GET', '/api/preform-projects/:id/recovery');
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(a.state.recoveryCalls, 1);
   finish({ readyCount: 1, entries: [] });
   assert.equal((await first).status, 200);

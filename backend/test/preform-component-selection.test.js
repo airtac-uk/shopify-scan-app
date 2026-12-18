@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createPreformComponentReview, applyPreformComponentSelection, getPreformComponentScope } = require('../preformComponentSelection');
+const { createPreformComponentReview, applyPreformComponentSelection, getPreformComponentScope,
+  getPreformComponentSourceSignature } = require('../preformComponentSelection');
 
 const item = (id, sku, childItems = [], extra = {}) => ({ id, sku, rootSku: sku, title: `Parent ${sku}`,
   sourceType: 'catalog', typeRaw: 'ADAPTER', quantity: 2, location: 'P-1-A', stageKey: 'needs_printed', childItems, ...extra });
@@ -29,6 +30,59 @@ test('review lists only eligible children under the top-level SKU with current p
   assert.equal(group.parts[0].key, JSON.stringify([7, 0, 'CHILD-A']));
   assert.equal(group.parts[0].queueItemId, 7); assert.equal(group.parts[0].childIndex, 0);
   assert.ok(!group.parts.some(part => part.sku === 'ADAPTER'), 'root file is automatic and never selectable');
+});
+
+test('Show Pick No assembly models are omitted while their printable descendants keep the parent group', () => {
+  const items = [item(7, 'ASSEMBLY', [child('MIDDLE', 4),
+    child('LIPS', 8, { parentSku: 'MIDDLE' }), child('PIN', 2)])];
+  const before = JSON.parse(JSON.stringify(items));
+  const skuMap = sheet([['ASSEMBLY', { hideOwnPickRow: true }], ['MIDDLE', { hideOwnPickRow: true }],
+    ['LIPS', { hideOwnPickRow: false }], ['PIN', { hideOwnPickRow: false }]]);
+  const review = reviewFor(items, skuMap);
+  assert.equal(review.componentCount, 2);
+  assert.equal(review.componentQuantity, 10);
+  assert.equal(review.groups[0].sku, 'ASSEMBLY');
+  assert.deepEqual(review.groups[0].queueItemIds, [7]);
+  assert.deepEqual(review.groups[0].parts.map(part => [part.sku, part.childIndex, part.quantity]),
+    [['LIPS', 1, 8], ['PIN', 2, 2]]);
+  const selected = select(items, review, review.groups[0].parts.map(part => part.key));
+  assert.deepEqual(selected[0].childItems.map(part => [part.sku, part.quantity, part.preformBuildQuantity, part.preformBuildExcluded]),
+    [['MIDDLE', 4, 0, true], ['LIPS', 8, 8, false], ['PIN', 2, 2, false]]);
+  assert.deepEqual(items, before, 'excluding a model never rewrites the underlying assembly requirements');
+});
+
+test('file eligibility falls back to saved metadata and fresh Show Pick rows supersede stale metadata', () => {
+  const items = [item(1, 'A', [child('NO-FILE', 2, { requiresModelFile: false }),
+    child('HIDDEN', 3, { hideOwnPickRow: true }), child('FILE', 4)])];
+  assert.deepEqual(reviewFor(items).groups[0].parts.map(part => part.sku), ['FILE']);
+  const fresh = reviewFor(items, sheet([['NO-FILE', { hideOwnPickRow: false }], ['HIDDEN', { hideOwnPickRow: false }],
+    ['FILE', { hideOwnPickRow: true }]]));
+  assert.deepEqual(fresh.groups[0].parts.map(part => part.sku), ['HIDDEN', 'NO-FILE']);
+});
+
+test('changing only a root model eligibility invalidates the review while immutable source signatures stay stable', () => {
+  const items = [item(1, 'A', [child('B')], { requiresModelFile: true })];
+  const initial = reviewFor(items, sheet([['A', { hideOwnPickRow: false }], ['B', {}]]));
+  const excluded = reviewFor(items, sheet([['A', { hideOwnPickRow: true }], ['B', {}]]));
+  assert.deepEqual(excluded.groups, initial.groups, 'the printable child choices are unchanged');
+  assert.notEqual(excluded.fingerprint, initial.fingerprint, 'automatic root eligibility is part of the signed review');
+  assert.throws(() => applyPreformComponentSelection({ items, review: excluded,
+    selection: { fingerprint: initial.fingerprint, selectedKeys: initial.groups[0].parts.map(part => part.key) } }),
+  { code: 'PREFORM_COMPONENT_SELECTION_STALE', status: 409 });
+  const historical = [{ ...items[0], requiresModelFile: false }];
+  assert.notEqual(reviewFor(historical).fingerprint, reviewFor(items).fingerprint);
+  assert.equal(getPreformComponentSourceSignature(historical[0]), getPreformComponentSourceSignature(items[0]),
+    'sheet flags must not alter manufacturing quantity signatures');
+});
+
+test('a custom upload review never inherits Show Pick file flags from a colliding catalogue SKU', () => {
+  const upload = item(9, 'A', [child('B')], { sourceType: 'custom', requiresModelFile: false,
+    customFileName: 'A.form', customFileUrl: 'https://drive.google.com/file/d/exact-upload-file/view' });
+  const initial = reviewFor([upload]);
+  const changedSheet = reviewFor([upload], sheet([['A', { hideOwnPickRow: true }], ['B', { hideOwnPickRow: true }]]));
+  assert.equal(changedSheet.fingerprint, initial.fingerprint);
+  assert.equal(changedSheet.componentCount, 0);
+  assert.deepEqual(applyPreformComponentSelection({ items: [upload], review: changedSheet })[0], upload);
 });
 
 test('same-SKU children stay separately selectable for each source card and parent group', () => {

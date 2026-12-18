@@ -1129,7 +1129,7 @@ test('missing model files keep the result partial so queue cards stay in Needs P
   assert.equal(result.manifest.missingFiles[0].sku, 'MISSING');
 });
 
-function route(f, items, settings = f.settings, taskRunner, taskStore) {
+function route(f, items, settings = f.settings, taskRunner, taskStore, sheet = { skuMap: new Map() }) {
   let handler;
   const moved = [];
   const flagged = new Map();
@@ -1142,7 +1142,7 @@ function route(f, items, settings = f.settings, taskRunner, taskStore) {
     DEFAULT_PRINT_QUEUE_KEY: 'sls', DEFAULT_PRINT_QUEUE_STAGE: 'needs_printed',
     resolveAuthenticatedRequest: () => ({ shop: 'fixture', userId: 'operator' }),
     getPrintQueueKeyFromRequest: () => 'sls',
-    fetchPickListSheetWithSecondaryLocations: async () => ({ skuMap: new Map() }),
+    fetchPickListSheetWithSecondaryLocations: async () => sheet,
     applySheetReworkFlags: require('../printQueueService').applySheetReworkFlags,
     isPreformQueueItemEligible: require('../printQueueService').isPreformQueueItemEligible,
     ...require('../preformComponentSelection'),
@@ -1165,6 +1165,7 @@ function route(f, items, settings = f.settings, taskRunner, taskStore) {
     getPrintQueueOrientationKeys: f.service.getPrintQueueOrientationKeys,
     getPreformBuildPreflight: f.service.getPreformBuildPreflight,
     checkPreformOperationFiles: require('../preformBuildPreflight').checkPreformOperationFiles,
+    setPreformSheetFileRequirements: require('../preformBuildPreflight').setPreformSheetFileRequirements,
     getDriveModelFileForSku: f.service.getDriveModelFileForSku,
     getOrientationFileStatus: f.service.getPrintPartOrientationStatus,
     preparePreformBuildFromQueueItems: f.service.preparePreformBuildFromQueueItems,
@@ -1250,6 +1251,49 @@ test('the build endpoint exempts FORM files from preflight orientation requireme
   assert.equal(result.status, 200);
   assert.equal(result.data.preform.importedCount, 1);
   assert.deepEqual(result.flagged, []);
+});
+
+test('the build endpoint applies current SHOW PICK requirements before file checks and packing while retaining descendants', async t => {
+  const f = fixture(t, { files: [file('B')] });
+  const items = [item('A', 2, { childItems: [
+    { sku: 'MIDDLE', parentSku: 'A', quantity: 4 },
+    { sku: 'B', parentSku: 'MIDDLE', quantity: 6 },
+  ] })];
+  const sheet = { skuMap: new Map([
+    ['A', { sku: 'A', type: 'SLS', hideOwnPickRow: true }],
+    ['MIDDLE', { sku: 'MIDDLE', type: 'SLS', hideOwnPickRow: true }],
+    ['B', { sku: 'B', type: 'SLS', hideOwnPickRow: false }],
+  ]) };
+  const { applySheetReworkFlags } = require('../printQueueService');
+  const { createPreformComponentReview, getPreformComponentScope } = require('../preformComponentSelection');
+  const eligible = applySheetReworkFlags({ items, skuMap: sheet.skuMap });
+  const review = createPreformComponentReview({ items: eligible, skuMap: sheet.skuMap,
+    scope: getPreformComponentScope({ shop: 'fixture', operation: 'prepare', items: eligible }) });
+  const componentSelection = { fingerprint: review.fingerprint,
+    selectedKeys: review.groups.flatMap(group => group.parts.map(part => part.key)) };
+  let checked;
+  let dispatched;
+  const checkFiles = f.service.getPreformBuildPreflight;
+  const prepare = f.service.preparePreformBuildFromQueueItems;
+  f.service.getPreformBuildPreflight = args => { checked = clean(args); return checkFiles(args); };
+  f.service.preparePreformBuildFromQueueItems = (queueItems, settings) => {
+    dispatched = clean({ items: queueItems, settings });
+    return prepare(queueItems, settings);
+  };
+  const result = await route(f, items, f.settings, undefined, undefined, sheet)({ componentSelection });
+  assert.equal(result.status, 200);
+  assert.deepEqual(checked.settings.partFileRequirements, { A: false, MIDDLE: false, B: true });
+  assert.deepEqual(dispatched.settings.partFileRequirements, checked.settings.partFileRequirements);
+  assert.equal(dispatched.items[0].requiresModelFile, false);
+  assert.deepEqual(dispatched.items[0].childItems.map(child => [child.sku, child.quantity, child.requiresModelFile]),
+    [['MIDDLE', 4, false], ['B', 6, true]]);
+  assert.equal(result.data.preform.importedCount, 6);
+  assert.deepEqual(clean(result.data.manifest.preformBuilds.flatMap(build => build.parts.map(part => part.sku))), ['B', 'B', 'B']);
+  assert.deepEqual(clean(result.data.manifest.sourceQueueItems[0].childItems.map(child => [child.sku, child.quantity])),
+    [['MIDDLE', 4], ['B', 6]]);
+  assert.deepEqual(result.flagged, []);
+  assert.equal(result.data.manifest.missingFiles.length, 0);
+  assert.deepEqual(f.mediaCalls().map(call => call.path.split('/').pop()), ['file-B']);
 });
 
 test('the build endpoint leaves all queue cards in place after a packing error or partial build', async (t) => {
@@ -1394,6 +1438,62 @@ test('mixed queue cards build only non-rework parent or component parts', async 
   assert.equal(result.manifest.modelInstanceCount, 2);
   assert.deepEqual(clean(result.manifest.parts).map((part) => [part.sku, part.quantity]).sort(), [['A', 1], ['B', 1]]);
   assert.deepEqual(clean(result.manifest.missingFiles), []);
+});
+
+test('SHOW PICK No omits each catalogue node own model while retaining its printable descendants and source quantities', async t => {
+  const f = fixture(t), source = item('PARENT', 2, { requiresModelFile: false, hideOwnPickRow: true,
+    childItems: [{ sku: 'MIDDLE', quantity: 2, requiresModelFile: false },
+      { sku: 'B', parentSku: 'MIDDLE', quantity: 6, preformBuildQuantity: 4, requiresModelFile: true }] });
+  assert.deepEqual(clean(f.service.getPrintQueueOrientationKeys([source])), ['B']);
+  const check = await f.service.getPreformBuildPreflight({ items: [source], settings: f.settings });
+  assert.deepEqual(clean(check.entries.map(part => [part.sku, part.quantity])), [['B', 4]]);
+  const result = await f.prepare([source]);
+  assert.equal(result.manifest.modelInstanceCount, 4);
+  assert.deepEqual(clean(result.manifest.parts.map(part => [part.sku, part.quantity])), [['B', 4]]);
+  assert.deepEqual(clean(result.manifest.missingFiles), []);
+  assert.deepEqual(clean(result.manifest.queueItemIds), [1]);
+  assert.ok(f.mediaCalls().every(call => call.path.endsWith('/file-B')));
+  assert.equal(source.quantity, 2); assert.equal(source.childItems[1].quantity, 6);
+});
+
+test('current own-file requirements filter direct preflight parts while preserving saved geometry and exact custom uploads', async t => {
+  const uploaded = file('A', { id: 'custom-hidden-A', name: 'A.form' });
+  const f = fixture(t, { files: [file('A'), file('B'), uploaded] });
+  const settings = { ...f.settings, partFileRequirements: { A: false, B: true } };
+  const custom = item('A', 3, { id: 90, sourceType: 'custom', requiresModelFile: false, customFileName: uploaded.name,
+    customFileUrl: `https://drive.google.com/file/d/${uploaded.id}/view` });
+  const check = await f.service.getPreformBuildPreflight({ parts: [{ sourceType: 'catalog', sku: 'A', quantity: 4 },
+    { sourceType: 'catalog', sku: 'B', quantity: 2 }, custom], settings });
+  assert.deepEqual(clean(check.entries.map(part => [part.sourceType, part.sku, part.quantity])), [['catalog', 'B', 2], ['custom', '', 3]]);
+  assert.equal(check.entries[1].driveFile.id, uploaded.id); assert.equal(check.entries[1].status, 'ready');
+  const savedPart = { sourceType: 'catalog', sku: 'A', quantity: 1, requiresModelFile: false, _preflightSaved: true,
+    localPath: '/tmp/saved-history.stl', driveFileId: 'file-A', driveFileName: 'A.stl', driveModifiedTime: file('A').modifiedTime, orientation: zero };
+  const history = await f.service.getPreformBuildPreflight({ parts: [savedPart], settings });
+  assert.equal(history.checkedCount, 1); assert.equal(history.readyCount, 1);
+  const enabled = await f.service.getPreformBuildPreflight({ items: [item('A', 2, { requiresModelFile: false, hideOwnPickRow: true })],
+    settings: { ...f.settings, partFileRequirements: { A: true } } });
+  assert.deepEqual(clean(enabled.entries.map(part => [part.sku, part.quantity])), [['A', 2]], 'current Yes overrides a stale No snapshot');
+});
+
+test('No-own-file missing warnings never reappear during pending recovery, including legacy and overstock warnings', async t => {
+  const f = fixture(t), settings = { ...f.settings, partFileRequirements: { PARENT: false, STOCK: false } };
+  const manifest = { sourceQueueItems: [item('PARENT', 2, { requiresModelFile: false, childItems: [{ sku: 'B', quantity: 2 }] })],
+    missingFiles: [{ sku: 'PARENT', quantity: 2 }, { sku: 'STOCK', purpose: 'overstock', quantity: 3 }],
+    preformBuilds: [{ jobs: [{ sourceType: 'catalog', sku: 'B', queueItemIds: [1] }] }] };
+  const pending = f.service.getPendingPreformProjectParts(manifest, settings);
+  assert.deepEqual(clean(pending.map(part => [part.sku, part.quantity])), [['B', 1]]);
+  const recovery = await f.service.getPreformProjectRecoveryStatus({ manifest, settings });
+  assert.deepEqual(clean(recovery.entries.map(part => [part.sku, part.quantity])), [['B', 1]]);
+  const legacy = f.service.getPendingPreformProjectParts({ missingFiles: [{ sku: 'PARENT', quantity: 2 },
+    { sku: 'B', quantity: 1 }], preformBuilds: [] }, settings);
+  assert.deepEqual(clean(legacy.map(part => part.sku)), ['B']);
+});
+
+test('No-own-file roots without printable descendants need no Drive lookup, orientation or PreForm work', async t => {
+  const f = fixture(t), source = item('ABSENT', 4, { requiresModelFile: false });
+  const result = await f.prepare([source]);
+  assert.equal(result.manifest.modelInstanceCount, 0); assert.equal(result.manifest.requestedPartCount, 0);
+  assert.deepEqual(clean(result.manifest.missingFiles), []); assert.equal(f.calls.length, 0);
 });
 
 test('explicitly skipped children never require files or orientations and stay excluded from saved-project recovery', async t => {

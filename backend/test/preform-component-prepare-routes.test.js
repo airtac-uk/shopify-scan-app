@@ -6,7 +6,7 @@ const test = require('node:test');
 const { createPreformComponentReview, applyPreformComponentSelection, getPreformComponentScope } = require('../preformComponentSelection');
 const { applySheetReworkFlags, isPreformQueueItemEligible } = require('../printQueueService');
 const { getPrintQueueOrientationKeys } = require('../preformBuildService');
-const { checkPreformOperationFiles } = require('../preformBuildPreflight');
+const { checkPreformOperationFiles, setPreformSheetFileRequirements } = require('../preformBuildPreflight');
 const { createPreformFileCheck } = require('../preformFilePreflight');
 const { getPreformPlanningContext } = require('../preformPlanningContext');
 const { prepareAndSavePreformProject, serializePreformProject } = require('../preformProjectRoutes');
@@ -42,7 +42,7 @@ function fixture() {
     fetchPickListSheetWithSecondaryLocations: async () => f.sheet,
     applySheetReworkFlags, isPreformQueueItemEligible,
     createPreformComponentReview, applyPreformComponentSelection, getPreformComponentScope,
-    checkPreformOperationFiles, getPrintQueueOrientationKeys, getPreformPlanningContext,
+    checkPreformOperationFiles, setPreformSheetFileRequirements, getPrintQueueOrientationKeys, getPreformPlanningContext,
     getPreformBuildPreflight: async args => {
       f.fileChecks.push(clone(args));
       return createPreformFileCheck({ scope: args.scope,

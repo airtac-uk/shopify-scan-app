@@ -205,6 +205,7 @@ function serializeSheetRow({ skuMap, sku, parentSku = '', rootSku = '', queueKey
     typeRaw: typeRaw || 'UNKNOWN',
     isRework: canReworkSheetRow(row),
     requiresCage: canCageSheetRow(row),
+    requiresModelFile: normalizePrintQueueKey(queueKey) === 'fdm' || row?.hideOwnPickRow !== true,
     pickType: String(row?.pickType || '').trim().toUpperCase(),
     location: String(row?.location || '').trim(),
     note,
@@ -331,6 +332,7 @@ function buildPrintQueueItemsForCatalogSku({ skuMap, sku, quantity = null, queue
     typeRaw: rootRow.typeRaw,
     isRework: rootRow.isRework,
     requiresCage: rootRow.requiresCage,
+    requiresModelFile: rootRow.requiresModelFile,
     location: rootRow.location,
     quantity: rootRow.printQuantity,
     rsq: rootRow.rsq || null,
@@ -342,6 +344,7 @@ function buildPrintQueueItemsForCatalogSku({ skuMap, sku, quantity = null, queue
       typeRaw: row.typeRaw,
       isRework: row.isRework,
       requiresCage: row.requiresCage,
+      requiresModelFile: row.requiresModelFile,
       location: row.location,
       quantity: row.printQuantity,
       rsq: row.rsq || null,
@@ -372,9 +375,17 @@ function getPreformChildBuildQuantity(child) {
   return child.preformBuildQuantity;
 }
 
+function isPreformPartFileRequired(part) {
+  if (String(part?.sourceType || '').trim().toLowerCase() === 'custom') return true;
+  return part?.requiresModelFile !== false && part?.hideOwnPickRow !== true;
+}
+
 function isPreformQueueItemEligible(item) {
-  return !isManualCadQueueItem(item) && (!item?.isRework
-    || (item.childItems || []).some((child) => !child.isRework && getPreformChildBuildQuantity(child) > 0));
+  if (isManualCadQueueItem(item)) return false;
+  if (String(item?.sourceType || '').trim().toLowerCase() === 'custom') return true;
+  return (!item?.isRework && isPreformPartFileRequired(item))
+    || (item?.childItems || []).some((child) => !child.isRework
+      && isPreformPartFileRequired(child) && getPreformChildBuildQuantity(child) > 0);
 }
 
 function isManualCadQueueItem(item) {
@@ -401,20 +412,27 @@ function refreshQueuedComponentQuantities({ item, skuMap }) {
 }
 
 function applySheetReworkFlags({ items, skuMap, refreshComponentQuantities = false }) {
-  const flagPart = (part) => {
+  const flagPart = (part, queueKey) => {
     const row = skuMap.get(normalizeSku(part.sku));
+    const isFdm = normalizePrintQueueKey(queueKey) === 'fdm';
     return { ...part, isRework: row ? canReworkSheetRow(row) : Boolean(part.isRework),
-      requiresCage: row ? canCageSheetRow(row) : part.requiresCage === true };
+      requiresCage: row ? canCageSheetRow(row) : part.requiresCage === true,
+      requiresModelFile: isFdm || (row ? row.hideOwnPickRow !== true : isPreformPartFileRequired(part)),
+      ...(Object.prototype.hasOwnProperty.call(part, 'hideOwnPickRow')
+        ? { hideOwnPickRow: !isFdm && (row ? row.hideOwnPickRow === true : part.hideOwnPickRow === true) } : {}),
+    };
   };
   return items.map((item) => {
     if (String(item.sourceType || '').toLowerCase() === 'custom') {
       // Raw upload metadata is retained for source validation. Catalogue BOM
       // children are ignored by the custom-file build/review paths.
-      return { ...item, isRework: false, requiresCage: item.requiresCage === true, childItems: item.childItems || [] };
+      return { ...item, isRework: false, requiresCage: item.requiresCage === true,
+        requiresModelFile: true, childItems: item.childItems || [] };
     }
     const current = refreshComponentQuantities && item.stageKey === DEFAULT_PRINT_QUEUE_STAGE && !item.savedBuild
       ? refreshQueuedComponentQuantities({ item, skuMap }) : item;
-    return { ...flagPart(current), childItems: (current.childItems || []).map(flagPart) };
+    return { ...flagPart(current, current.queueKey),
+      childItems: (current.childItems || []).map((child) => flagPart(child, current.queueKey)) };
   });
 }
 
@@ -435,6 +453,7 @@ module.exports = {
   buildPrintQueueItemsForCatalogSku,
   canReworkSheetRow,
   canCageSheetRow,
+  isPreformPartFileRequired,
   isPreformQueueItemEligible,
   getPreformChildBuildQuantity,
   isManualCadQueueItem,
