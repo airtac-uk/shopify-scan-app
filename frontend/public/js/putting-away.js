@@ -38,15 +38,21 @@ function focusSkuInput({ selectAll = false } = {}) {
   }
 }
 
+function syncControlAvailability() {
+  const lookupButton = document.getElementById('putAwayLookupBtn');
+  const clearButton = document.getElementById('putAwayClearBtn');
+  if (lookupButton) lookupButton.disabled = loading;
+  if (clearButton) clearButton.disabled = loading || scannedItems.size === 0;
+  document.querySelectorAll('[data-cage-sku]').forEach(input => {
+    input.disabled = loading || pendingCageFlags.has(normalizeSku(input.dataset.cageSku));
+  });
+}
+
 function setLoading(isLoading) {
   loading = isLoading;
   const spinner = document.getElementById('putAwaySpinner');
-  const lookupButton = document.getElementById('putAwayLookupBtn');
-  const clearButton = document.getElementById('putAwayClearBtn');
-
   if (spinner) spinner.style.display = loading ? 'inline-block' : 'none';
-  if (lookupButton) lookupButton.disabled = loading;
-  if (clearButton) clearButton.disabled = loading || scannedItems.size === 0;
+  syncControlAvailability();
   renderPartExplorerCatalog();
 }
 
@@ -562,7 +568,8 @@ function renderScannedItems() {
     empty.textContent = 'Search or scan a SKU to show its location and parts.';
     container.appendChild(empty);
     updateSummary();
-    setLoading(false);
+    syncControlAvailability();
+    renderPartExplorerCatalog();
     return;
   }
 
@@ -669,7 +676,8 @@ function renderScannedItems() {
   });
 
   updateSummary();
-  setLoading(false);
+  syncControlAvailability();
+  renderPartExplorerCatalog();
 }
 
 function applyCageFlagState(state) {
@@ -734,6 +742,7 @@ function createCageFlagControl(item) {
   const sku = normalizeSku(item.sku);
   const saving = pendingCageFlags.has(sku);
   input.type = 'checkbox';
+  input.dataset.cageSku = sku;
   input.checked = saving ? pendingCageFlags.get(sku) : item.requiresCage === true;
   input.disabled = saving || loading;
   input.setAttribute('aria-label', `Cage small parts for ${sku}`);
