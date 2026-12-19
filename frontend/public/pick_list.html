@@ -4,102 +4,99 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Shopify Pick List</title>
-  <link rel="stylesheet" href="css/style.css?v=queue-jumps-20261130" />
+  <link rel="stylesheet" href="css/style.css?v=workshop-20261219" />
+  <link rel="stylesheet" href="css/orders.css?v=workshop-20261219" />
   <script src="/js/theme-secret.js" defer></script>
 </head>
-<body data-enable-hid-scan="true" class="pick-list-page">
+<body data-enable-hid-scan="true" class="pick-list-page orders-page">
   <main class="pick-list-layout">
-    <header class="pick-list-floating-header">
-      <div class="pick-list-floating-header__top">
-        <nav class="pick-list-link-row" aria-label="Pick list navigation">
-          <a href="/order_flow.html" class="pick-list-link">Monitor</a>
-          <a href="/putting_away.html" class="pick-list-link">Part Explorer</a>
-          <a href="/awaiting_parts.html" class="pick-list-link">Awaiting Parts Queue</a>
-          <a href="/print_queue.html" class="pick-list-link">Print Queue</a>
-          <a href="/fdm_print_queue.html" class="pick-list-link">FDM Print Queue</a>
-        </nav>
-        <div class="pick-list-order-summary" aria-live="polite">
-          <p id="pickListOrderMeta" class="pick-list-order-meta">No order loaded</p>
-          <p id="pickListOrderStatus" class="pick-list-order-status">Awaiting scan</p>
+    <nav class="pick-list-link-row" aria-label="Pick list navigation">
+      <a href="/order_flow.html" class="pick-list-link">Monitor</a>
+      <a href="/putting_away.html" class="pick-list-link">Part Explorer</a>
+      <a href="/awaiting_parts.html" class="pick-list-link">Awaiting Parts Queue</a>
+      <a href="/print_queue.html" class="pick-list-link">Print Queue</a>
+      <a href="/fdm_print_queue.html" class="pick-list-link">FDM Print Queue</a>
+    </nav>
+    <section class="pick-list-controls" aria-label="Order lookup">
+      <div class="pick-list-input-row">
+        <input id="pickListBarcode" type="text" placeholder="Scan or enter order" autocomplete="off" autocapitalize="characters" aria-label="Order Barcode" />
+        <button id="pickListFetchBtn" type="button" title="Load order">Load</button>
+      </div>
+      <div class="pick-list-toggle-group" role="group" aria-label="Order mode">
+        <div class="pick-list-toggle-row">
+          <label class="pick-list-toggle-label" for="pickerModeToggle">
+            <input id="pickerModeToggle" type="checkbox" />
+            Picker mode
+          </label>
+        </div>
+        <div class="pick-list-toggle-row">
+          <label class="pick-list-toggle-label" for="verifyModeToggle">
+            <input id="verifyModeToggle" type="checkbox" />
+            Verify Order
+          </label>
+        </div>
+        <div class="pick-list-toggle-row">
+          <label class="pick-list-toggle-label" for="wholesaleModeToggle">
+            <input id="wholesaleModeToggle" type="checkbox" />
+            Builder mode
+          </label>
+        </div>
+        <div class="pick-list-toggle-row">
+          <label class="pick-list-toggle-label" for="qcModeToggle">
+            <input id="qcModeToggle" type="checkbox" />
+            QC
+          </label>
         </div>
       </div>
+    </section>
 
-      <div class="pick-list-floating-header__body">
-        <section class="pick-list-controls" aria-label="Order lookup">
-          <div class="pick-list-input-row">
-            <input id="pickListBarcode" type="text" placeholder="AT..." autocomplete="off" autocapitalize="characters" aria-label="Order Barcode" />
-            <button id="pickListFetchBtn" type="button" title="Build Pick List">Build</button>
-          </div>
-          <div class="pick-list-toggle-group">
-            <div class="pick-list-toggle-row">
-              <label class="pick-list-toggle-label" for="pickerModeToggle">
-                <input id="pickerModeToggle" type="checkbox" />
-                Picker mode
-              </label>
-            </div>
-            <div class="pick-list-toggle-row">
-              <label class="pick-list-toggle-label" for="verifyModeToggle">
-                <input id="verifyModeToggle" type="checkbox" />
-                Verify Order
-              </label>
-            </div>
-            <div class="pick-list-toggle-row">
-              <label class="pick-list-toggle-label" for="wholesaleModeToggle">
-                <input id="wholesaleModeToggle" type="checkbox" />
-                Builder mode
-              </label>
-            </div>
-            <div class="pick-list-toggle-row">
-              <label class="pick-list-toggle-label" for="qcModeToggle">
-                <input id="qcModeToggle" type="checkbox" />
-                QC
-              </label>
-            </div>
-          </div>
-          <div class="pick-list-status-row">
-            <span id="pickListSpinner" class="loader" style="display:none;"></span>
-            <p id="pickListStatus" data-type="info" role="status" aria-live="polite" aria-atomic="true">Ready to scan.</p>
-          </div>
-        </section>
+    <section id="newOrderQueuePanel" class="pick-new-order-queue" hidden aria-label="New order queue">
+      <div class="pick-new-order-queue__head">
+        <div>
+          <p class="pick-new-order-queue__eyebrow">New Order Queue</p>
+          <p id="newOrderQueueStatus" class="pick-new-order-queue__status">Not loaded</p>
+          <p id="newOrderQueueLastRacked" class="pick-new-order-queue__last-racked">Last racked: None yet</p>
+        </div>
+        <div class="pick-new-order-queue__actions">
+          <button id="newOrderQueueStartBtn" type="button">Start</button>
+          <button id="newOrderQueueRefreshBtn" type="button">Refresh</button>
+          <button id="newOrderQueuePrintBtn" type="button">Print slip</button>
+          <button id="newOrderQueuePreviousBtn" type="button">Previous</button>
+          <button id="newOrderQueueJump25Btn" class="pick-new-order-queue__jump" type="button" title="Move forward 25 orders" aria-label="Move forward 25 orders" disabled>+25</button>
+          <button id="newOrderQueueJump50Btn" class="pick-new-order-queue__jump" type="button" title="Move forward 50 orders" aria-label="Move forward 50 orders" disabled>+50</button>
+          <button id="newOrderQueueNextBtn" type="button">Next</button>
+          <button id="newOrderQueueEndBtn" type="button" title="Start with the newest order and work backwards">Skip to end</button>
+        </div>
+      </div>
+      <div id="newOrderQueueList" class="pick-new-order-queue__list" hidden></div>
+    </section>
 
-        <section id="newOrderQueuePanel" class="pick-new-order-queue" aria-label="New order queue">
-          <div class="pick-new-order-queue__head">
-            <div>
-              <p class="pick-new-order-queue__eyebrow">New Order Queue</p>
-              <p id="newOrderQueueStatus" class="pick-new-order-queue__status">Not loaded</p>
-              <p id="newOrderQueueLastRacked" class="pick-new-order-queue__last-racked">Last racked: None yet</p>
-            </div>
-            <div class="pick-new-order-queue__actions">
-              <button id="newOrderQueueStartBtn" type="button">Start</button>
-              <button id="newOrderQueueRefreshBtn" type="button">Refresh</button>
-              <button id="newOrderQueuePrintBtn" type="button">Print slip</button>
-              <button id="newOrderQueuePreviousBtn" type="button">Previous</button>
-              <button id="newOrderQueueJump25Btn" class="pick-new-order-queue__jump" type="button" title="Move forward 25 orders" aria-label="Move forward 25 orders" disabled>+25</button>
-              <button id="newOrderQueueJump50Btn" class="pick-new-order-queue__jump" type="button" title="Move forward 50 orders" aria-label="Move forward 50 orders" disabled>+50</button>
-              <button id="newOrderQueueNextBtn" type="button">Next</button>
-              <button id="newOrderQueueEndBtn" type="button" title="Start with the newest order and work backwards">Skip to end</button>
-            </div>
-          </div>
-          <div id="newOrderQueueList" class="pick-new-order-queue__list" hidden></div>
-        </section>
-
-        <section class="pick-list-actions" aria-label="Order actions">
-          <p id="pickListOrderNote" class="pick-list-order-note" hidden></p>
-          <p id="pickListQcFailReasons" class="pick-list-order-note pick-list-qc-fail-note" hidden></p>
-          <div class="pick-list-action-grid">
-            <button type="button" class="pick-list-action-btn" data-order-action="racked_up" data-picker-visible="true" data-verify-visible="false" data-qc-visible="false">Racked</button>
-            <button type="button" class="pick-list-action-btn pick-list-action-btn--warn" data-order-action="awaiting_parts" data-picker-visible="true" data-verify-visible="true" data-qc-visible="false">Awaiting Parts</button>
-            <button type="button" class="pick-list-action-btn" data-order-action="waiting_qc" data-picker-visible="false" data-verify-visible="false" data-builder-visible="true" data-qc-visible="false">Waiting QC</button>
-            <button type="button" class="pick-list-action-btn" data-order-action="wholesale_adapter_built" data-picker-visible="false" data-verify-visible="false" data-qc-visible="false">Builder Adapter</button>
-            <button type="button" class="pick-list-action-btn pick-list-action-btn--qc-pass" data-order-action="qc_passed" data-picker-visible="false" data-verify-visible="false" data-qc-visible="true">QC PASS</button>
-            <button type="button" class="pick-list-action-btn pick-list-action-btn--warn pick-list-action-btn--qc-fail" data-order-action="qc_fail" data-picker-visible="false" data-verify-visible="false" data-qc-visible="true">QC FAIL</button>
-            <button type="button" class="pick-list-action-btn" data-order-action="packaged" data-picker-visible="true" data-verify-visible="true" data-qc-visible="false">Packaged</button>
-            <button id="bagLabelsOpenBtn" type="button" class="pick-list-action-btn" data-picker-visible="true" data-verify-visible="true" data-qc-visible="false">Bag Labels</button>
-            <button type="button" class="pick-list-action-btn pick-list-action-btn--hold" data-order-action="on_hold" data-picker-visible="false" data-verify-visible="false" data-qc-visible="false">On Hold</button>
-          </div>
-        </section>
+    <header class="pick-list-floating-header">
+      <div class="pick-list-order-summary" aria-live="polite">
+        <p id="pickListOrderMeta" class="pick-list-order-meta">No order loaded</p>
+        <p id="pickListOrderStatus" class="pick-list-order-status">Awaiting scan</p>
+      </div>
+      <section class="pick-list-actions" aria-label="Order actions">
+        <div class="pick-list-action-grid">
+          <button type="button" class="pick-list-action-btn" data-order-action="racked_up" data-picker-visible="true" data-verify-visible="false" data-qc-visible="false">Racked</button>
+          <button type="button" class="pick-list-action-btn pick-list-action-btn--warn" data-order-action="awaiting_parts" data-picker-visible="true" data-verify-visible="true" data-qc-visible="false">Awaiting Parts</button>
+          <button type="button" class="pick-list-action-btn" data-order-action="waiting_qc" data-picker-visible="false" data-verify-visible="false" data-builder-visible="true" data-qc-visible="false">Waiting QC</button>
+          <button type="button" class="pick-list-action-btn" data-order-action="wholesale_adapter_built" data-picker-visible="false" data-verify-visible="false" data-qc-visible="false">Builder Adapter</button>
+          <button type="button" class="pick-list-action-btn pick-list-action-btn--qc-pass" data-order-action="qc_passed" data-picker-visible="false" data-verify-visible="false" data-qc-visible="true">QC PASS</button>
+          <button type="button" class="pick-list-action-btn pick-list-action-btn--warn pick-list-action-btn--qc-fail" data-order-action="qc_fail" data-picker-visible="false" data-verify-visible="false" data-qc-visible="true">QC FAIL</button>
+          <button type="button" class="pick-list-action-btn" data-order-action="packaged" data-picker-visible="true" data-verify-visible="true" data-qc-visible="false">Packaged</button>
+          <button id="bagLabelsOpenBtn" type="button" class="pick-list-action-btn" data-picker-visible="true" data-verify-visible="true" data-qc-visible="false">Bag Labels</button>
+          <button type="button" class="pick-list-action-btn pick-list-action-btn--hold" data-order-action="on_hold" data-picker-visible="false" data-verify-visible="false" data-qc-visible="false">On Hold</button>
+        </div>
+      </section>
+      <div class="pick-list-status-row">
+        <span id="pickListSpinner" class="loader" style="display:none;"></span>
+        <p id="pickListStatus" data-type="info" role="status" aria-live="polite" aria-atomic="true">Ready to scan.</p>
       </div>
     </header>
+
+    <p id="pickListOrderNote" class="pick-list-order-note" hidden></p>
+    <p id="pickListQcFailReasons" class="pick-list-order-note pick-list-qc-fail-note" hidden></p>
 
     <section id="pickListWorkflowAlert" class="pick-list-workflow-alert" hidden>
       <p class="pick-list-workflow-alert__eyebrow">Workflow Warning</p>
@@ -247,8 +244,9 @@
 
   <script src="/js/auth-guard.js"></script>
   <script src="/js/employee-shell.js"></script>
+  <script src="/js/workshop-viewport.js?v=20261219"></script>
   <script src="/js/order-summary.js?v=waiting-qc-today-20261211"></script>
   <script src="js/secondary-locations.js?v=request-clears-overstock-20261214"></script>
-  <script src="js/pick-list.js?v=fdm-dismissed-requests-20261217"></script>
+  <script src="js/pick-list.js?v=workshop-20261219"></script>
 </body>
 </html>

@@ -1,0 +1,206 @@
+/* SLS build management and orientation tools. Keep these overrides local. */
+.build-workspace-page {
+  --build-border: #344354;
+  --build-panel: #161b22;
+  --build-muted-panel: #111820;
+  --build-text: #e7edf5;
+  --orientation-view-height: clamp(320px, 56vh, 620px);
+}
+
+html.theme-light .build-workspace-page {
+  --build-border: #c6d2df;
+  --build-panel: #fff;
+  --build-muted-panel: #f0f4f9;
+  --build-text: #172c41;
+}
+
+.build-workspace-page [hidden] { display: none !important; }
+.build-workspace-page .print-queue-layout { max-width: none; min-width: 0; }
+.build-workspace-page .print-build-layout,
+.build-workspace-page .print-config-layout { container-type: inline-size; }
+.build-page-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; }
+.build-page-heading h1 { margin: 0; font-size: clamp(24px, 2.2vw, 32px); }
+.build-page-heading .pick-list-link { display: inline-flex; align-items: center; min-height: 44px; margin: 0; }
+.build-page-heading .pick-list-link:hover { text-decoration: underline; }
+.build-workspace-page .pick-list-topbar p { max-width: 90ch; line-height: 1.45; }
+.build-workspace-page :is(.print-queue-controls, .print-queue-panel) { min-width: 0; padding: 16px; }
+.build-workspace-page :is(h2, h3, p, label, a, button, small, strong) { overflow-wrap: anywhere; }
+.build-workspace-page :is(input, select, button) { box-sizing: border-box; min-width: 0; max-width: 100%; }
+.build-workspace-page :is(input:not([type="checkbox"]), select) { min-height: 40px; font-size: 14px; }
+.build-workspace-page :is(button, .print-queue-status-action) {
+  min-height: 40px;
+  width: auto;
+  margin: 0;
+  padding: 9px 12px;
+  font-size: 14px;
+  line-height: 1.35;
+  white-space: normal;
+}
+.build-workspace-page :is(button, a, input, select, summary):focus-visible { outline: 3px solid #75aaff; outline-offset: 3px; }
+.build-workspace-page .print-queue-panel__head { flex-wrap: wrap; gap: 12px; }
+.build-workspace-page .print-queue-panel__head > div { min-width: 0; }
+.build-workspace-page .print-queue-panel__head h2 { margin: 0 0 6px; font-size: 20px; }
+.build-workspace-page .print-queue-panel__head p { margin: 0; font-size: 13px; line-height: 1.5; }
+.build-workspace-page :is(.print-queue-status, .print-project-review-warning) { overflow-wrap: anywhere; line-height: 1.5; }
+.build-workspace-page .print-queue-actions { flex-wrap: wrap; min-width: 0; }
+.build-workspace-page .print-queue-actions button { min-width: 0; }
+
+/* Keep the primary action and project choice together without a tall toolbar. */
+.build-workspace-page .build-project-toolbar { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: center; }
+.build-workspace-page .build-project-toolbar > .print-queue-muted { flex: 1 1 34rem; line-height: 1.5; }
+.build-workspace-page .build-primary-actions { flex: 0 1 auto; }
+.build-workspace-page #buildRefresh,
+.build-workspace-page #buildCopyName,
+.build-workspace-page #buildRepack,
+.build-workspace-page #buildReturnToQueue,
+.build-workspace-page #buildStartFresh,
+.build-workspace-page #buildResetView { border: 1px solid var(--build-border); background: var(--build-muted-panel); color: var(--build-text); }
+.build-workspace-page .print-build-selectors { gap: 12px; }
+.build-workspace-page .print-build-selectors label { flex: 3 1 26rem; min-width: 0; font-size: 13px; font-weight: 700; }
+.build-workspace-page .print-build-selectors #buildSceneField { flex: 1 1 16rem; }
+.build-workspace-page .print-build-selectors select { min-width: 0; max-width: 100%; }
+.build-workspace-page #buildSavedActions { gap: 8px; }
+.build-workspace-page .print-build-approval { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 18px; margin-top: 4px; }
+.build-workspace-page .print-build-approval .print-build-approve { width: auto; min-height: 54px; padding: 10px 22px; font-size: 18px; letter-spacing: .035em; }
+.build-workspace-page #buildApprovalSummary { flex: 1 1 26rem; line-height: 1.5; }
+.build-workspace-page .print-build-metrics { gap: 10px; margin: 12px 0; }
+.build-workspace-page .print-build-metrics .print-queue-stat { min-width: 0; padding: 12px 14px; gap: 5px; }
+.build-workspace-page .print-build-metrics strong { font-size: 22px; line-height: 1.2; }
+.build-workspace-page .print-build-columns { grid-template-columns: minmax(0, 1fr); gap: 14px; align-items: start; }
+.build-workspace-page .build-viewer-actions { display: flex; flex-wrap: wrap; align-items: start; gap: 8px; }
+.build-workspace-page .print-build-viewer-panel > .print-queue-panel__head > div:first-child { flex: 1 1 20rem; }
+.build-workspace-page #buildCanvas { height: clamp(280px, 50vh, 560px); }
+.build-workspace-page #buildViewerStatus { max-height: 40%; overflow-y: auto; line-height: 1.45; }
+.build-workspace-page #buildParts { min-width: 0; overflow-x: auto; }
+.build-workspace-page .print-build-parts { min-width: 420px; }
+.build-workspace-page .print-build-parts th { position: sticky; top: 0; background: var(--build-panel); }
+.build-workspace-page .print-build-parts :is(th, td) { vertical-align: top; }
+.build-workspace-page #buildPartsTitle { margin-bottom: 10px; font-size: 17px; }
+.build-workspace-page .print-build-contents-scope { margin-bottom: 8px; }
+.build-workspace-page .print-build-topup > h2 { margin-bottom: 8px; font-size: 19px; }
+.build-workspace-page .print-build-topup > p { margin: 8px 0 12px; }
+.build-workspace-page .print-build-search-results { max-height: 240px; scrollbar-gutter: stable; }
+.build-workspace-page .print-build-search-results button { width: 100%; }
+.build-workspace-page #buildStockCart { min-width: 0; }
+.build-workspace-page .print-build-cart-row { grid-template-columns: minmax(0, 1fr) 70px auto; }
+.build-workspace-page .print-build-cart-row input[type="number"] { margin: 0; }
+.build-workspace-page .print-build-fill-choice input { flex: 0 0 auto; }
+.build-workspace-page #buildIncomingJobs { max-height: 320px; overflow-y: auto; padding-right: 6px; scrollbar-gutter: stable; }
+.build-workspace-page .print-build-incoming { line-height: 1.45; }
+.build-workspace-page .print-build-incoming input { flex: 0 0 auto; }
+.build-workspace-page .print-orientation-urgent__files { max-height: 240px; overflow-y: auto; }
+
+/* The review body scrolls; its decision buttons always stay in the dialog. */
+.build-workspace-page .build-preflight-dialog {
+  width: min(760px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  max-height: calc(100dvh - 32px);
+  padding: 0;
+  overflow: hidden;
+  background: var(--build-panel);
+  color: var(--build-text);
+}
+.build-workspace-page .build-preflight-dialog[open] { display: flex; flex-direction: column; }
+.build-workspace-page .build-components-dialog { width: min(1100px, calc(100vw - 32px)); }
+.build-workspace-page .build-dialog-heading { flex: 0 0 auto; padding: 18px 20px 14px; }
+.build-workspace-page .build-dialog-heading h2 { margin: 0 0 8px; font-size: 21px; line-height: 1.3; }
+.build-workspace-page .build-dialog-heading p { margin: 0; font-size: 13px; line-height: 1.5; }
+.build-workspace-page .build-dialog-heading .build-components-changed { margin-top: 8px; }
+.build-workspace-page .build-component-groups {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: 12px;
+  padding: 0 20px 18px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+.build-workspace-page .build-component-group { padding: 10px 12px; border-color: var(--build-border); }
+.build-workspace-page .build-component-group legend { font-size: 14px; line-height: 1.4; }
+.build-workspace-page .build-component-row { grid-template-columns: minmax(0, 1fr) 90px; gap: 12px; }
+.build-workspace-page .build-component-row__choice { min-width: 0; }
+.build-workspace-page .build-component-row__quantity input { min-height: 40px; }
+.build-workspace-page .build-component-row input[type="checkbox"] { flex: 0 0 auto; }
+.build-workspace-page #buildPreflightFiles { flex: 1 1 auto; min-height: 0; max-height: none; margin: 0; padding: 0 24px 18px 42px; overscroll-behavior: contain; }
+.build-workspace-page .build-dialog-footer { display: flex; flex: 0 0 auto; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px 18px; padding: 12px 20px; border-top: 1px solid var(--build-border); background: var(--build-muted-panel); }
+.build-workspace-page .build-dialog-footer .build-components-summary { flex: 1 1 16rem; margin: 0; font-size: 13px; line-height: 1.45; }
+.build-workspace-page .build-preflight-dialog__actions { min-width: 0; margin: 0; gap: 8px; }
+.build-workspace-page .build-preflight-dialog__actions button { min-height: 40px; }
+
+/* The orientation editor is primary; source configuration follows it. */
+.orientation-library-page .print-orientation-form { grid-template-columns: minmax(0, 1fr) auto; gap: 10px; margin-top: 12px; }
+.orientation-library-page .print-settings-form label { min-width: 0; }
+.orientation-library-page .print-settings-form input { width: 100%; margin: 0; }
+.orientation-library-page .print-settings-form button { min-width: 0; }
+.orientation-library-page .print-orientation-workspace { grid-template-columns: minmax(0, 1fr); align-items: start; gap: 16px; }
+.orientation-library-page .print-orientation-viewer { min-width: 0; min-height: 0; height: var(--orientation-view-height); }
+.orientation-library-page #printOrientationCanvas { height: 100%; }
+.orientation-library-page .print-orientation-viewer .print-stl-preview__status { max-height: 40%; overflow-y: auto; font-size: 13px; line-height: 1.45; }
+.orientation-library-page .print-orientation-side { display: flex; flex-direction: column; min-width: 0; max-height: var(--orientation-view-height); gap: 12px; }
+.orientation-library-page #printOrientationMeta { flex: 0 0 auto; line-height: 1.5; }
+.orientation-library-page .print-orientation-actions { flex: 0 0 auto; min-width: 0; }
+.orientation-library-page .print-orientation-side > .print-orientation-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.orientation-library-page #printOrientationSaveBtn { grid-column: 1 / -1; width: 100%; }
+.orientation-library-page #printOrientationResetBtn,
+.orientation-library-page #printOrientationSkipBtn { border: 1px solid var(--build-border); background: var(--build-muted-panel); color: var(--build-text); }
+.orientation-library-page .print-orientation-list { min-height: 0; grid-auto-rows: max-content; align-content: start; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; padding-right: 4px; }
+.orientation-library-page .print-orientation-saved { min-height: 54px; width: 100%; font-size: 13px; }
+.orientation-library-page .print-orientation-list__head { position: sticky; top: 0; z-index: 1; padding: 4px 0; background: var(--build-panel); }
+.orientation-library-page #printConfigSourcePanel { margin-top: 16px; }
+.orientation-library-page .print-model-source-form { margin-top: 14px; }
+.orientation-library-page .print-model-source-form p { margin: 0; font-size: 13px; line-height: 1.5; }
+.orientation-library-page #printUrgentOrientationPanel { display: grid; gap: 12px; margin-top: 16px; }
+.orientation-library-page .orientation-urgent-heading > :is(h2, p) { margin: 6px 0 0; }
+.orientation-library-page .orientation-urgent-heading h2 { font-size: 20px; }
+.orientation-library-page .orientation-urgent-heading p { font-size: 13px; line-height: 1.5; }
+.orientation-library-page .print-orientation-steps { margin: 0; padding-left: 22px; font-size: 13px; line-height: 1.5; }
+.orientation-library-page .print-orientation-steps li { padding-left: 3px; }
+
+@container (min-width: 900px) {
+  .build-workspace-page .print-build-columns { grid-template-columns: minmax(0, 1fr) minmax(300px, 360px); }
+}
+
+@container (min-width: 780px) {
+  .orientation-library-page .print-orientation-workspace { grid-template-columns: minmax(0, 1fr) minmax(260px, 320px); }
+  .orientation-library-page .print-orientation-panel { display: grid; grid-template-columns: minmax(0, 1fr) minmax(290px, 380px); column-gap: 20px; }
+  .orientation-library-page .print-orientation-form { margin-top: 0; align-self: end; }
+  .orientation-library-page .print-orientation-workspace { grid-column: 1 / -1; }
+  .orientation-library-page .print-model-source-form { grid-template-columns: minmax(0, 1fr) 180px auto; align-items: end; }
+  .orientation-library-page .print-model-source-form > button { grid-column: 3; grid-row: 1; }
+  .orientation-library-page .print-model-source-form > p { grid-column: 1 / -1; }
+  .orientation-library-page #printUrgentOrientationPanel { grid-template-columns: minmax(0, 1fr) auto; align-items: start; }
+  .orientation-library-page #printUrgentOrientationPanel > .print-orientation-actions { grid-column: 2; grid-row: 1; max-width: 360px; justify-content: flex-end; }
+  .orientation-library-page .print-orientation-steps { display: grid; grid-column: 1 / -1; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 24px; }
+}
+
+@media (min-width: 1000px) {
+  .build-workspace-page .build-component-groups { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 600px) {
+  .build-workspace-page :is(.print-queue-controls, .print-queue-panel) { padding: 12px; }
+  .build-workspace-page .print-build-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .build-workspace-page .print-build-metrics strong { font-size: 19px; }
+  .build-workspace-page .print-build-cart-row { grid-template-columns: minmax(0, 1fr) 70px; }
+  .build-workspace-page .print-build-cart-row > button { grid-column: 2; justify-self: end; }
+  .build-workspace-page .print-build-approval .print-build-approve { width: 100%; }
+  .build-workspace-page .build-dialog-heading { padding: 14px 14px 12px; }
+  .build-workspace-page .build-dialog-heading h2 { font-size: 19px; }
+  .build-workspace-page .build-component-groups { padding: 0 14px 14px; }
+  .build-workspace-page .build-dialog-footer { padding: 10px 14px; }
+  .build-workspace-page .build-dialog-footer .build-components-summary { flex-basis: 100%; }
+  .build-workspace-page .build-preflight-dialog__actions { width: 100%; }
+  .build-workspace-page .build-preflight-dialog__actions button { flex: 1 1 10rem; }
+  .orientation-library-page .print-orientation-form { grid-template-columns: minmax(0, 1fr); }
+  .orientation-library-page .print-orientation-form button { width: 100%; }
+  .orientation-library-page .print-orientation-side { max-height: none; }
+  .orientation-library-page .print-orientation-list { max-height: 320px; }
+}
+
+@media (pointer: coarse) {
+  .build-workspace-page :is(button, .print-queue-status-action, input:not([type="checkbox"]), select) { min-height: 44px; }
+  .build-workspace-page :is(input:not([type="checkbox"]), select) { font-size: 16px; }
+}

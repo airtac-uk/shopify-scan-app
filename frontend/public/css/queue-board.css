@@ -1,0 +1,93 @@
+.queue-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.queue-heading h1 { font-size: 28px; margin-bottom: 3px; }
+.queue-heading p { font-size: 14px; }
+.queue-view { display: flex; gap: 5px; }
+.queue-view label {
+  box-sizing: border-box;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 8px 14px;
+  min-height: 44px;
+  border: 1px solid #859fbc55;
+  border-radius: 8px;
+  cursor: pointer;
+  font-weight: 700;
+}
+.queue-view input { position: absolute; width: 1px; margin: 0; opacity: 0; }
+.queue-view label:has(:checked) { background: #2a7dff26; border-color: #418bec; }
+.queue-view label:has(:focus-visible) { outline: 2px solid #418bec; outline-offset: 2px; }
+
+.print-queue-controls { gap: 6px 12px; padding: 10px 14px; margin: 12px 0; }
+.print-queue-status-actions:empty { display: none; }
+.print-queue-actions { flex-wrap: wrap; }
+.print-queue-actions :is(a, button) { box-sizing: border-box; min-height: 44px; }
+.print-queue-panel--catalog { padding: 10px 14px; }
+.print-queue-panel--catalog .print-queue-panel__head { margin-bottom: 6px; align-items: center; }
+.print-queue-panel--catalog h2 { margin: 0; font-size: 18px; }
+.print-queue-search { flex: 1 1 300px; min-height: 44px; }
+.print-catalog-search-empty {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  padding: 0;
+  border: 0;
+  background: none;
+  overflow-wrap: anywhere;
+}
+.print-catalog-search-empty strong { font-size: 14px; }
+.preform-task-progress { box-sizing: border-box; }
+.print-queue-board { gap: 10px; }
+.fdm-print-queue-page .print-queue-board { grid-template-columns: repeat(3, minmax(230px, 1fr)); }
+.print-queue-column { box-sizing: border-box; }
+.print-queue-column__head { padding: 10px; }
+.print-queue-column__body { grid-template-columns: minmax(0, 1fr); padding: 8px; }
+.print-queue-card { padding: 10px; overflow-wrap: anywhere; }
+.print-queue-card__head { flex-wrap: wrap; gap: 8px; align-items: center; }
+.print-queue-card__head > div:first-child { flex: 1 1 145px; min-width: 0; }
+.print-queue-card__head-actions { margin-left: auto; gap: 12px; }
+.print-queue-card__quantity { grid-template-columns: 30px 50px 30px; gap: 4px; }
+.print-queue-card__quantity :is(input, button) { box-sizing: border-box; height: 30px; font-size: 15px; }
+.print-queue-delete-btn { width: 30px; height: 30px; }
+.print-queue-card__foot { align-items: center; }
+.print-queue-card__child { display: flex; flex-wrap: wrap; font-size: 13px; }
+.print-queue-card__child-sku { flex: 1 1 100%; }
+.print-queue-card__child :is(.print-queue-card__child-sku, .print-queue-card__child-location) {
+  white-space: normal;
+  overflow: visible;
+  max-width: 100%;
+}
+.print-queue-card__child-location { margin-left: auto; }
+.print-queue-put-away-btn { min-height: 44px; padding-inline: 14px; font-size: 14px; }
+@media (pointer: coarse) {
+  .print-queue-card__quantity { grid-template-columns: 44px 52px 44px; }
+  .print-queue-card__quantity :is(input, button) { height: 44px; font-size: 16px; }
+  .print-queue-card__head-actions { flex-wrap: wrap; max-width: 100%; }
+  .print-queue-delete-btn { width: 44px; height: 44px; }
+  .print-queue-card button, .print-catalog-add-btn, .print-file-drop-hint button { min-height: 44px; }
+  .print-queue-board { grid-template-columns: repeat(5, minmax(275px, 1fr)); }
+  .fdm-print-queue-page .print-queue-board { grid-template-columns: repeat(3, minmax(275px, 1fr)); }
+}
+
+/* Reuse the live Complete cards, including expanded components and location
+   checks. Switching views never changes a job or its queue stage. */
+.print-queue-layout:has(#queuePutAwayView:checked) :is(
+  .fdm-lookahead, .fdm-printers-summary, .print-queue-entry-grid,
+  .print-queue-column:not([data-print-drop-stage="complete"])
+) { display: none; }
+.print-queue-layout:has(#queuePutAwayView:checked) .print-queue-board {
+  grid-template-columns: minmax(0, 1fr);
+}
+.print-queue-layout:has(#queuePutAwayView:checked) .print-queue-column__body {
+  grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr));
+  align-items: start;
+}
+[data-print-drop-stage="complete"] .print-queue-card__qty--location { font-size: 16px; }

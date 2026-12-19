@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-function fixture({ compact = true } = {}) {
+function fixture({ compact = true, coarse = compact } = {}) {
   const events = new Map(), focus = [], scroll = [];
   function element(tag = 'div') {
     const node = { tag, value: '', dataset: {}, style: {}, attributes: {}, handlers: new Map(), children: [],
@@ -39,7 +39,8 @@ function fixture({ compact = true } = {}) {
   ids.partExplorerWorkspace.classList = { toggle(name, on) { if (on) classes.add(name); else classes.delete(name); } };
   const context = vm.createContext({ console, URL, Map, Set,
     setTimeout: () => 0, clearTimeout() {},
-    window: { addEventListener() {}, location: {}, matchMedia: query => ({ matches: query.includes('min-width') ? !compact : compact }) },
+    window: { addEventListener() {}, location: {}, matchMedia: query => ({ matches: query.includes('min-width')
+      ? !compact && !coarse : compact || query.includes('pointer: coarse') && coarse }) },
     document: { cookie: 'shop=fixture', body: { dataset: { enableHidScan: 'true' } },
       addEventListener: (name, handler) => events.set(name, handler),
       getElementById: id => ids[id] || null,
@@ -87,6 +88,17 @@ test('wide selection keeps matches alongside details and returns scanner focus w
   assert.equal(f.scroll.length, 0);
   assert.equal(f.focus.length, 1);
   assert.equal(f.focus[0].preventScroll, true);
+});
+
+test('landscape tablet selection reveals details without bringing back the touchscreen keyboard', async () => {
+  const f = fixture({ compact: false, coarse: true });
+  await f.context.lookupSku('SHIM');
+  assert(f.classes.has('is-catalog-collapsed'));
+  assert.equal(f.input.blurred, true);
+  assert.equal(f.focus.length, 0);
+  assert.equal(f.scroll.length, 1);
+  f.ids.partExplorerBrowseBtn.handlers.get('click')();
+  assert(!f.classes.has('is-catalog-collapsed'), 'Tablet users can reopen Search results after selection');
 });
 
 test('HID scanning outside search still loads a part without reopening the touchscreen keyboard', async () => {

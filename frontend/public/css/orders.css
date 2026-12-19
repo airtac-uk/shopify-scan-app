@@ -1,0 +1,251 @@
+/* Order lookup and queue navigation scroll away. Only the active order and
+   feedback stay under the employee toolbar while working down the list. */
+.orders-page [hidden] { display: none !important; }
+.orders-page .pick-list-layout { padding-top: 10px; }
+.orders-page .pick-list-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+}
+.pick-list-controls .pick-list-input-row { flex: 1 1 240px; gap: 6px; }
+.pick-list-input-row :is(input, button) { margin: 0; min-height: 44px; box-sizing: border-box; }
+.pick-list-input-row button { font-size: 15px; font-weight: 700; }
+.pick-list-toggle-group { gap: 6px; margin: 0; }
+.pick-list-toggle-label {
+  min-height: 44px;
+  box-sizing: border-box;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid #859fbc55;
+  gap: 6px;
+}
+.pick-list-toggle-label:has(:checked) {
+  background: #2a7dff26;
+  border-color: #418bec;
+}
+.pick-list-toggle-label:focus-within,
+.pick-list-item--pickable:has(.pick-list-picked-toggle :focus-visible) {
+  outline: 2px solid #418bec;
+  outline-offset: 2px;
+}
+
+.pick-new-order-queue { margin-top: 8px; padding: 6px 10px; }
+.pick-new-order-queue__head { align-items: center; flex-wrap: wrap; gap: 6px; }
+.pick-new-order-queue__head > div:first-child { min-width: 0; overflow-wrap: anywhere; }
+.pick-new-order-queue__last-racked { margin-top: 2px; white-space: normal; }
+.pick-new-order-queue__actions { gap: 6px; }
+.pick-new-order-queue__actions button,
+.pick-new-order-queue__actions button.pick-new-order-queue__jump {
+  width: auto;
+  flex: 1 0 auto;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 6px 10px;
+  font-size: 14px;
+}
+@media (max-width: 900px) {
+  .pick-new-order-queue__head > div:first-child {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+  }
+  .pick-new-order-queue__actions { width: 100%; }
+}
+
+.orders-page .pick-list-floating-header {
+  display: grid;
+  grid-template-columns: minmax(205px, 1fr) minmax(0, 2fr);
+  align-items: center;
+  gap: 5px 14px;
+  margin: 0 -12px 10px;
+  padding: 10px 12px 8px;
+  box-shadow: 0 6px 12px #0002;
+  overflow-wrap: anywhere;
+}
+.pick-list-order-summary { min-width: 0; max-width: none; text-align: left; }
+.pick-list-order-meta { font-size: clamp(24px, 2.6vw, 34px); line-height: 1.05; }
+.order-barcode { font-size: .66em; font-weight: 600; }
+#pickListOrderStatus { font-size: 15px; line-height: 1.25; }
+.pick-list-status-row { grid-column: 1 / -1; margin: 0; }
+.pick-list-action-grid { grid-template-columns: repeat(auto-fit, minmax(98px, 1fr)); gap: 7px; }
+.pick-list-actions .pick-list-action-btn { min-height: 52px; padding: 6px; font-size: 15px; }
+.pick-list-page--qc-mode .pick-list-actions .pick-list-action-btn { min-height: 56px; font-size: 21px; }
+.pick-list-order-note { padding: 8px 12px; overflow-wrap: anywhere; }
+.pick-list-grid { gap: 10px; grid-template-columns: minmax(0, 1fr); }
+.pick-list-card { margin: 0; padding: 12px; min-width: 0; overflow-wrap: anywhere; }
+.pick-list-card-header p { margin: 5px 0 0; }
+.pick-list-card-header h3 { font-size: 21px; }
+.pick-list-card-header :is(.pick-list-card-bundle-meta, .pick-list-card-awaiting-meta) { margin: 6px 0 0; }
+.pick-wholesale-order-warning h2 { font-size: 28px; }
+.pick-wholesale-order-warning p { font-size: 18px; margin-top: 6px; }
+.pick-wholesale-order-warning span { font-size: 14px; margin-top: 6px; }
+
+/* Let a single product and all verification lists use the whole work area. */
+@media (min-width: 1200px) {
+  .pick-list-grid:not(:has(.pick-verify-summary)) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .pick-list-card:only-child { grid-column: 1 / -1; }
+}
+.pick-list-items { container-type: inline-size; }
+.pick-list-item { align-items: center; }
+.pick-list-col-location,
+.pick-location-value { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
+.pick-location-part { box-sizing: border-box; padding: 4px 7px; }
+.pick-list-item-location { font-size: 23px; }
+.pick-list-item-note { font-size: 19px; }
+.pick-list-item-note:empty { border: 0; }
+.pick-list-item-note--pick-progress { flex-direction: column; align-items: start; gap: 4px; white-space: pre-wrap; }
+.pick-list-pick-progress { max-width: 100%; box-sizing: border-box; }
+.pick-list-pick-progress-current, .pick-list-pick-progress-target { min-width: 0; flex: 1; padding-inline: 4px; }
+.pick-list-item-action { gap: 6px; }
+.pick-list-awaiting-toggle, .pick-list-getting-low-btn {
+  margin: 0;
+  min-height: 44px;
+  border-radius: 8px;
+  font-size: 12px;
+  letter-spacing: .025em;
+}
+@media (min-width: 701px) {
+  .pick-list-item { grid-template-columns: minmax(0, 1.5fr) minmax(124px, 1fr) minmax(114px, .85fr) 118px; }
+  .pick-list-item-action button { width: 100%; min-width: 0; padding: 6px; }
+}
+@container (min-width: 680px) {
+  .pick-list-item { grid-template-columns: minmax(0, 1.6fr) minmax(130px, 1fr) minmax(114px, .9fr) 210px; }
+  .pick-list-item-action { flex-direction: row; align-items: center; }
+  .pick-list-item-action button { width: auto; min-width: 90px; padding: 6px 8px; }
+}
+
+/* Verify, builder and QC share the same row renderer. Keep quantities aligned
+   and let product names, variants and locations take as many lines as needed. */
+.pick-verify-summary .pick-list-card-header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 14px;
+}
+.pick-verify-summary .pick-list-card-header p { margin: 0; white-space: normal; }
+.pick-verify-item-info :is(h3, p) { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
+.pick-verify-item-info h3 { font-size: 17px; }
+.pick-verify-item--tap-scan .pick-verify-item-image { width: 44px; min-width: 44px; height: 44px; }
+.pick-verify-item--tap-scan .pick-verify-item-progress { font-size: 20px; }
+.pick-verify-location-row { max-width: 100%; flex-wrap: wrap; }
+.pick-verify-location-sku { font-size: 13px; }
+.pick-verify-item-locations { grid-template-columns: minmax(0, 1fr); }
+.pick-verify-item-locations .pick-list-item-location { font-size: 20px; }
+.pick-mode-list-card { padding: 0; background: none; border: 0; }
+@media (min-width: 701px) {
+  .pick-verify-item--tap-scan { grid-template-columns: 44px minmax(0, 1fr) minmax(0, 1fr) auto; gap: 12px; }
+}
+
+/* Builder controls sit alongside each SKU on short Chromebook displays. */
+.pick-list-page--wholesale-mode .pick-verify-item-btn { min-height: 44px; font-size: 14px; }
+@media (min-width: 900px) {
+  .pick-wholesale-summary {
+    display: grid;
+    grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr);
+    align-items: center;
+    gap: 14px;
+    padding: 6px 12px;
+  }
+  .pick-builder-summary-timer { margin: 0; padding: 6px 10px; }
+  .pick-list-page--wholesale-mode .pick-verify-item {
+    grid-template-columns: 48px minmax(0, 1fr) auto minmax(250px, 26%);
+    align-items: center;
+    padding: 9px 12px;
+  }
+  .pick-list-page--wholesale-mode .pick-verify-item-progress,
+  .pick-list-page--wholesale-mode .pick-verify-item-actions { grid-column: auto; padding: 0; }
+  .pick-list-page--wholesale-mode .pick-verify-item-actions {
+    grid-template-columns: 1.35fr 1fr .65fr;
+  }
+}
+.pick-builder-summary-timer__item { overflow-wrap: anywhere; white-space: normal; }
+.pick-qc-mode-card {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  align-items: center;
+  padding: 10px 14px;
+  border-width: 2px;
+}
+.pick-qc-mode-card__eyebrow { font-size: 14px; margin: 0; }
+.pick-qc-mode-card h2 { font-size: clamp(24px, 3vw, 36px); line-height: 1.1; }
+.pick-qc-mode-card__detail { flex: 1 1 300px; font-size: 16px; margin: 0; line-height: 1.3; }
+.pick-qc-item { align-items: center; padding: 10px 12px; }
+.pick-qc-item-progress { padding: 0; flex-wrap: wrap; }
+.pick-qc-item-progress span { font-size: 15px; }
+.pick-qc-item-actions { gap: 10px; }
+.pick-qc-item-actions button { min-height: 48px; font-size: 16px; }
+@media (min-width: 1000px) {
+  .pick-qc-item { grid-template-columns: 48px minmax(0, 1fr) 40%; }
+  .pick-qc-item--no-thumb { grid-template-columns: minmax(0, 1fr) 40%; }
+  .pick-qc-item .pick-verify-item-image { grid-row: 1 / 3; }
+  .pick-qc-item-progress { grid-row: 2; grid-column: -3 / -2; }
+  .pick-qc-item-actions { grid-row: 1 / 3; grid-column: -2; }
+}
+
+/* Dialog content uses the visible area above the tablet keyboard. */
+.orders-page .pick-modal {
+  box-sizing: border-box;
+  top: var(--workshop-top, 0px);
+  bottom: auto;
+  height: var(--workshop-vh, 100dvh);
+}
+.orders-page .pick-modal__panel {
+  box-sizing: border-box;
+  max-height: 100%;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+}
+#verifyShippingModal.pick-modal { height: var(--workshop-vh, 100dvh); }
+#verifyShippingModal .pick-shipping-modal__panel { height: 100%; max-height: 100%; }
+.pick-shipping-modal__head { align-items: center; margin-bottom: 6px; }
+.pick-shipping-package-card, .pick-shipping-package-list, .pick-shipping-allocation,
+.pick-shipping-package-entry, .pick-shipping-weight-entry { min-width: 0; }
+.pick-shipping-rate-form :is(.pick-shipping-package-select, .pick-shipping-package-type-select) {
+  min-width: 0;
+  padding-right: 40px;
+  min-height: 56px;
+  font-size: 21px;
+}
+@media (min-width: 701px) {
+  .pick-shipping-package-card {
+    grid-template-columns: minmax(0, 1fr) minmax(174px, 25%);
+    align-items: start;
+  }
+  .pick-shipping-package-card__head { grid-column: 1 / -1; }
+  .pick-shipping-weight-label input { padding: 8px 10px; font-size: 30px; }
+}
+.pick-shipping-weight-keypad__key { margin: 0; }
+.pick-shipping-label-actions > *, .pick-shipping-package-remove, .pick-shipping-package-add,
+.pick-shipping-modal__close, .pick-shipping-secondary-btn, .pick-product-image-modal__close,
+.pick-modal-btn, .pick-modal-qty, .pick-modal-select, .pick-bag-label-row input, .pick-bag-label-row__remove,
+.pick-bag-labels-add, .secondary-location-actions button { min-height: 44px; }
+.pick-modal :is(textarea, select, input) { box-sizing: border-box; min-width: 0; }
+.pick-modal-qty, .pick-modal-textarea, .pick-modal-select { font-size: 16px; }
+.pick-modal-item { align-items: center; min-height: 44px; }
+.pick-modal-item__body { align-items: center; }
+.pick-modal-item input[type="checkbox"] { width: 24px; height: 24px; flex-shrink: 0; }
+.pick-modal-actions { flex-wrap: wrap; }
+:is(#awaitingPartsModal, #bagLabelsModal) .pick-modal__panel { display: flex; flex-direction: column; }
+:is(#awaitingPartsForm, #bagLabelsList) { overflow-y: auto; overscroll-behavior: contain; }
+.pick-bag-label-row label { min-width: 0; }
+.secondary-location-dialog .secondary-location-empty { min-height: 44px; align-items: center; }
+.secondary-location-dialog input[type="checkbox"] { width: 24px; height: 24px; }
+
+@media (max-width: 700px) {
+  .pick-list-toggle-group { width: 100%; display: grid; grid-template-columns: repeat(2, 1fr); }
+  .pick-list-toggle-label { width: 100%; }
+  .orders-page .pick-list-floating-header { grid-template-columns: minmax(0, 1fr); position: static; }
+  .pick-list-order-summary { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 12px; }
+  .pick-qc-item--no-thumb { grid-template-columns: minmax(0, 1fr); }
+  .pick-qc-item--no-thumb .pick-verify-item-info, .pick-qc-item-progress, .pick-qc-item-actions { grid-column: 1 / -1; }
+  .pick-verify-item--tap-scan { grid-template-columns: 44px minmax(0, 1fr); }
+  .pick-verify-location-sku { max-width: 100%; }
+}
+@media (max-height: 500px) {
+  .orders-page .pick-list-floating-header { position: static; }
+  :is(#awaitingPartsModal, #bagLabelsModal) .pick-modal__panel { display: block; }
+}

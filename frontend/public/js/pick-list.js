@@ -197,6 +197,13 @@ function focusBarcodeInput({ selectAll = false, preventScroll = false } = {}) {
 }
 
 function refocusBarcodeInputForScanner() {
+  // A hardware scanner also works via the document key handler. Don't summon
+  // the on-screen keyboard or pan back to lookup after a tap on an iPad.
+  if (window.matchMedia?.('(pointer: coarse)').matches) {
+    const input = document.getElementById('pickListBarcode');
+    if (input && input === document.activeElement) input.blur();
+    return;
+  }
   window.setTimeout(() => focusBarcodeInput({ preventScroll: true }), 0);
 }
 
@@ -2093,13 +2100,13 @@ function renderNewOrderQueuePanel() {
     } else if (newOrderQueueState.printing) {
       status.textContent = `Printing packing label for ${currentOrderNumber || currentOrderBarcode}...`;
     } else if (newOrderQueueState.loading) {
-      status.textContent = 'Loading new_order queue...';
+      status.textContent = 'Loading new orders…';
     } else if (!orderCount) {
-      status.textContent = 'No new_order orders loaded';
+      status.textContent = 'No orders loaded';
     } else if (activeItem) {
       status.textContent = `${newOrderQueueState.index + 1}/${orderCount}: ${activeItem.orderNumber || activeItem.barcode} · ${direction < 0 ? 'Backwards' : 'Forwards'}`;
     } else {
-      status.textContent = `${orderCount} new_order order${orderCount === 1 ? '' : 's'} ready`;
+      status.textContent = `${orderCount} new order${orderCount === 1 ? '' : 's'} ready`;
     }
   }
   if (lastRacked) {
@@ -2684,7 +2691,7 @@ function renderOrderHeaderMeta() {
   ].filter(Boolean);
 
   orderMeta.replaceChildren();
-  const orderMetaText = `${orderLabel}${barcodeLabel}`;
+  let orderIdentity = orderMeta;
   if (currentOrderAdminUrl) {
     const orderLink = document.createElement('a');
     orderLink.className = 'pick-list-order-meta__link';
@@ -2692,10 +2699,15 @@ function renderOrderHeaderMeta() {
     orderLink.target = '_blank';
     orderLink.rel = 'noopener noreferrer';
     orderLink.title = `Open ${orderLabel} in Shopify`;
-    orderLink.textContent = orderMetaText;
     orderMeta.appendChild(orderLink);
-  } else {
-    orderMeta.textContent = orderMetaText;
+    orderIdentity = orderLink;
+  }
+  orderIdentity.textContent = orderLabel;
+  if (barcodeLabel) {
+    const code = document.createElement('span');
+    code.className = 'order-barcode';
+    code.textContent = barcodeLabel;
+    orderIdentity.appendChild(code);
   }
   orderStatus.textContent = statusParts.length ? statusParts.join(' / ') : 'No tag or status';
   const noteText = String(currentOrderHumanNote || '').trim();
@@ -4720,7 +4732,7 @@ function renderRows(container, rows, emptyText, sectionTitle = '', line = null) 
 
   const noteHeader = document.createElement('div');
   noteHeader.className = 'pick-list-cell pick-list-col-note';
-  noteHeader.textContent = 'Note';
+  noteHeader.textContent = pickerModeEnabled ? 'Picked / Note' : 'Note';
 
   const actionHeader = document.createElement('div');
   actionHeader.className = 'pick-list-cell pick-list-col-action';
@@ -4772,9 +4784,6 @@ function renderRows(container, rows, emptyText, sectionTitle = '', line = null) 
       Number(row.quantity) > 1 ? `${row.sku} x${row.quantity}` : `${row.sku}`,
       getPickRowDisplayPickType(row)
     );
-    if (pickProgress && !shouldReplaceNoteWithProgress) {
-      main.appendChild(pickProgress);
-    }
     if (isAwaitingParts) {
       const badge = document.createElement('span');
       badge.className = 'pick-list-awaiting-parts-badge';
@@ -4798,12 +4807,11 @@ function renderRows(container, rows, emptyText, sectionTitle = '', line = null) 
 
     const note = document.createElement('div');
     note.className = 'pick-list-cell pick-list-col-note pick-list-item-note';
-    if (shouldReplaceNoteWithProgress) {
+    if (pickProgress) {
       note.classList.add('pick-list-item-note--pick-progress');
       note.appendChild(pickProgress);
-    } else {
-      note.textContent = noteText;
     }
+    if (noteText && !shouldReplaceNoteWithProgress) note.append(noteText);
 
     const action = document.createElement('div');
     action.className = 'pick-list-cell pick-list-col-action pick-list-item-action';
@@ -8907,7 +8915,7 @@ async function fetchPickList(barcodeInput, { skipActionReminder = false } = {}) 
     if (barcodeInputEl) {
       barcodeInputEl.value = '';
     }
-    focusBarcodeInput();
+    refocusBarcodeInputForScanner();
 
     if (currentWorkflowBlock) {
       showWorkflowBlockedWarning(currentWorkflowBlock.message);
@@ -8954,7 +8962,8 @@ function setupHidScan() {
 
     const target = event.target;
     const tagName = target?.tagName?.toLowerCase();
-    if (tagName === 'input' || tagName === 'textarea' || target?.isContentEditable) {
+    if ((tagName === 'input' && target.type !== 'checkbox') || tagName === 'textarea' ||
+        tagName === 'select' || target?.isContentEditable || target?.closest?.('dialog[open]')) {
       return;
     }
 
@@ -8969,6 +8978,8 @@ function setupHidScan() {
       resetHidBuffer();
 
       if (scannedCode.length >= MIN_SCAN_LENGTH) {
+        // The terminating Enter must not also click the last focused action.
+        event.preventDefault();
         const input = document.getElementById('pickListBarcode');
         const normalized = normalizeVerifyCode(scannedCode);
         const isOrderCode = normalized.startsWith('AT');
@@ -9281,7 +9292,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (isVerificationStyleModeEnabled() && hasRenderedPickList && !isOrderCode) {
           await processVerifyScan(rawValue);
           input.value = '';
-          focusBarcodeInput();
+          refocusBarcodeInputForScanner();
           return;
         }
 
@@ -9438,7 +9449,7 @@ document.addEventListener('DOMContentLoaded', () => {
     return;
   }
 
-  if (input && window.matchMedia('(min-width: 900px)').matches) {
+  if (input && window.matchMedia('(min-width: 900px) and (pointer: fine)').matches) {
     setTimeout(() => focusBarcodeInput({ selectAll: true }), 0);
   }
 });

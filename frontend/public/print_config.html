@@ -4,7 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Print Config</title>
-  <link rel="stylesheet" href="css/style.css" />
+  <link rel="stylesheet" href="css/style.css?v=workshop-20261219" />
+  <link rel="stylesheet" href="css/build-workspace.css?v=workshop-20261219" />
   <script type="importmap">
     {
       "imports": {
@@ -15,19 +16,21 @@
   </script>
   <script src="/js/theme-secret.js" defer></script>
 </head>
-<body class="pick-list-page print-queue-page">
-  <main class="pick-list-layout print-queue-layout">
+<body class="pick-list-page print-queue-page build-workspace-page orientation-library-page">
+  <main class="pick-list-layout print-queue-layout print-config-layout">
     <header class="pick-list-topbar">
       <nav class="pick-list-link-row" aria-label="Print configuration navigation">
         <a href="/print_queue.html" class="pick-list-link">Print Queue</a>
-        <a href="/print_build.html" class="pick-list-link">SLS builds</a>
         <a href="/fdm_print_queue.html" class="pick-list-link">FDM Print Queue</a>
         <a href="/pick_list.html" class="pick-list-link">Order Viewer</a>
         <a href="/order_flow.html" class="pick-list-link">Monitor</a>
         <a href="/awaiting_parts.html" class="pick-list-link">Awaiting Parts Queue</a>
         <a href="/putting_away.html" class="pick-list-link">Part Explorer</a>
       </nav>
-      <h1 id="printConfigPageTitle">Print Config</h1>
+      <div class="build-page-heading">
+        <h1 id="printConfigPageTitle">Print Config</h1>
+        <a href="/print_build.html" class="pick-list-link">SLS builds</a>
+      </div>
       <p id="printConfigPageDescription">Configure where print queue tools find SKU-named STL and 3MF files.</p>
     </header>
 
@@ -43,10 +46,12 @@
     </section>
 
     <section id="printUrgentOrientationPanel" class="print-queue-panel print-orientation-urgent" hidden aria-labelledby="printUrgentOrientationTitle">
-      <span class="print-orientation-urgent__badge">Urgent</span>
-      <h2 id="printUrgentOrientationTitle" class="pick-list-section-title">STLs waiting for orientation</h2>
-      <p id="printUrgentOrientationProgress" aria-live="polite"></p>
-      <p id="printUrgentOrientationMessage" role="status"></p>
+      <div class="orientation-urgent-heading">
+        <span class="print-orientation-urgent__badge">Urgent</span>
+        <h2 id="printUrgentOrientationTitle" class="pick-list-section-title">STLs waiting for orientation</h2>
+        <p id="printUrgentOrientationProgress" aria-live="polite"></p>
+        <p id="printUrgentOrientationMessage" role="status"></p>
+      </div>
       <ol id="printOrientationWalkthroughSteps" class="print-orientation-steps" hidden>
         <li>Drag to rotate the model. Scroll to zoom.</li>
         <li>Click the face that should point down. Check the highlighted face and new pose.</li>
@@ -58,27 +63,6 @@
         <button id="printOrientationClearUnusedBtn" type="button">Clear unused flags</button>
         <a id="printOrientationReturnBtn" class="print-queue-status-action" href="/print_build.html?orientationReady=1" hidden>Back to SLS builds</a>
       </div>
-    </section>
-
-    <section id="printConfigSourcePanel" class="print-queue-panel print-config-panel">
-      <div class="print-queue-panel__head">
-        <div>
-          <h2 class="pick-list-section-title">Google Drive Model Folder</h2>
-          <p>Used by Print Queue and FDM Print Queue. Name files after the SKU. Matching FORM files are preferred, followed by 3MF and STL.</p>
-        </div>
-      </div>
-      <form id="printSettingsForm" class="print-settings-form">
-        <label>
-          <span>Google Drive folder URL or ID</span>
-          <input id="printDriveFolder" type="text" autocomplete="off" placeholder="https://drive.google.com/drive/folders/..." />
-        </label>
-        <label>
-          <span>File types</span>
-          <input id="printStlExtensions" type="text" autocomplete="off" value="form,stl,3mf" />
-        </label>
-        <p>Matching FORM files take priority and retain textures and PreForm edits. Use one part per file, or name the intended model to match its SKU.</p>
-        <button type="submit">Save Model Source</button>
-      </form>
     </section>
 
     <section class="print-queue-panel print-config-panel print-orientation-panel">
@@ -103,14 +87,35 @@
         <div class="print-orientation-side">
           <p id="printOrientationMeta" class="print-queue-muted">No model loaded.</p>
           <div class="print-orientation-actions">
-            <button id="printOrientationResetBtn" type="button">Reset View</button>
             <button id="printOrientationSaveBtn" type="button" disabled>Save Orientation</button>
+            <button id="printOrientationResetBtn" type="button">Reset View</button>
             <button id="printOrientationSkipBtn" type="button" hidden>Do this later</button>
           </div>
           <div id="printOrientationWalkthroughList" class="print-orientation-list" hidden></div>
           <div id="printOrientationSavedList" class="print-orientation-list"></div>
         </div>
       </div>
+    </section>
+
+    <section id="printConfigSourcePanel" class="print-queue-panel print-config-panel">
+      <div class="print-queue-panel__head">
+        <div>
+          <h2 class="pick-list-section-title">Google Drive Model Folder</h2>
+          <p>Used by Print Queue and FDM Print Queue. Name files after the SKU. Matching FORM files are preferred, followed by 3MF and STL.</p>
+        </div>
+      </div>
+      <form id="printSettingsForm" class="print-settings-form print-model-source-form">
+        <label>
+          <span>Google Drive folder URL or ID</span>
+          <input id="printDriveFolder" type="text" autocomplete="off" placeholder="https://drive.google.com/drive/folders/..." />
+        </label>
+        <label>
+          <span>File types</span>
+          <input id="printStlExtensions" type="text" autocomplete="off" value="form,stl,3mf" />
+        </label>
+        <p>Matching FORM files take priority and retain textures and PreForm edits. Use one part per file, or name the intended model to match its SKU.</p>
+        <button type="submit">Save Model Source</button>
+      </form>
     </section>
   </main>
 

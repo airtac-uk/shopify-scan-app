@@ -1,0 +1,277 @@
+#printPutAwayModal.pick-modal {
+  --put-away-surface: #161b22;
+  --put-away-border: #365175;
+  box-sizing: border-box;
+  top: var(--workshop-top, 0px);
+  bottom: auto;
+  height: 100vh;
+  height: var(--workshop-vh, 100dvh);
+  align-items: center;
+  padding: max(8px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  overflow: hidden;
+}
+
+#printPutAwayModal .print-put-away-modal__panel {
+  box-sizing: border-box;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto auto;
+  width: min(1180px, 100%);
+  height: 100%;
+  min-height: 0;
+  max-height: 100%;
+  overflow: hidden;
+  padding: 16px;
+  background: var(--put-away-surface);
+}
+
+#printPutAwayModal .print-put-away-modal__head {
+  min-width: 0;
+  max-height: min(140px, calc(var(--workshop-vh, 100dvh) * 0.3));
+  overflow-y: auto;
+  margin: 0;
+  padding-bottom: 12px;
+}
+
+#printPutAwayModal .print-put-away-modal__head h3 {
+  font-size: clamp(22px, 2.4vw, 28px);
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+
+#printPutAwayModal #printPutAwaySummary {
+  margin: 0;
+  font-size: 16px;
+  line-height: 1.4;
+}
+
+#printPutAwayModal .print-put-away-parts {
+  align-content: start;
+  grid-auto-rows: max-content;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  scrollbar-gutter: stable;
+  scroll-padding-block: 12px;
+  -webkit-overflow-scrolling: touch;
+  padding: 0 4px 16px 0;
+}
+
+#printPutAwayModal .print-put-away-part {
+  grid-template-columns: minmax(0, 1.25fr) minmax(200px, .75fr);
+  align-items: start;
+  gap: 12px 16px;
+  padding: 16px;
+}
+
+#printPutAwayModal .print-put-away-part__body {
+  grid-column: 1;
+  grid-row: 1;
+}
+
+#printPutAwayModal .print-put-away-part h4 {
+  font-size: 22px;
+  line-height: 1.25;
+}
+
+#printPutAwayModal .print-put-away-part__details p:not(.print-put-away-part__index),
+#printPutAwayModal .print-stl-preview__status {
+  font-size: 14px;
+  line-height: 1.4;
+}
+
+#printPutAwayModal .print-put-away-part__index {
+  width: 32px;
+  height: 32px;
+  font-size: 14px;
+}
+
+#printPutAwayModal .print-put-away-part__meta span {
+  min-height: 28px;
+  font-size: 13px;
+}
+
+#printPutAwayModal .print-put-away-part__location span {
+  font-size: 12px;
+}
+
+#printPutAwayModal .print-put-away-part__location strong {
+  font-size: 26px;
+  line-height: 1.25;
+}
+
+#printPutAwayModal .print-put-away-part__links a {
+  display: inline-flex;
+  box-sizing: border-box;
+  align-items: center;
+  min-height: 44px;
+  padding: 8px 12px;
+  font-size: 15px;
+}
+
+#printPutAwayModal .print-put-away-storage {
+  grid-column: 1;
+  grid-row: 2;
+  min-width: 0;
+  margin: 0;
+  padding: 12px 0 0;
+  border-color: var(--put-away-border);
+}
+
+#printPutAwayModal .print-put-away-storage label {
+  margin: 0 0 12px;
+  font-size: 16px;
+  line-height: 1.4;
+}
+
+#printPutAwayModal .print-put-away-storage select,
+#printPutAwayModal .print-put-away-storage input[type="text"] {
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 48px;
+  max-width: 100%;
+  margin: 6px 0 0;
+  border: 1px solid var(--put-away-border);
+  border-radius: 8px;
+  background: #0d141e;
+  color: #edf3fa;
+  padding: 10px 12px;
+  font: inherit;
+  font-size: 16px;
+}
+
+#printPutAwayModal .print-put-away-storage small,
+#printPutAwayModal .print-put-away-storage p {
+  display: block;
+  margin: 6px 0 10px;
+  font-size: 14px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+#printPutAwayModal [data-secondary-clear-label] {
+  display: flex;
+  align-items: flex-start;
+  box-sizing: border-box;
+  gap: 12px;
+  min-height: 48px;
+  padding: 12px;
+  border: 1px solid var(--put-away-border);
+  border-radius: 8px;
+}
+
+#printPutAwayModal .print-put-away-storage input[type="checkbox"] {
+  flex: 0 0 24px;
+  width: 24px;
+  height: 24px;
+  margin: 0;
+  accent-color: #2a7dff;
+}
+
+#printPutAwayModal [hidden] {
+  display: none !important;
+}
+
+#printPutAwayModal .print-stl-preview {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  min-width: 0;
+  align-self: start;
+}
+
+#printPutAwayModal .print-stl-preview__canvas {
+  box-sizing: border-box;
+  height: clamp(140px, 21vh, 210px);
+}
+
+#printPutAwayModal #printPutAwayError {
+  max-height: min(100px, calc(var(--workshop-vh, 100dvh) * .18));
+  overflow-y: auto;
+  margin: 0;
+  padding: 10px 0;
+  font-size: 16px;
+  line-height: 1.4;
+}
+
+#printPutAwayModal #printPutAwayError:empty {
+  display: none;
+}
+
+#printPutAwayModal .print-put-away-actions {
+  position: static;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  gap: 12px;
+  margin: 0;
+  padding: 12px 0 0;
+  border-top: 1px solid var(--put-away-border);
+  background: var(--put-away-surface);
+}
+
+#printPutAwayModal .print-put-away-actions button {
+  width: 100%;
+  min-width: 0;
+  min-height: 52px;
+  margin: 0;
+  padding: 12px 16px;
+  font-size: 18px;
+  font-weight: 800;
+  touch-action: manipulation;
+}
+
+#printPutAwayModal button:disabled {
+  opacity: .55;
+  cursor: wait;
+}
+
+html.theme-light #printPutAwayModal {
+  --put-away-surface: #ffffff;
+  --put-away-border: #c7d8ea;
+}
+
+html.theme-light #printPutAwayModal .print-put-away-storage select,
+html.theme-light #printPutAwayModal .print-put-away-storage input[type="text"] {
+  background: #f4f8fc;
+  color: #203449;
+}
+
+@media (max-width: 640px) {
+  #printPutAwayModal .print-put-away-modal__panel {
+    padding: 12px;
+  }
+
+  #printPutAwayModal .print-put-away-part {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 12px;
+  }
+
+  #printPutAwayModal .print-stl-preview {
+    grid-column: 1;
+    grid-row: 3;
+  }
+
+  #printPutAwayModal .print-stl-preview__canvas {
+    height: 150px;
+  }
+}
+
+@media (max-height: 540px) {
+  #printPutAwayModal .print-put-away-modal__panel {
+    padding: 10px;
+  }
+
+  #printPutAwayModal .print-queue-eyebrow {
+    display: none;
+  }
+
+  #printPutAwayModal .print-put-away-modal__head {
+    padding-bottom: 8px;
+  }
+
+  #printPutAwayModal .print-put-away-modal__head h3 {
+    font-size: 20px;
+  }
+
+  #printPutAwayModal .print-stl-preview__canvas {
+    height: 130px;
+  }
+}

@@ -4,7 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>FDM Print Queue</title>
-  <link rel="stylesheet" href="css/style.css?v=upload-feedback-20261214" />
+  <link rel="stylesheet" href="css/style.css?v=workshop-20261219" />
+  <link rel="stylesheet" href="css/queue-board.css?v=workshop-20261219" />
+  <link rel="stylesheet" href="css/print-put-away.css?v=ipad-put-away-20261219" />
   <link rel="stylesheet" href="/css/fdm-printers.css?v=fdm-colour-choice-20261217" />
   <link rel="stylesheet" href="/css/fdm-lookahead.css?v=fdm-separated-variants-20261216" />
   <script type="importmap">
@@ -29,8 +31,16 @@
         <a href="/fdm_printers.html" class="pick-list-link">Printer Dashboard</a>
         <a href="/fdm_printer_setup.html" class="pick-list-link">Printer setup</a>
       </nav>
-      <h1>FDM Print Queue</h1>
-      <p>FDM print jobs with STL and 3MF files from Google Drive.</p>
+      <div class="queue-heading">
+        <div>
+          <h1>FDM Print Queue</h1>
+          <p>FDM print jobs with STL and 3MF files from Google Drive.</p>
+        </div>
+        <div class="queue-view" role="radiogroup" aria-label="Queue view">
+          <label><input type="radio" name="queueView" value="all" checked />All stages</label>
+          <label><input type="radio" name="queueView" value="put-away" id="queuePutAwayView" />Put away <span id="queuePutAwayCount"></span></label>
+        </div>
+      </div>
     </header>
 
     <section id="fdmLookaheadPanel" class="fdm-lookahead" aria-labelledby="fdmLookaheadTitle">
@@ -64,7 +74,7 @@
             <h2 class="pick-list-section-title">FDM Sheet Catalog</h2>
             <p id="printCatalogSheetStatus">FDM rows from the pick-list sheet.</p>
           </div>
-          <input id="printCatalogSearch" class="print-queue-search" type="search" placeholder="Search SKU, type:fdm, rsq&gt;2, has:children" autocomplete="off" autocapitalize="characters" aria-label="Search FDM catalog" />
+          <input id="printCatalogSearch" class="print-queue-search" type="search" placeholder="Search SKU, type:fdm, rsq&gt;2…" autocomplete="off" autocapitalize="characters" aria-label="Search FDM catalog" />
         </div>
         <div id="printCatalogList" class="print-catalog-list"></div>
       </section>
@@ -76,7 +86,7 @@
   </main>
 
   <div id="printPutAwayModal" class="pick-modal print-put-away-modal" aria-hidden="true">
-    <div class="pick-modal__panel print-put-away-modal__panel" role="dialog" aria-modal="true" aria-labelledby="printPutAwayTitle">
+    <div class="pick-modal__panel print-put-away-modal__panel" role="dialog" aria-modal="true" aria-labelledby="printPutAwayTitle" aria-describedby="printPutAwaySummary">
       <div class="print-put-away-modal__head">
         <div>
           <p class="print-queue-eyebrow">Put Away Review</p>
@@ -84,7 +94,7 @@
           <p id="printPutAwaySummary">Check every printed part and location before clearing this card.</p>
         </div>
       </div>
-      <div id="printPutAwayParts" class="print-put-away-parts"></div>
+      <div id="printPutAwayParts" class="print-put-away-parts" role="region" aria-label="Printed parts and storage locations" tabindex="0"></div>
       <p id="printPutAwayError" class="secondary-location-error" role="alert"></p>
       <div class="pick-modal-actions print-put-away-actions">
         <button id="printPutAwayCancelBtn" class="pick-modal-btn pick-modal-btn--danger" type="button">Cancel</button>
@@ -95,9 +105,10 @@
 
   <script src="/js/auth-guard.js"></script>
   <script src="/js/employee-shell.js"></script>
+  <script src="/js/workshop-viewport.js?v=20261219"></script>
   <script src="js/secondary-locations.js?v=request-clears-overstock-20261214"></script>
   <script src="js/preform-task-progress.js?v=build-progress-20261214"></script>
-  <script src="js/print-queue.js?v=sls-component-quantities-20261217"></script>
+  <script src="js/print-queue.js?v=workshop-20261219"></script>
   <script src="js/print-file-drop.js?v=upload-feedback-20261214"></script>
   <script src="/js/fdm-printers.js?v=fdm-colour-choice-20261217"></script>
   <script src="/js/fdm-lookahead.js?v=fdm-lookahead-20261215"></script>

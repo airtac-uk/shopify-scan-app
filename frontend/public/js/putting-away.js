@@ -854,7 +854,7 @@ async function lookupSku(rawSku) {
 
     const data = await readJsonResponse(response, 'Failed to look up SKU');
 
-    const compactLayout = Boolean(window.matchMedia?.('(max-width: 900px), (max-height: 600px)').matches);
+    const compactLayout = Boolean(window.matchMedia?.('(max-width: 900px), (max-height: 600px), (pointer: coarse)').matches);
     partExplorerCatalogCollapsed = compactLayout;
     addScannedItem(data.item);
     renderScannedItems();
@@ -1000,7 +1000,7 @@ document.addEventListener('DOMContentLoaded', () => {
   fetchPartExplorerCatalog();
   setupHidScan();
 
-  if (input && window.matchMedia('(min-width: 900px)').matches) {
+  if (input && window.matchMedia('(min-width: 900px) and (pointer: fine)').matches) {
     setTimeout(() => focusSkuInput({ selectAll: true }), 0);
   }
 });

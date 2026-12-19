@@ -1092,6 +1092,7 @@ async function openPutAwayReview(itemId) {
 
   modal.classList.add('is-open');
   modal.setAttribute('aria-hidden', 'false');
+  partList.scrollTop = 0;
   initPutAwayStlPreviews();
 }
 
@@ -1600,6 +1601,9 @@ function renderBoard() {
     const stageKey = grouped.has(item.stageKey) ? item.stageKey : 'needs_printed';
     grouped.get(stageKey).push(item);
   });
+
+  const readyCount = document.getElementById('queuePutAwayCount');
+  if (readyCount) readyCount.textContent = `(${grouped.get('complete')?.length || 0})`;
 
   container.innerHTML = printQueueStages.map((stage) => {
     const items = grouped.get(stage.key) || [];

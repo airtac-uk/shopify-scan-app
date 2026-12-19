@@ -10,8 +10,10 @@
   max-width: 1600px;
   height: calc(100vh - var(--employee-shell-offset));
   height: calc(100dvh - var(--employee-shell-offset));
+  height: calc(var(--workshop-vh, 100dvh) - var(--employee-shell-offset));
   min-height: 0;
   padding: 16px;
+  padding-bottom: max(16px, env(safe-area-inset-bottom));
 }
 
 .putting-away-page .part-explorer-header {
@@ -174,6 +176,73 @@
   font-size: 14px;
 }
 
+.putting-away-page .pick-location-value {
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.putting-away-page .put-away-pill,
+.putting-away-page .put-away-panel__label {
+  font-size: 13px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.putting-away-page .put-away-panel .pick-list-toggle-label {
+  box-sizing: border-box;
+  min-height: 48px;
+  padding: 8px 0;
+}
+
+.putting-away-page .part-explorer-result__title,
+.putting-away-page .part-explorer-result-btn .print-catalog-result__note {
+  font-size: 14px;
+  line-height: 1.4;
+}
+
+.putting-away-page .part-explorer-result-btn .print-catalog-result__meta {
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.putting-away-page .secondary-location-dialog {
+  position: fixed;
+  top: calc(var(--workshop-top, 0px) + 12px);
+  right: 0;
+  bottom: auto;
+  left: 0;
+  margin: 0 auto;
+  max-height: calc(var(--workshop-vh, 100dvh) - 24px);
+  padding: clamp(16px, 3vw, 24px);
+  scroll-padding-block: 16px;
+  -webkit-overflow-scrolling: touch;
+}
+
+.putting-away-page .secondary-location-dialog input[type="text"],
+.putting-away-page .secondary-location-actions button {
+  min-height: 48px;
+  font-size: 16px;
+}
+
+.putting-away-page .secondary-location-dialog .secondary-location-empty {
+  min-height: 48px;
+  gap: 12px;
+  font-size: 16px;
+  line-height: 1.4;
+}
+
+.putting-away-page .secondary-location-dialog input[type="checkbox"] {
+  width: 24px;
+  height: 24px;
+}
+
+.putting-away-page .secondary-location-actions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+}
+
 html.theme-light .putting-away-page {
   --part-explorer-surface: #f4f7fb;
   --part-explorer-border: #c7d8ea;
@@ -229,8 +298,8 @@ html.theme-light .putting-away-page #putAwayStatus[data-type="error"] { color: #
 
   .putting-away-page .part-explorer-browse-btn {
     justify-self: start;
-    min-height: 36px;
-    padding: 6px 10px;
+    min-height: 44px;
+    padding: 10px 12px;
   }
 
   .putting-away-page .pick-list-input-row {
@@ -244,5 +313,31 @@ html.theme-light .putting-away-page #putAwayStatus[data-type="error"] { color: #
 
   .putting-away-page .put-away-component {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (pointer: coarse) {
+  .putting-away-page .pick-list-input-row input,
+  .putting-away-page .pick-list-input-row button,
+  .putting-away-page .part-explorer-browse-btn,
+  .putting-away-page .put-away-panel button {
+    min-height: 48px;
+    font-size: 16px;
+    touch-action: manipulation;
+  }
+
+  .putting-away-page .part-explorer-result-btn {
+    padding: 14px 12px;
+    min-height: 64px;
+    touch-action: manipulation;
+  }
+
+  .putting-away-page .part-explorer-browser,
+  .putting-away-page .part-explorer-details {
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .putting-away-page .put-away-component {
+    padding: 12px;
   }
 }

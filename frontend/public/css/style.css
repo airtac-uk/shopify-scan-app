@@ -299,9 +299,9 @@ button:hover { background: #0056b3; }
   z-index: 90;
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
-  gap: 14px;
+  gap: 6px 12px;
   align-items: center;
-  padding: 8px 16px;
+  padding: 5px 16px;
   border-bottom: 1px solid #2b3644;
   background: rgba(13, 17, 23, 0.96);
   box-shadow: 0 10px 26px rgba(0, 0, 0, 0.22);
@@ -321,12 +321,12 @@ button:hover { background: #0056b3; }
   order: -1;
   display: flex;
   align-items: center;
-  gap: 18px;
+  gap: 10px;
   min-width: 0;
   overflow-x: auto;
   scrollbar-width: thin;
   border-bottom: 1px solid #2b3644;
-  padding: 2px 0 8px;
+  padding: 2px 0 5px;
   color: #e6edf3;
 }
 
@@ -360,7 +360,7 @@ button:hover { background: #0056b3; }
   flex: 1 0 auto;
   justify-content: space-between;
   align-items: baseline;
-  gap: 18px;
+  gap: 8px;
   margin: 0;
 }
 
@@ -370,7 +370,7 @@ button:hover { background: #0056b3; }
   align-items: baseline;
   gap: 6px;
   border-left: 1px solid #2b3644;
-  padding-left: 14px;
+  padding-left: 9px;
   white-space: nowrap;
 }
 
@@ -441,6 +441,10 @@ button:hover { background: #0056b3; }
 
 .employee-shell-link {
   flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  box-sizing: border-box;
+  min-height: 36px;
   border: 1px solid transparent;
   border-radius: 8px;
   color: #a7b6c6;
@@ -530,6 +534,7 @@ button:hover { background: #0056b3; }
 }
 
 .employee-shell-enabled .pick-list-topbar > .pick-list-link-row,
+.employee-shell-enabled.orders-page .pick-list-layout > .pick-list-link-row,
 .employee-shell-enabled .pick-list-floating-header .pick-list-link-row,
 .employee-shell-enabled .scan-legacy-nav {
   display: none;
@@ -1773,11 +1778,11 @@ button.pick-verify-item-image:focus-visible:not(:disabled) {
   outline: none;
 }
 
-@media (max-width: 900px) {
+@media (max-width: 1199px) {
   .employee-shell {
     grid-template-columns: auto auto minmax(0, 1fr);
-    gap: 8px 10px;
-    padding: 8px 12px;
+    gap: 5px 10px;
+    padding: 4px 12px;
   }
 
   .employee-shell-menu-btn {
@@ -1787,21 +1792,27 @@ button.pick-verify-item-image:focus-visible:not(:disabled) {
 
   .employee-shell-nav {
     display: none;
-    grid-column: 1 / -1;
-    order: 4;
-    min-width: 0;
-    overflow: visible;
+    position: absolute;
+    inset: 100% 0 auto;
+    max-height: calc(100dvh - var(--employee-shell-offset) - 24px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 8px 12px;
     border-top: 1px solid #26384c;
-    padding-top: 8px;
+    border-bottom: 1px solid #365175;
+    background: #0d1117;
+    box-shadow: 0 12px 24px #0004;
   }
 
   .employee-shell.is-menu-open .employee-shell-nav {
     display: grid;
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(auto-fit, minmax(min(170px, 100%), 1fr));
   }
 
   .employee-shell-link {
-    padding: 10px 11px;
+    min-height: 44px;
+    padding: 10px 12px;
+    font-size: 15px;
   }
 
   .employee-shell-account {
@@ -1812,6 +1823,24 @@ button.pick-verify-item-image:focus-visible:not(:disabled) {
   .employee-shell-account__shop {
     max-width: 150px;
   }
+}
+
+@media (pointer: coarse), (max-width: 1199px) {
+  .employee-shell-menu-btn,
+  .employee-shell-link,
+  .employee-shell-account__action {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+
+@media (max-width: 999px) {
+  .order-summary__metric {
+    flex-direction: column;
+    gap: 1px;
+    padding-left: 6px;
+  }
+  .order-summary__metrics { gap: 6px; }
 }
 
 .pick-verify-item-image img {
@@ -6994,8 +7023,9 @@ html.theme-light .employee-shell-menu-btn:focus-visible {
   background: #e8f1fa;
 }
 
-@media (max-width: 900px) {
+@media (max-width: 1199px) {
   html.theme-light .employee-shell-nav {
+    background: #fff;
     border-top-color: #c7d8ea;
   }
 }
@@ -7098,6 +7128,12 @@ html.theme-light .pick-verify-item-info p {
 html.theme-light .pick-list-order-meta {
   color: #1b2f43;
 }
+
+html.theme-light .pick-list-link { color: #1f67ad; }
+html.theme-light #pickListStatus[data-type="success"],
+html.theme-light .print-queue-status[data-type="success"] { color: #167045; }
+html.theme-light #pickListStatus[data-type="error"],
+html.theme-light .print-queue-status[data-type="error"] { color: #b4232c; }
 
 html.theme-light .pick-verify-item-info p.pick-verify-variant {
   color: #1b2f43;
