@@ -1,0 +1,15 @@
+Big up Formlabs 👏
+
+We’ve connected our AIRTAC production app to Formlabs PreFormServer.
+
+Shopify order demand, our Google Sheets parts catalogue and our Google Drive model library now feed one connected SLS build-preparation workflow.
+
+Our software handles queue quantities, saved orientations, progress and operator review. PreFormServer handles native packing, labelled cages and geometry checks.
+
+Small parts get protected in labelled cages, then packed alongside ordinary parts. Partial builds stay saved for top-ups, and every build scene travels together in one .form project.
+
+This is where manufacturing APIs get exciting: connecting the tools we already use into something useful on the shop floor.
+
+Thanks, Formlabs, for the building blocks.
+
+#Formlabs #PreForm #SLS #AdditiveManufacturing #ManufacturingSoftware
