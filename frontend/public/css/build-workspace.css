@@ -136,8 +136,42 @@ html.theme-light .build-workspace-page {
 .orientation-library-page .print-settings-form input { width: 100%; margin: 0; }
 .orientation-library-page .print-settings-form button { min-width: 0; }
 .orientation-library-page .print-orientation-workspace { grid-template-columns: minmax(0, 1fr); align-items: start; gap: 16px; }
-.orientation-library-page .print-orientation-viewer { min-width: 0; min-height: 0; height: var(--orientation-view-height); }
+.orientation-library-page .print-orientation-viewer {
+  min-width: 0;
+  min-height: 0;
+  height: var(--orientation-view-height);
+  scroll-margin-block: calc(var(--employee-shell-offset, 54px) + 8px) 12px;
+}
+.orientation-library-page .print-orientation-panel button:disabled { opacity: .55; cursor: not-allowed; }
 .orientation-library-page #printOrientationCanvas { height: 100%; }
+.orientation-loading {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  align-content: center;
+  gap: 8px;
+  padding: 20px;
+  background: radial-gradient(ellipse at center, #438fff14, transparent 70%), var(--build-muted-panel);
+  color: var(--build-text);
+  text-align: center;
+  cursor: progress;
+}
+.orientation-loading__icon { display: grid; place-items: center; margin-bottom: 8px; color: #71b8ff; }
+.orientation-loading__icon > * { grid-area: 1 / 1; }
+.orientation-library-page .orientation-loading__icon .loader {
+  width: 62px;
+  height: 62px;
+  border: 3px solid #438fff38;
+  border-top-color: currentColor;
+  animation-duration: .9s;
+}
+html.theme-light .orientation-loading__icon { color: #165fa9; }
+.orientation-loading strong { font-size: 18px; }
+#printOrientationLoadingFile { max-width: min(100%, 54ch); overflow-wrap: anywhere; font-size: 14px; opacity: .85; }
+@media (prefers-reduced-motion: reduce) {
+  .orientation-loading__icon .loader { animation: none; }
+}
 .orientation-library-page .print-orientation-viewer .print-stl-preview__status { max-height: 40%; overflow-y: auto; font-size: 13px; line-height: 1.45; }
 .orientation-library-page .print-orientation-side { display: flex; flex-direction: column; min-width: 0; max-height: var(--orientation-view-height); gap: 12px; }
 .orientation-library-page #printOrientationMeta { flex: 0 0 auto; line-height: 1.5; }

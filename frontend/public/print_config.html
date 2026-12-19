@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Print Config</title>
   <link rel="stylesheet" href="css/style.css?v=workshop-20261219" />
-  <link rel="stylesheet" href="css/build-workspace.css?v=workshop-20261219" />
+  <link rel="stylesheet" href="css/build-workspace.css?v=orientation-loading-20261219" />
   <script type="importmap">
     {
       "imports": {
@@ -81,8 +81,18 @@
       </form>
       <div id="printOrientationWorkspace" class="print-orientation-workspace" hidden>
         <div class="print-orientation-viewer">
-          <canvas id="printOrientationCanvas"></canvas>
-          <p id="printOrientationViewerStatus" class="print-stl-preview__status">Load a SKU to begin.</p>
+          <canvas id="printOrientationCanvas" aria-label="3D model preview"></canvas>
+          <p id="printOrientationViewerStatus" class="print-stl-preview__status" role="status">Load a SKU to begin.</p>
+          <div id="printOrientationLoading" class="orientation-loading" role="status" aria-atomic="true" hidden>
+            <div class="orientation-loading__icon" aria-hidden="true">
+              <span class="loader"></span>
+              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round">
+                <path d="M12 2 22 7v10l-10 5-10-5V7L12 2ZM2 7l10 5 10-5M12 12v10"/>
+              </svg>
+            </div>
+            <strong id="printOrientationLoadingText"></strong>
+            <span id="printOrientationLoadingFile"></span>
+          </div>
         </div>
         <div class="print-orientation-side">
           <p id="printOrientationMeta" class="print-queue-muted">No model loaded.</p>
@@ -121,6 +131,6 @@
 
   <script src="/js/auth-guard.js"></script>
   <script src="/js/employee-shell.js"></script>
-  <script src="js/print-config.js?v=build-file-preflight-20261216"></script>
+  <script src="js/print-config.js?v=orientation-loading-20261219"></script>
 </body>
 </html>

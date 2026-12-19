@@ -61,10 +61,24 @@ function setOrientationLoading(isLoading) {
   const input = document.getElementById('printOrientationSku');
   const reset = document.getElementById('printOrientationResetBtn');
   const canvas = document.getElementById('printOrientationCanvas');
+  const savedList = document.getElementById('printOrientationSavedList');
   if (input) input.disabled = orientationLoading;
-  if (reset) reset.disabled = orientationLoading || orientationUsesFormPose();
+  if (savedList) savedList.inert = orientationLoading;
+  if (reset) reset.disabled = orientationLoading || !orientationMesh || orientationUsesFormPose();
   if (canvas) canvas.style.pointerEvents = orientationLoading ? 'none' : '';
   renderOrientationWalkthrough();
+}
+
+// Saving and refreshing also lock the controls, but only a model load covers the viewer.
+function setOrientationPreviewLoading(stage = '') {
+  const overlay = document.getElementById('printOrientationLoading');
+  const text = document.getElementById('printOrientationLoadingText');
+  const file = document.getElementById('printOrientationLoadingFile');
+  const canvas = document.getElementById('printOrientationCanvas');
+  if (canvas) canvas.ariaBusy = String(Boolean(stage));
+  if (overlay) overlay.hidden = !stage;
+  if (text) text.textContent = stage;
+  if (file) file.textContent = stage ? orientationDriveFile?.name || urgentOrientationLabel({ sku: orientationSku }) : '';
 }
 
 function setOrientationViewerStatus(message, type = 'info') {
@@ -266,7 +280,6 @@ function applyOrientationEuler(euler) {
     y: orientationMesh.rotation.y,
     z: orientationMesh.rotation.z,
   };
-  setOrientationLoading(false);
 }
 
 function clearOrientationHighlight() {
@@ -351,6 +364,10 @@ async function createOrientationViewer(arrayBuffer, savedOrientation = null, fil
   const canvas = document.getElementById('printOrientationCanvas');
   if (!canvas) return;
 
+  // Give the browser a paint before synchronous mesh parsing and WebGL setup.
+  if (!document.hidden) {
+    await new Promise(resolve => window.requestAnimationFrame(() => window.setTimeout(resolve, 0)));
+  }
   const geometry = loadOrientationGeometry(arrayBuffer, fileName, libs);
   geometry.computeVertexNormals();
   geometry.computeBoundingBox();
@@ -511,9 +528,14 @@ async function loadOrientationSku(event) {
   orientationSavedRecord = null;
   orientationCurrentEuler = null;
   disposeOrientationViewer();
+  const canvas = document.getElementById('printOrientationCanvas');
+  if (canvas) canvas.style.visibility = 'hidden';
   setOrientationLoading(true);
-  setOrientationViewerStatus(sku.startsWith('DRIVEFILE:') ? 'Loading custom file...' : `Loading ${sku}...`, 'info');
-  renderOrientationMeta();
+  setOrientationViewerStatus('');
+  setOrientationPreviewLoading('Finding model…');
+  const meta = document.getElementById('printOrientationMeta');
+  if (meta) meta.textContent = urgentOrientationLabel({ sku });
+  canvas?.parentElement?.scrollIntoView({ block: 'nearest' });
 
   let alreadyCurrent = false;
   try {
@@ -538,6 +560,7 @@ async function loadOrientationSku(event) {
       if (Array.isArray(metadata.orientationRequests)) applyUrgentOrientationRequests(metadata.orientationRequests);
       else await fetchUrgentOrientations();
     } else {
+      setOrientationPreviewLoading('Downloading model…');
       const modelResponse = await fetch(`/api/print-queue/stl/${encodeURIComponent(sku)}/download?raw=1&preview=1`, {
         headers: { Accept: 'application/octet-stream' },
       });
@@ -546,11 +569,13 @@ async function loadOrientationSku(event) {
       }
 
       const buffer = await modelResponse.arrayBuffer();
+      setOrientationPreviewLoading('Preparing 3D preview…');
       await createOrientationViewer(
         buffer,
         metadata.status === 'current' && !orientationUsesFormPose() ? orientationSavedRecord?.orientation : null,
         orientationDriveFile.name
       );
+      if (canvas) canvas.style.visibility = '';
       if (orientationUsesFormPose()) {
         setOrientationViewerStatus('Using the orientation saved in the FORM file. X/Y stay locked; Z is free for packing. Base mesh shown; textures and native edits are preserved in build files.', 'success');
       } else if (metadata.status === 'stale') {
@@ -562,9 +587,12 @@ async function loadOrientationSku(event) {
       }
     }
   } catch (err) {
+    disposeOrientationViewer();
+    orientationCurrentEuler = null;
     setOrientationViewerStatus(`Error: ${err.message}`, 'error');
     if (orientationWalkthroughActive) setWalkthroughMessage(err.message, 'error');
   } finally {
+    setOrientationPreviewLoading();
     setOrientationLoading(false);
   }
   if (alreadyCurrent && urgentOrientationsLoaded) {
@@ -659,7 +687,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const button = event.target instanceof Element
         ? event.target.closest('[data-orientation-sku]')
         : null;
-      if (!button) return;
+      if (!button || orientationLoading) return;
       const input = document.getElementById('printOrientationSku');
       if (input) input.value = button.getAttribute('data-orientation-sku') || '';
       loadOrientationSku();
