@@ -45,6 +45,7 @@
   font-size: 14px;
 }
 @media (max-width: 900px) {
+  .pick-list-toggle-label { padding-inline: 8px; }
   .pick-new-order-queue__head > div:first-child {
     display: flex;
     align-items: baseline;

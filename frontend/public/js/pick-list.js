@@ -2833,7 +2833,7 @@ function getOrderActionReminderOptions() {
         label: formatActionLabel(tag),
         className: button.className,
         disabled,
-        title: disabled ? 'Complete Verify Order before marking this order as Packaged.' : '',
+        title: disabled ? getPackagedActionHint() : '',
       };
     });
 }
@@ -5428,7 +5428,11 @@ function getQcTotals() {
 
 function getVerificationModeTitle() {
   if (qcModeEnabled) return 'QC Check';
-  return wholesaleModeEnabled ? 'Builder Mode' : 'Verify Order';
+  return wholesaleModeEnabled ? 'Builder Mode' : 'Packer mode';
+}
+
+function getPackagedActionHint() {
+  return `Finish all items in ${getVerificationModeTitle()} before marking this order as Packaged.`;
 }
 
 function getVerificationVerb() {
@@ -7043,7 +7047,7 @@ function renderVerifyOrderCards() {
   if (!verifyItems.length) {
     const emptyText = qcModeEnabled
       ? 'No QC-eligible line items found on this order.'
-      : `No order line items found for ${wholesaleModeEnabled ? 'builder mode' : 'verification'}.`;
+      : `No order line items found for ${getVerificationModeTitle()}.`;
     container.innerHTML = `<p class="pick-list-empty">${emptyText}</p>`;
     return;
   }
@@ -8656,7 +8660,7 @@ async function runOrderAction(tag, options = {}) {
   }
 
   if (tag === 'packaged' && isPackagedActionLocked()) {
-    setStatus('Complete Verify Order before marking this order as Packaged.', 'error');
+    setStatus(getPackagedActionHint(), 'error');
     return false;
   }
 
