@@ -8,6 +8,8 @@ const CAGE_POLICY = Object.freeze({
   maximumHoleSizeMm: 3,
   holeSizeFraction: 0.35,
   maximumPartsPerCage: 128,
+  maximumNeighbourGapMm: 6,
+  maximumEnvelopeRatio: 3,
 });
 
 function cageError(message, code = 'PREFORM_CAGE_REVIEW_REQUIRED') {
@@ -57,8 +59,42 @@ function getCageHoleSize(value, { partLabel = 'Small part' } = {}) {
   return opening;
 }
 
-// Batch only by a bounded model count. PreForm decides their arrangement and
-// whether a cage fits; oriented bounds are used solely for the retention holes.
+// PreForm can report a complete pack even when fixed obstacles split the
+// selected copies into distant pockets. A cage wraps the entire selection.
+// Check the actual packed boxes, never the import positions or solid mass.
+function isCompactCageLayout(models, { partLabel, checkEnvelope = true } = {}) {
+  const boxes = models.map(model => getOrientedBounds(model, { partLabel }));
+  if (boxes.length < 2) return true;
+
+  // Follow chains of neighbours in 3D. A long row is fine, two separated
+  // clusters are not. Box separation is a lower bound on mesh separation.
+  const connected = new Set([boxes[0]]);
+  for (const a of connected) {
+    for (const b of boxes) {
+      if (connected.has(b)) continue;
+      let distanceSquared = 0;
+      for (const axis of AXES) {
+        const gap = Math.max(0, a.min[axis] - b.max[axis], b.min[axis] - a.max[axis]);
+        distanceSquared += gap * gap;
+      }
+      if (distanceSquared <= CAGE_POLICY.maximumNeighbourGapMm ** 2) connected.add(b);
+    }
+    if (connected.size === boxes.length) break;
+  }
+  if (connected.size !== boxes.length) return false;
+  if (!checkEnvelope) return true;
+
+  // A few bridging parts can hide a large void. Allow generous slack for
+  // irregular shapes and unused slots, including the spacing for thin shims.
+  const paddedVolume = boxes.reduce((total, box) => total + AXES.reduce((volume, axis) =>
+    volume * (box.dimensions[axis] + CAGE_POLICY.modelSpacingMm), 1), 0);
+  const envelope = AXES.reduce((volume, axis) => volume * (
+    Math.max(...boxes.map(box => box.max[axis])) - Math.min(...boxes.map(box => box.min[axis]))), 1);
+  return envelope <= paddedVolume * CAGE_POLICY.maximumEnvelopeRatio;
+}
+
+// PreForm decides the arrangement. Use the original oriented bounds for the
+// retention holes even if a later packing attempt rotates parts around Z.
 function planCageBatches({ bounds = [], maxPartsPerCage = CAGE_POLICY.maximumPartsPerCage,
   partLabel = 'Small part' } = {}) {
   if (!Array.isArray(bounds)) {
@@ -84,4 +120,4 @@ function planCageBatches({ bounds = [], maxPartsPerCage = CAGE_POLICY.maximumPar
   return cages;
 }
 
-module.exports = { CAGE_POLICY, getOrientedBounds, getCageHoleSize, planCageBatches };
+module.exports = { CAGE_POLICY, getOrientedBounds, getCageHoleSize, planCageBatches, isCompactCageLayout };

@@ -13,7 +13,7 @@ const job = (sku, options = {}) => ({ sourceType: 'catalog', purpose: 'queued', 
   localPath: `/fixture/${sku}.stl`, orientation: { x: 10, y: 20, z: 0 }, quantity: 1,
   queueItemIds: [++sequence], instanceName: `${sku} instance ${sequence}`, ...options });
 
-function fixture({ fitsRoot = () => true, maximumCageChildren = Infinity, fillCapacity = Infinity,
+function fixture({ fitsRoot = () => true, maximumCageChildren = Infinity, fillCapacity = Infinity, mutateImport,
   moveExistingOnPack = false, mutateCage, labelFitFailure = () => false, refreshIds = false, mutateRefresh,
   internalPackError, internalCapacity = Infinity, partialInternalPack = false, mutateInternalPack, validateScene, validateCage } = {}) {
   const scene = { id: 'fixture-scene', models: [], groups: [],
@@ -183,7 +183,9 @@ function fixture({ fitsRoot = () => true, maximumCageChildren = Infinity, fillCa
     importModel: async (id, value) => {
       assert.equal(id, scene.id);
       calls.push({ path: 'importModel', job: clone(value) });
-      return { ...value, modelId: addModel(value).id, lockMode };
+      const imported = addModel(value);
+      if (mutateImport) mutateImport(imported);
+      return { ...value, modelId: imported.id, lockMode };
     },
     deleteModel: async (id, modelId) => request('/v1/scene/model/delete/', { scene_id: id, model_ids: [modelId] }, 'DELETE'),
     partitionPackResult: (result, jobs) => {
@@ -210,6 +212,37 @@ function minimumSeparation(models) {
       first.min_corner[axis] - second.max_corner[axis]))));
   }
   return gap;
+}
+
+function moveFixtureModelsToZ(scene, modelIds, targetZ) {
+  for (const [index, id] of modelIds.entries()) {
+    const model = scene.models.find(model => model.id === id);
+    assert(model);
+    const delta = targetZ(index) - model.bounding_box.min_corner.z;
+    model.position.z += delta;
+    model.bounding_box.min_corner.z += delta;
+    model.bounding_box.max_corner.z += delta;
+  }
+}
+
+function assertCompactFixtureCage(scene, group) {
+  const members = group.model_ids.map(id => scene.models.find(model => model.id === id));
+  assert(members.every(Boolean));
+  const height = Math.max(...members.map(model => model.bounding_box.max_corner.z))
+    - Math.min(...members.map(model => model.bounding_box.min_corner.z));
+  assert(height <= 12 + 1e-6, 'Never generate a cage around the fixture’s separated Z clusters');
+}
+
+function assertAllFixtureJobsAccounted(requested, fitted, overflow = []) {
+  const all = [...fitted, ...overflow];
+  assert.equal(all.length, requested.length);
+  assert.equal(new Set(all.map(value => value.instanceName)).size, requested.length);
+  assert.deepEqual(all.map(value => value.instanceName).sort(), requested.map(value => value.instanceName).sort());
+  const originals = new Map(requested.map(value => [value.instanceName, value]));
+  for (const value of all) {
+    assert.equal(value.quantity, 1);
+    assert.deepEqual(value.queueItemIds, originals.get(value.instanceName).queueItemIds);
+  }
 }
 
 async function packAcrossFreshScenes(requested, options) {
@@ -258,6 +291,117 @@ test('PreForm packs cage contents in the final scene at 1.5 mm, then selects eac
 });
 
 function serviceIds(service, jobs) { return service.selectionIds(jobs); }
+
+test('a successful but Z-separated native pack is retried before creating one compact cage', async () => {
+  let internalAttempts = 0;
+  const f = fixture({ mutateInternalPack: (scene, ids) => {
+    internalAttempts++;
+    if (internalAttempts === 1) {
+      // All twelve models are reported as packed and in bounds, but the three
+      // four-part bands have ninety millimetres of empty space between them.
+      moveFixtureModelsToZ(scene, ids, index => 8 + Math.floor(index / 4) * 102);
+    }
+  }, mutateCage: group => assertCompactFixtureCage(f.scene, group) });
+  const requested = Array.from({ length: 12 }, () => job('POOLED-SHIM', { requiresCage: true }));
+  const result = await f.pack(requested);
+  assert(internalAttempts >= 2, 'Native success alone must not accept a hollow cage layout');
+  const attempts = f.calls.filter(call => call.body?.packing_mode === 'PACK_VOLUME');
+  assert.notEqual(attempts[0].body.seed, attempts[1].body.seed);
+  assert.deepEqual(attempts[0].body.model_ids, attempts[1].body.model_ids);
+  assert.equal(result.buildJobs.length, 12);
+  assert.deepEqual(result.overflowJobs, []);
+  assert.equal(f.scene.groups.length, 1);
+  assert.equal(f.scene.groups[0].model_ids.length, 12);
+  assert.equal(f.scene.groups[0].name, 'POOLED-SHIM x12');
+  assert.equal(f.calls.filter(call => call.path === '/v1/scene/model/cage/').length, 1);
+  assert(f.scene.models.every(model => model.lock === lockMode && model.orientation.x === 10 && model.orientation.y === 20));
+  assert.equal(f.scene.groups[0].lock, lockMode);
+  assert(result.buildJobs.every(value => value.cageSettings.modelSpacingMm === 1.5));
+  assertAllFixtureJobsAccounted(requested, result.buildJobs, result.overflowJobs);
+});
+
+test('repacking two old cages pools all loose copies before a single cage call and only packs the root afterwards', async () => {
+  const f = fixture({ refreshIds: true });
+  const jobs = Array.from({ length: 100 }, (_, index) => job('RET', {
+    requiresCage: true, modelId: `saved-${index}`, cageModelId: index < 60 ? 'old-one' : 'old-two',
+    cageName: index < 60 ? 'RET x60' : 'RET x40', cageSettings: { label: 'old' },
+    queueItemIds: [index < 60 ? 1 : 2],
+  }));
+  const result = await f.pack([...jobs, job('BODY')]);
+  const imports = f.calls.filter(call => call.path === 'importModel' && call.job.requiresCage);
+  assert.equal(imports.length, 100);
+  assert(imports.every(({ job }) => !job.modelId && !job.cageName && !job.cageModelId && !job.cageSettings));
+  const steps = f.calls.filter(call => call.body?.packing_mode || call.path === '/v1/scene/model/cage/');
+  assert.deepEqual(steps.map(call => call.body.packing_mode || call.body.cage_label),
+    ['PACK_VOLUME', 'RET x100', 'PACK_HEIGHT']);
+  assert(f.calls.indexOf(imports.at(-1)) < f.calls.indexOf(steps[0]));
+  assert.equal(new Set(steps[0].body.model_ids).size, 100);
+  assert.deepEqual(steps[1].body.model_ids, steps[0].body.model_ids);
+  const body = result.buildJobs.find(value => value.sku === 'BODY');
+  assert.deepEqual(steps[2].body.model_ids, [body.modelId, f.scene.groups[0].id]);
+  assertAllFixtureJobsAccounted(jobs, result.buildJobs.filter(value => value.requiresCage));
+});
+
+test('an already grouped import cannot be wrapped in another cage', async () => {
+  const f = fixture({ mutateImport: model => { model.group_id = 'source-cage'; } });
+  await assert.rejects(f.pack([job('SHIM', { requiresCage: true })]), /already grouped.*SHIM/);
+  assert(!f.calls.some(call => call.body?.packing_mode || call.path === '/v1/scene/model/cage/'));
+});
+
+test('a Z-separated later SKU is deferred whole without using earlier cage bounds as its own', async () => {
+  const crowdedBatchSizes = [];
+  const f = fixture({ mutateInternalPack: (scene, ids) => {
+    const names = ids.map(id => scene.models.find(model => model.id === id).name);
+    if (names.every(name => name.startsWith('EARLIER '))) {
+      // This valid earlier cage is far above the compact later SKU. Its bounds
+      // must not be included when assessing that later SKU's own compactness.
+      moveFixtureModelsToZ(scene, ids, () => 220);
+    } else if (names.every(name => name.startsWith('GAPPED '))) {
+      assert(scene.groups.length > 0);
+      crowdedBatchSizes.push(ids.length);
+      moveFixtureModelsToZ(scene, ids, index => 8 + Math.floor(index / 4) * 102);
+    }
+  }, mutateCage: group => assertCompactFixtureCage(f.scene, group) });
+  const requested = [
+    ...Array.from({ length: 2 }, () => job('EARLIER', { requiresCage: true })),
+    ...Array.from({ length: 12 }, () => job('GAPPED', { requiresCage: true })),
+    ...Array.from({ length: 2 }, () => job('COMPACT', { requiresCage: true })),
+  ];
+  const result = await f.pack(requested);
+  assert(crowdedBatchSizes.length >= 1);
+  assert(crowdedBatchSizes.every(count => count === 12), 'A crowded build must not divide the pooled SKU into trial fragments');
+  assert.deepEqual(f.scene.groups.map(group => group.name), ['EARLIER x2', 'COMPACT x2']);
+  assert.equal(result.buildJobs.filter(value => value.sku === 'COMPACT').length, 2);
+  assert.equal(result.overflowJobs.length, 12);
+  assert(result.overflowJobs.every(value => value.sku === 'GAPPED' && !value.modelId && !value.cageModelId));
+  assertAllFixtureJobsAccounted(requested, result.buildJobs, result.overflowJobs);
+  const fresh = fixture(), next = await fresh.pack(result.overflowJobs);
+  assert.equal(next.buildJobs.length, 12);
+  assert.deepEqual(next.overflowJobs, []);
+  assert.equal(fresh.scene.groups.length, 1);
+  assert.equal(fresh.scene.groups[0].name, 'GAPPED x12');
+  assertAllFixtureJobsAccounted(requested, [...result.buildJobs, ...next.buildJobs]);
+});
+
+test('persistent Z-separated packing in an empty scene falls back to balanced six-part cages', async () => {
+  const nativeBatchSizes = [];
+  const f = fixture({ mutateInternalPack: (scene, ids) => {
+    nativeBatchSizes.push(ids.length);
+    if (ids.length > 6) moveFixtureModelsToZ(scene, ids, index => 8 + Math.floor(index / 6) * 102);
+  }, mutateCage: group => assertCompactFixtureCage(f.scene, group) });
+  const requested = Array.from({ length: 12 }, () => job('LARGE-COHORT', { requiresCage: true }));
+  const result = await f.pack(requested);
+  assert(nativeBatchSizes.some(count => count === 12));
+  assert(nativeBatchSizes.filter(count => count === 6).length >= 2);
+  assert.equal(result.buildJobs.length, 12);
+  assert.deepEqual(result.overflowJobs, []);
+  assert.deepEqual(f.scene.groups.map(group => group.model_ids.length), [6, 6]);
+  assert.equal(new Set(f.scene.groups.map(group => group.name)).size, 2);
+  assert(f.scene.groups.every(group => group.lock === lockMode));
+  assert(f.scene.models.every(model => model.lock === lockMode));
+  assert(f.calls.filter(call => call.path === '/v1/scene/model/cage/').every(call => call.body.model_ids.length === 6));
+  assertAllFixtureJobsAccounted(requested, result.buildJobs, result.overflowJobs);
+});
 
 test('only flagged parts cage, with queued and overstock quantities kept in separate cages', async () => {
   const f = fixture(), jobs = [job('SMALL', { requiresCage: true }), job('SMALL', { requiresCage: true }),
@@ -507,6 +651,26 @@ test('native retry Z rotations cannot enlarge holes calculated from the original
 test('checkpoint reopening cannot silently discard cage-content orientation locks', async () => {
   const f = fixture({ mutateRefresh: scene => { scene.models[0].lock = 'FREE'; } });
   await assert.rejects(f.pack([job('SMALL', { requiresCage: true })]), /retain the saved orientation locks/i);
+});
+
+test('a compact cage whose members separate on reopening stops before the mixed pack', async () => {
+  const f = fixture({ refreshIds: true, mutateRefresh: scene => {
+    moveFixtureModelsToZ(scene, scene.groups[0].model_ids, index => index < 3 ? 8 : 180);
+  } });
+  await assert.rejects(f.pack(Array.from({ length: 6 }, () => job('SHIM', { requiresCage: true }))),
+    { code: 'PREFORM_PACKING_INVALID', message: /SHIM x6.*separated.*reopening/ });
+  assert(!f.calls.some(call => call.body?.packing_mode === 'PACK_HEIGHT'));
+});
+
+test('a split during cage creation or final root packing identifies the failing stage', async () => {
+  for (const stage of ['cage creation', 'final packing']) {
+    const separate = group => moveFixtureModelsToZ(f.scene, group.model_ids, index => index ? 8 : 180);
+    const f = fixture(stage === 'cage creation' ? { mutateCage: separate } : {
+      fitsRoot: ({ group }) => { separate(group); return true; },
+    });
+    await assert.rejects(f.pack([job('SHIM', { requiresCage: true }), job('SHIM', { requiresCage: true })]),
+      { code: 'PREFORM_PACKING_INVALID', message: new RegExp(`SHIM x2.*separated.*${stage}`) });
+  }
 });
 
 test('cage descriptions count only jobs in actual native cage groups', async () => {

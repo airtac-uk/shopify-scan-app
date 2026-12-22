@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { CAGE_POLICY, getOrientedBounds, getCageHoleSize, planCageBatches } = require('../preformCagePolicy');
+const { CAGE_POLICY, getOrientedBounds, getCageHoleSize, planCageBatches, isCompactCageLayout } = require('../preformCagePolicy');
 
 const box = (x, y, z, min = { x: -7, y: 4, z: 10 }) => ({
   min_corner: { ...min }, max_corner: { x: min.x + x, y: min.y + y, z: min.z + z },
@@ -42,6 +42,28 @@ test('hole sizing accommodates thin shims, rounds down, and caps larger openings
   assert.equal(getCageHoleSize({ x: 6, y: 9, z: 12 }), 3);
   assert.equal(getCageHoleSize({ x: 1, y: 1.5, z: 12 }), 0.5);
   assert(Object.isFrozen(CAGE_POLICY));
+});
+
+test('compactness follows neighbours in any direction and includes clearance for thin shims', () => {
+  const row = Array.from({ length: 64 }, (_, index) => box(0.5, 8, 12, { x: index * 2, y: 0, z: 0 }));
+  assert(isCompactCageLayout(row.slice().reverse()));
+  assert(isCompactCageLayout([box(100, 1, 2)]));
+  for (const axis of ['x', 'y', 'z']) {
+    const displaced = box(0.5, 8, 12, { x: 0, y: 0, z: 0, [axis]: 150 });
+    assert.equal(isCompactCageLayout([...row, displaced]), false);
+  }
+  // Neither axis has a 6 mm gap, but the gap between the corners exceeds 6 mm.
+  assert.equal(isCompactCageLayout([box(6, 8, 12, { x: 0, y: 0, z: 0 }),
+    box(6, 8, 12, { x: 11, y: 13, z: 0 })]), false);
+  assert.throws(() => isCompactCageLayout([row[0], undefined], { partLabel: 'SHIM' }),
+    { code: 'PREFORM_CAGE_BOUNDS_INVALID', message: /SHIM/ });
+});
+
+test('a sparse layout with a thin bridge between clusters still fails the envelope check', () => {
+  const diagonal = Array.from({ length: 12 }, (_, index) =>
+    box(6, 6, 6, { x: index * 7.5, y: index * 7.5, z: 0 }));
+  assert.equal(isCompactCageLayout(diagonal, { checkEnvelope: false }), true);
+  assert.equal(isCompactCageLayout(diagonal), false);
 });
 
 test('a hole estimate below the printable policy floor is rejected rather than enlarged', () => {
