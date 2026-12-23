@@ -85,7 +85,10 @@ function createPreformExecutionService({ localService = require('./preformBuildS
     async openDriveModelFileStreamForSku(sku, settings = {}, options = {}) {
       if (mode() !== 'remote' || !options.preview) return localService.openDriveModelFileStreamForSku(sku, settings, options);
       const file = await localService.getDriveModelFileForSku(sku, settings);
-      if (!file || !/\.form$/i.test(file.name || '')) return localService.openDriveModelFileStreamForSku(sku, settings, options);
+      if (!file) return null;
+      if (!/\.form$/i.test(file.name || '')) {
+        return localService.openDriveModelFileStreamForSku(sku, settings, { ...options, resolvedFile: file });
+      }
       const shop = requireShop(options.shop);
       const result = await runRemoteJob({ shop, operation: 'preview', payload: { sku, settings } });
       if (!result?.previewFile || !result.file) throw new Error('The PreForm worker could not create a model preview.');

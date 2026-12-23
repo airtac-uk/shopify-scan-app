@@ -1,6 +1,8 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const { Readable } = require('node:stream');
+const { setTimeout: scheduleExpiry, clearTimeout: cancelExpiry } = require('node:timers');
 const fetch = require('node-fetch');
 const { normalizeSku } = require('./pickListService');
 const { isPreformQueueItemEligible, isManualCadQueueItem, getPreformChildBuildQuantity,
@@ -48,6 +50,12 @@ const PREFORM_LOG_PREFIX = '[PreForm]';
 const cachedDriveTokens = new Map();
 const preorientedModelFiles = new Map();
 const formPreviewRequests = new Map();
+const stlPreviewCache = new Map();
+const STL_PREVIEW_MAX_ENTRIES = 32;
+const STL_PREVIEW_MAX_BYTES = 32 * 1024 * 1024;
+const STL_PREVIEW_MAX_FILE_BYTES = 10 * 1024 * 1024;
+const STL_PREVIEW_TTL_MS = 5 * 60 * 1000;
+let stlPreviewBytes = 0;
 
 function sanitizeFilePart(value, fallback = 'file') {
   const sanitized = String(value || '')
@@ -766,11 +774,55 @@ async function downloadDriveFile({ file, targetDir, label }) {
   return localPath;
 }
 
-async function openDriveModelFileStreamForSku(sku, settings = {}, { preview = false } = {}) {
+function evictStlPreview(key) {
+  const entry = stlPreviewCache.get(key);
+  if (!entry) return;
+  cancelExpiry(entry.expiry);
+  stlPreviewBytes -= entry.size;
+  stlPreviewCache.delete(key);
+}
+
+async function openCachedStlPreview(shop, file, url, size) {
+  const key = JSON.stringify([shop, file.id, file.modifiedTime, size]);
+  let entry = stlPreviewCache.get(key);
+  if (entry) {
+    // Refresh LRU order without extending the five-minute lifetime.
+    stlPreviewCache.delete(key);
+    stlPreviewCache.set(key, entry);
+  } else {
+    // Count in-flight loads against the same budget. Concurrent previews
+    // share the raw bytes, never the stream or a previously applied pose.
+    while (stlPreviewCache.size >= STL_PREVIEW_MAX_ENTRIES || stlPreviewBytes + size > STL_PREVIEW_MAX_BYTES) {
+      evictStlPreview(stlPreviewCache.keys().next().value);
+    }
+    const pending = driveFetch(url, { size }).then(async (response) => {
+      if (!response.ok) {
+        response.body?.destroy();
+        throw new Error('Drive download failed');
+      }
+      const bytes = await response.buffer();
+      if (bytes.length !== size) throw new Error('Drive file size changed');
+      return bytes;
+    }).catch(() => {
+      if (stlPreviewCache.get(key) === entry) evictStlPreview(key);
+      throw new Error('Could not load the complete STL preview from Google Drive. Please retry.');
+    });
+    entry = { size, pending, expiry: scheduleExpiry(() => evictStlPreview(key), STL_PREVIEW_TTL_MS) };
+    entry.expiry.unref();
+    stlPreviewBytes += size;
+    stlPreviewCache.set(key, entry);
+  }
+  const bytes = await entry.pending;
+  return new fetch.Response(Readable.from(bytes), {
+    headers: { 'content-type': 'model/stl', 'content-length': String(size) },
+  });
+}
+
+async function openDriveModelFileStreamForSku(sku, settings = {}, { preview = false, shop, resolvedFile } = {}) {
   const normalizedSku = normalizeSku(sku);
   if (!normalizedSku) return null;
 
-  const file = await findDriveFileForSku(normalizedSku, settings);
+  const file = resolvedFile || await findDriveFileForSku(normalizedSku, settings);
   if (!file) return null;
   if (preview && getFileExtension(file.name) === 'form') {
     return { file, previewFile: await getFormModelPreview(file, normalizedSku) };
@@ -779,6 +831,12 @@ async function openDriveModelFileStreamForSku(sku, settings = {}, { preview = fa
   const url = new URL(`${DRIVE_API_BASE}/files/${encodeURIComponent(file.id)}`);
   url.searchParams.set('alt', 'media');
   url.searchParams.set('supportsAllDrives', 'true');
+
+  const size = Number(file.size);
+  if (preview && shop && file.id && file.modifiedTime && getFileExtension(file.name) === 'stl'
+    && Number.isSafeInteger(size) && size > 0 && size <= STL_PREVIEW_MAX_FILE_BYTES) {
+    return { file, response: await openCachedStlPreview(shop, file, url.toString(), size) };
+  }
 
   const response = await driveFetch(url.toString());
   if (!response.ok) {

@@ -1,7 +1,6 @@
 const PRINT_QUEUE_POLL_MS = 30000;
 const PRINT_CATALOG_RESULT_LIMIT = 80;
 const PRINT_CATALOG_FEEDBACK_MS = 3500;
-const STL_PREVIEW_CACHE_LIMIT = 24;
 const PREFORM_DOWNLOAD_ACTIONS_STORAGE_KEY = 'printQueue.latestPreformDownloadActions';
 const PRINT_QUEUE_CONFIGS = {
   sls: {
@@ -69,10 +68,6 @@ let printQueueDiscoEnabled = false;
 let printQueueDiscoPressTimerId = null;
 let printQueueDiscoPressPointerId = null;
 let printQueueDiscoPressStart = null;
-let stlPreviewModelCache = new Map();
-let activeStlPreviewRenderers = [];
-let stlPreviewLibraryPromise = null;
-let stlPreviewRenderSession = 0;
 let latestPreformBuildDownloadActions = loadLatestPreformBuildDownloadActions();
 let urgentOrientationRequirements = [];
 let urgentOrientationListLoaded = false;
@@ -232,54 +227,6 @@ function setStatus(message, type = 'info', actions = []) {
   renderQueueStatusActions();
 }
 
-function patchWebGlPrecisionFormat(context) {
-  if (!context || typeof context.getShaderPrecisionFormat !== 'function') return context;
-
-  const originalGetShaderPrecisionFormat = context.getShaderPrecisionFormat.bind(context);
-  const patchedGetShaderPrecisionFormat = (shaderType, precisionType) => (
-    originalGetShaderPrecisionFormat(shaderType, precisionType) || {
-      rangeMin: 127,
-      rangeMax: 127,
-      precision: 23,
-    }
-  );
-  try {
-    context.getShaderPrecisionFormat = patchedGetShaderPrecisionFormat;
-    if (!context.getShaderPrecisionFormat(context.VERTEX_SHADER, context.HIGH_FLOAT)) {
-      Object.defineProperty(context, 'getShaderPrecisionFormat', {
-        value: patchedGetShaderPrecisionFormat,
-      });
-    }
-  } catch (err) {
-    return context;
-  }
-
-  return context;
-}
-
-function createSafeWebGlRenderer(THREE, canvas, options = {}) {
-  const contextAttributes = {
-    antialias: Boolean(options.antialias),
-    alpha: Boolean(options.alpha),
-    powerPreference: options.powerPreference || 'high-performance',
-  };
-  const context = patchWebGlPrecisionFormat(
-    canvas.getContext('webgl2', contextAttributes)
-      || canvas.getContext('webgl', contextAttributes)
-      || canvas.getContext('experimental-webgl', contextAttributes)
-  );
-  if (!context) {
-    throw new Error('WebGL is not available in this browser.');
-  }
-
-  return new THREE.WebGLRenderer({
-    ...options,
-    canvas,
-    context,
-    precision: options.precision || 'mediump',
-  });
-}
-
 function isManualCadPrintItem(item) {
   return item?.sourceType === 'custom' && /\.(step|stp)$/i.test(String(item.customFileName || ''));
 }
@@ -393,6 +340,28 @@ function customPrintOrientationKey(item) {
     const id = url.pathname.match(/\/file\/d\/([^/]+)/)?.[1] || url.searchParams.get('id');
     return id ? `DRIVEFILE:${Array.from(id).map((char) => char.charCodeAt(0).toString(16).padStart(2, '0')).join('').toUpperCase()}` : '';
   } catch (err) { return ''; }
+}
+
+function printPreviewKey(part) {
+  if (part.sourceType === 'custom') {
+    // A dropped prototype can have exactly the same name as a catalogue part.
+    if (isManualCadPrintItem(part) || /\.3mf$/i.test(part.customFileName || '')) return '';
+    return customPrintOrientationKey(part);
+  }
+  if (part.requiresModelFile === false || (PRINT_QUEUE_KEY === 'sls' && part.hideOwnPickRow)) return '';
+  return String(part.sku || '').trim().toUpperCase();
+}
+
+function renderPrintPreviewButton(part) {
+  const key = printPreviewKey(part);
+  if (!key) return '';
+  const name = part.sourceType === 'custom' ? (part.customFileName || part.title || 'Custom file') : key;
+  const label = escapeHtmlAttribute(name);
+  return `<button type="button" class="print-preview-button" draggable="false" aria-haspopup="dialog"
+    aria-label="Preview ${label} in 3D" data-print-preview="${escapeHtmlAttribute(key)}" data-preview-label="${label}">
+    <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round">
+      <path d="M12 2 2.5 7v10L12 22l9.5-5V7L12 2Zm0 20V12L2.5 7M12 12l9.5-5"/>
+    </svg>Preview</button>`;
 }
 
 function renderQcPdfLink(sku, label = 'QC PDF') {
@@ -714,6 +683,7 @@ function getPutAwayPartsForItem(item) {
     return [{
       key: `${item.id}:custom`,
       role: 'Custom',
+      previewKey: printPreviewKey(item),
       sku: '',
       title: String(item.customFileName || item.title || 'Custom print file').trim(),
       typeRaw: 'CUSTOM',
@@ -729,6 +699,7 @@ function getPutAwayPartsForItem(item) {
     parts.push({
       key: `${item.id}:parent`,
       role: 'Parent',
+      previewKey: printPreviewKey(item),
       sku: parentSku,
       title: String(item.title || parentSku).trim(),
       typeRaw: String(item.typeRaw || 'UNKNOWN').trim().toUpperCase(),
@@ -745,6 +716,7 @@ function getPutAwayPartsForItem(item) {
     parts.push({
       key: `${item.id}:child:${index}`,
       role: 'Sub SKU',
+      previewKey: printPreviewKey(childItem),
       sku: childSku,
       title: String(childItem.title || childSku).trim(),
       typeRaw: String(childItem.typeRaw || 'UNKNOWN').trim().toUpperCase(),
@@ -760,18 +732,14 @@ function getPutAwayPartsForItem(item) {
 function renderPutAwayPart(part, index) {
   const locationLabel = part.location || 'No location';
   const skuLabel = part.sku || part.title;
-  const preview = part.sku
+  const preview = part.previewKey
     ? `
-        <div class="print-stl-preview" data-stl-preview-sku="${escapeHtmlAttribute(part.sku)}">
-          <canvas class="print-stl-preview__canvas" aria-label="STL preview for ${escapeHtmlAttribute(part.sku)}"></canvas>
-          <p class="print-stl-preview__status">Loading STL preview...</p>
+        <div class="print-stl-preview" data-stl-preview-sku="${escapeHtmlAttribute(part.previewKey)}">
+          <canvas class="print-stl-preview__canvas" aria-label="3D preview of ${escapeHtmlAttribute(skuLabel)}"></canvas>
+          <p class="print-stl-preview__status" role="status">Loading preview…</p>
         </div>
       `
-    : `
-        <div class="print-stl-preview print-stl-preview--empty">
-          <p class="print-stl-preview__status">No STL preview for custom files.</p>
-        </div>
-      `;
+    : '';
   const fileLink = part.customFileUrl
     ? `<a class="print-queue-file-link" href="${escapeHtmlAttribute(part.customFileUrl)}" target="_blank" rel="noopener">Open File</a>`
     : '';
@@ -817,224 +785,6 @@ function renderPutAwayPart(part, index) {
       ${preview}
     </article>
   `;
-}
-
-function destroyActiveStlPreviewRenderers() {
-  stlPreviewRenderSession += 1;
-  activeStlPreviewRenderers.forEach((renderer) => {
-    if (renderer && typeof renderer.destroy === 'function') {
-      renderer.destroy();
-    }
-  });
-  activeStlPreviewRenderers = [];
-}
-
-function isZipLikeBuffer(buffer) {
-  if (!buffer || buffer.byteLength < 4) return false;
-  const view = new Uint8Array(buffer, 0, 4);
-  return view[0] === 0x50 && view[1] === 0x4b;
-}
-
-function trimStlPreviewModelCache() {
-  while (stlPreviewModelCache.size > STL_PREVIEW_CACHE_LIMIT) {
-    const oldestKey = stlPreviewModelCache.keys().next().value;
-    if (!oldestKey) break;
-    Promise.resolve(stlPreviewModelCache.get(oldestKey))
-      .then((geometry) => {
-        if (geometry && typeof geometry.dispose === 'function') {
-          geometry.dispose();
-        }
-      })
-      .catch(() => {});
-    stlPreviewModelCache.delete(oldestKey);
-  }
-}
-
-async function loadStlPreviewLibrary() {
-  if (!stlPreviewLibraryPromise) {
-    stlPreviewLibraryPromise = Promise.all([
-      import('three'),
-      import('three/addons/loaders/STLLoader.js'),
-      import('three/addons/controls/OrbitControls.js'),
-    ]).then(([THREE, loaderModule, controlsModule]) => ({
-      THREE,
-      STLLoader: loaderModule.STLLoader,
-      OrbitControls: controlsModule.OrbitControls,
-    })).catch((err) => {
-      stlPreviewLibraryPromise = null;
-      throw new Error(`STL viewer failed to load: ${err.message || err}`);
-    });
-  }
-
-  return stlPreviewLibraryPromise;
-}
-
-async function loadStlPreviewModel(sku) {
-  const normalizedSku = String(sku || '').trim().toUpperCase();
-  if (!normalizedSku) {
-    throw new Error('Missing SKU');
-  }
-
-  if (!stlPreviewModelCache.has(normalizedSku)) {
-    let formBaseMesh = false;
-    const modelPromise = fetch(`/api/print-queue/stl/${encodeURIComponent(normalizedSku)}/download?preview=1`, {
-      headers: { Accept: 'application/octet-stream' },
-    })
-      .then(async (response) => {
-        if (!response.ok) {
-          let message = `No STL preview found for ${normalizedSku}`;
-          try {
-            const errorData = await response.clone().json();
-            if (errorData?.error) message = errorData.error;
-          } catch (err) {
-            message = response.statusText || message;
-          }
-          throw new Error(message);
-        }
-        formBaseMesh = response.headers.get('X-Print-Preview') === 'base-mesh';
-        return response.arrayBuffer();
-      })
-      .then(async (buffer) => {
-        if (isZipLikeBuffer(buffer)) {
-          throw new Error('Preview unavailable for 3MF files.');
-        }
-        const { STLLoader } = await loadStlPreviewLibrary();
-        const geometry = new STLLoader().parse(buffer);
-        geometry.userData.formBaseMesh = formBaseMesh;
-        geometry.computeVertexNormals();
-        geometry.computeBoundingBox();
-        geometry.computeBoundingSphere();
-        return geometry;
-      })
-      .catch((err) => {
-        stlPreviewModelCache.delete(normalizedSku);
-        throw err;
-      });
-    stlPreviewModelCache.set(normalizedSku, modelPromise);
-    trimStlPreviewModelCache();
-  }
-
-  return stlPreviewModelCache.get(normalizedSku);
-}
-
-async function createStlPreviewRenderer(canvas, sourceGeometry) {
-  const { THREE, OrbitControls } = await loadStlPreviewLibrary();
-  const renderer = createSafeWebGlRenderer(THREE, canvas, {
-    antialias: true,
-    alpha: false,
-    powerPreference: 'high-performance',
-  });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-  renderer.setClearColor(0x09111a, 1);
-
-  const scene = new THREE.Scene();
-  const camera = new THREE.PerspectiveCamera(35, 1, 0.1, 10000);
-  const controls = new OrbitControls(camera, renderer.domElement);
-  controls.enableDamping = true;
-  controls.dampingFactor = 0.08;
-
-  const geometry = sourceGeometry.clone();
-  geometry.center();
-  geometry.computeVertexNormals();
-  geometry.computeBoundingSphere();
-
-  const material = new THREE.MeshStandardMaterial({
-    color: 0xd9e6ef,
-    roughness: 0.52,
-    metalness: 0.04,
-    flatShading: false,
-    side: THREE.DoubleSide,
-    transparent: false,
-    opacity: 1,
-  });
-  const mesh = new THREE.Mesh(geometry, material);
-  scene.add(mesh);
-
-  scene.add(new THREE.HemisphereLight(0xffffff, 0x263140, 1.85));
-  const keyLight = new THREE.DirectionalLight(0xffffff, 2.35);
-  keyLight.position.set(3.5, 4.5, 6);
-  scene.add(keyLight);
-  const fillLight = new THREE.DirectionalLight(0x9fd1ff, 0.92);
-  fillLight.position.set(-4, -2, 3);
-  scene.add(fillLight);
-
-  const radius = Math.max(geometry.boundingSphere?.radius || 1, 1);
-  camera.position.set(radius * 1.2, radius * 0.88, radius * 2.25);
-  camera.near = Math.max(radius / 100, 0.01);
-  camera.far = radius * 18;
-  camera.updateProjectionMatrix();
-  controls.target.set(0, 0, 0);
-  controls.update();
-
-  const resize = () => {
-    const rect = canvas.getBoundingClientRect();
-    const width = Math.max(1, Math.floor(rect.width));
-    const height = Math.max(1, Math.floor(rect.height));
-    renderer.setSize(width, height, false);
-    camera.aspect = width / height;
-    camera.updateProjectionMatrix();
-  };
-  const resizeObserver = new ResizeObserver(resize);
-  resizeObserver.observe(canvas);
-  resize();
-
-  let animationFrameId = 0;
-  const renderFrame = () => {
-    animationFrameId = window.requestAnimationFrame(renderFrame);
-    controls.update();
-    renderer.render(scene, camera);
-  };
-  renderFrame();
-
-  return {
-    destroy() {
-      window.cancelAnimationFrame(animationFrameId);
-      resizeObserver.disconnect();
-      controls.dispose();
-      geometry.dispose();
-      material.dispose();
-      renderer.dispose();
-      renderer.forceContextLoss();
-    },
-  };
-}
-
-async function initStlPreviewElement(previewEl, sessionId) {
-  const sku = String(previewEl?.dataset?.stlPreviewSku || '').trim().toUpperCase();
-  const canvas = previewEl?.querySelector('canvas');
-  const statusEl = previewEl?.querySelector('.print-stl-preview__status');
-  if (!sku || !canvas) return;
-
-  try {
-    const model = await loadStlPreviewModel(sku);
-    if (!previewEl.isConnected || sessionId !== stlPreviewRenderSession) return;
-    canvas.hidden = false;
-    const renderer = await createStlPreviewRenderer(canvas, model);
-    if (sessionId !== stlPreviewRenderSession) {
-      if (renderer && typeof renderer.destroy === 'function') renderer.destroy();
-      return;
-    }
-    if (renderer) activeStlPreviewRenderers.push(renderer);
-    if (statusEl) {
-      statusEl.textContent = model.userData.formBaseMesh
-        ? 'FORM base-mesh preview. Download the FORM file to inspect textures. Drag to rotate, scroll to zoom.'
-        : 'Solid model preview. Drag to rotate, scroll to zoom.';
-    }
-  } catch (err) {
-    if (statusEl) {
-      statusEl.textContent = err.message || 'Preview unavailable.';
-      statusEl.dataset.type = 'error';
-    }
-    canvas.hidden = true;
-  }
-}
-
-function initPutAwayStlPreviews() {
-  destroyActiveStlPreviewRenderers();
-  const sessionId = stlPreviewRenderSession;
-  document.querySelectorAll('[data-stl-preview-sku]').forEach((previewEl) => {
-    initStlPreviewElement(previewEl, sessionId);
-  });
 }
 
 async function openPutAwayReview(itemId) {
@@ -1093,7 +843,7 @@ async function openPutAwayReview(itemId) {
   modal.classList.add('is-open');
   modal.setAttribute('aria-hidden', 'false');
   partList.scrollTop = 0;
-  initPutAwayStlPreviews();
+  PrintModelPreview.showPutAway(partList);
 }
 
 function closePutAwayReview() {
@@ -1104,7 +854,7 @@ function closePutAwayReview() {
   }
   activePutAwayItemId = '';
   activePutAwayParts = [];
-  destroyActiveStlPreviewRenderers();
+  PrintModelPreview.clearPutAway();
 }
 
 async function confirmPutAwayReview() {
@@ -1209,6 +959,7 @@ function renderCatalog() {
                   ${item.title ? `<p>${escapeHtml(item.title)}</p>` : ''}
                 </div>
                 <div class="print-catalog-result__actions">
+                  ${renderPrintPreviewButton(item)}
                   ${renderStlDownloadLink(item.sku)}
                   <button
                     type="button"
@@ -1363,6 +1114,7 @@ function renderQueueCard(item) {
   const rootSku = String(item.rootSku || '').trim();
   const sku = String(item.sku || '').trim();
   const childItems = Array.isArray(item.childItems) ? item.childItems : [];
+  const previewPart = isCustom || printPreviewKey(item) ? item : childItems.find(printPreviewKey);
   const locationLabel = String(item.location || getCatalogLocationForSku(item.sku)).trim();
   const quantityBadgeLabel = isComplete
     ? (locationLabel || 'No location')
@@ -1514,6 +1266,7 @@ function renderQueueCard(item) {
                   <span class="print-queue-card__child-type">${escapeHtml(childItem.typeRaw || 'UNKNOWN')}</span>
                   ${childItem.isRework ? '<span class="print-queue-rework-badge">REWORK</span>' : ''}
                   <span class="${childRightClass}" title="${escapeHtmlAttribute(childRightLabel)}">${escapeHtml(childRightLabel)}</span>
+                  ${isCustom ? '' : renderPrintPreviewButton(childItem)}
                   ${isNeedsPrinted && childItem.preformBuildExcluded !== true ? renderStlDownloadLink(childItem.sku) : ''}
                 </div>
               `;
@@ -1562,6 +1315,7 @@ function renderQueueCard(item) {
       ${deleteConfirm}
       <div class="print-queue-card__foot">
         <span>${escapeHtml(formatTimestamp(item.updatedAt || item.createdAt))}</span>
+        ${previewPart ? renderPrintPreviewButton(previewPart) : ''}
         ${fileLink}
         ${stlLink}
         ${orientationLink}
