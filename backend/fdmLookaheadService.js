@@ -1,6 +1,6 @@
 'use strict';
 
-const { buildPickListForOrder, normalizeSku } = require('./pickListService');
+const { buildPickListForOrder, getNoteQuantityMultiplier, normalizeSku } = require('./pickListService');
 const { isPrintableSheetType } = require('./printQueueService');
 const { deriveTrackerStage } = require('./orderTrackerService');
 
@@ -13,19 +13,6 @@ const whole = value => Number.isSafeInteger(value) && value >= 0;
 
 function tags(value) {
   return (Array.isArray(value) ? value : String(value || '').split(',')).map(tag => clean(tag).toLowerCase()).filter(Boolean);
-}
-
-function noteMultiplier(value) {
-  const note = clean(value).toUpperCase();
-  const quantities = [];
-  for (const pattern of [/\b(\d{1,3})\s*(?:PCS?|PIECES?)\b/g, /\b(?:QTY|QUANTITY)\s*[:=\-]?\s*(\d{1,3})\b/g,
-    /(?:^|[^A-Z0-9])X\s*(\d{1,3})(?=$|[^A-Z0-9])/g, /(?:^|[^A-Z0-9])(\d{1,3})\s*X(?=$|[^A-Z0-9])/g]) {
-    for (const match of note.matchAll(pattern)) {
-      const quantity = Number(match[1]);
-      if (quantity > 1) quantities.push(quantity);
-    }
-  }
-  return quantities.length ? Math.max(...quantities) : 1;
 }
 
 function trackerMap(value) {
@@ -54,6 +41,7 @@ function remainingLineItems(order) {
     : Array.isArray(order.lineItems?.edges) ? order.lineItems.edges.map(edge => edge?.node) : [];
   const result = [];
   const seen = new Set();
+  const remainingBundles = new Map();
   for (let index = 0; index < raw.length; index++) {
     const line = raw[index];
     if (!line) throw fail('An order contains an incomplete line item.', 'FDM_LOOKAHEAD_INCOMPLETE');
@@ -64,13 +52,29 @@ function remainingLineItems(order) {
     const unfulfilled = Number(line.unfulfilledQuantity ?? current);
     if (!whole(current) || !whole(unfulfilled)) throw fail('An order contains an invalid remaining quantity.', 'FDM_LOOKAHEAD_INCOMPLETE');
     const quantity = Math.min(current, unfulfilled);
+    const group = line.bundleGroup || line.lineItemGroup;
+    const bundleGroup = group ? { id: clean(group.id), title: clean(group.title),
+      quantity: Number(group.quantity) || null, variantSku: normalizeSku(group.variantSku) } : null;
+    if (bundleGroup?.id && bundleGroup.variantSku) {
+      // Include fulfilled lines in this check. Only expand a parent when every
+      // member implies the same whole number of outstanding bundles.
+      const ordered = Number(line.quantity ?? current);
+      const count = ordered > 0 ? bundleGroup.quantity * quantity / ordered : 0;
+      const previous = remainingBundles.get(bundleGroup.id);
+      remainingBundles.set(bundleGroup.id, whole(count) && (previous === undefined || previous === count) ? count : 0);
+    }
     if (!quantity) continue;
     result.push({ id, title: clean(line.title), sku: clean(line.sku), quantity,
       variantId: clean(line.variantId || line.variant?.id), variantTitle: clean(line.variantTitle),
       productId: clean(line.productId || line.product?.id || line.variant?.product?.id),
       selectedOptions: (line.selectedOptions || line.variant?.selectedOptions || []).map(option => ({ name: clean(option.name), value: clean(option.value) })),
-      bundleGroup: line.bundleGroup || (line.lineItemGroup ? { id: clean(line.lineItemGroup.id),
-        title: clean(line.lineItemGroup.title), quantity: line.lineItemGroup.quantity } : null) });
+      bundleGroup });
+  }
+  for (const { bundleGroup } of result) {
+    if (!bundleGroup?.variantSku) continue;
+    const count = remainingBundles.get(bundleGroup.id);
+    if (count) bundleGroup.quantity = count;
+    else bundleGroup.variantSku = '';
   }
   return result;
 }
@@ -108,7 +112,7 @@ function partVariantBreakdowns({ skuMap, lineItems, pick }) {
     for (const row of [...(line.mustPick || []), ...(line.deskItems || []), ...(line.reviewItems || [])]) {
       const sku = normalizeSku(row.sku), source = skuMap.get(sku);
       if (!sku || !isPrintableSheetType(source?.type || source?.pickType || row.typeRaw, 'fdm')) continue;
-      const quantity = Number(row.quantity) * noteMultiplier(row.note);
+      const quantity = Number(row.quantity) * getNoteQuantityMultiplier(row.note);
       if (!whole(quantity) || !quantity) throw fail('A part variant has an invalid manufacturing quantity.', 'FDM_LOOKAHEAD_INCOMPLETE');
       variants.set(sku, mergeVariantQuantities(variants.get(sku), [{ variantId, variantTitle, quantity,
         context: sku === normalizeSku(line.sku) && !line.hypGripSource ? 'part' : 'parent', sourceSku, sourceTitle }]));
@@ -149,7 +153,7 @@ function buildFdmLookaheadDemand({ orders, skuMap, trackers = [], excludedOrderI
       // Batch-stock parts opt out only of automatic forecasts. Check each
       // expanded part, so its parent and other components keep their demand.
       if (source?.skipFdmLookahead === true) continue;
-      const quantity = Number(row.quantity) * noteMultiplier(row.note);
+      const quantity = Number(row.quantity) * getNoteQuantityMultiplier(row.note);
       if (!whole(quantity) || !quantity) throw fail('A pick-list component has an invalid manufacturing quantity.', 'FDM_LOOKAHEAD_INCOMPLETE');
       const part = parts.get(sku) || { sku, title: clean(source?.title || sku), quantity: 0,
         isRework: /^yes$/i.test(clean(source?.rework)), location: clean(source?.location), variants: [] };
@@ -183,21 +187,38 @@ function buildFdmLookaheadDemand({ orders, skuMap, trackers = [], excludedOrderI
     scannedOrderCount: orders.length, orderCount: demandOrders.length, partQuantity, warnings: [] };
 }
 
+// The picker and lookahead must use the same bundle metadata. Some Shopify
+// schemas have groups but no parent SKU. Keep the group in that case.
+function bundleFieldFallback(options, error) {
+  if (!options.includeBundleGroup) return null;
+  const errors = error?.body?.errors || error?.response?.body?.errors || error?.response?.errors || error?.errors;
+  const entries = errors?.graphQLErrors || errors;
+  for (const entry of [error, ...(Array.isArray(entries) ? entries : [])]) {
+    const message = clean(entry?.message);
+    const match = message.match(/cannot query field ["']?(\w+)|field ["']?(\w+)["']? (?:doesn't|does not) exist/i);
+    const field = match?.[1] || match?.[2] || (entry?.extensions?.code === 'undefinedField' && entry.extensions.fieldName);
+    if (field === 'variantSku' && options.includeBundleVariantSku) return { ...options, includeBundleVariantSku: false };
+    if (field === 'lineItemGroup') return { includeBundleGroup: false, includeBundleVariantSku: false };
+  }
+  return null;
+}
+
 // Initial nested pages stay small enough for Shopify's requested-cost limit.
-// Presentation-only bundle grouping and duplicate product selections are not
-// needed to expand the same ordered SKU/component quantities as the picker.
-const LINE_FIELDS = `id title sku quantity currentQuantity unfulfilledQuantity variantTitle
-  product { id } variant { id selectedOptions { name value } }`;
-const ORDER_QUERY = `query FdmLookaheadOrders($first: Int!, $after: String, $lineFirst: Int!) {
+function lineFields({ includeBundleGroup, includeBundleVariantSku }) {
+  return `id title sku quantity currentQuantity unfulfilledQuantity variantTitle
+    product { id } variant { id selectedOptions { name value } }
+    ${includeBundleGroup ? `lineItemGroup { id title quantity ${includeBundleVariantSku ? 'variantSku' : ''} }` : ''}`;
+}
+const orderQuery = options => `query FdmLookaheadOrders($first: Int!, $after: String, $lineFirst: Int!) {
   orders(first: $first, after: $after, query: "${UNPICKED_QUERY}", sortKey: CREATED_AT, reverse: false) {
     edges { cursor node { id name createdAt updatedAt tags note cancelledAt closedAt test displayFulfillmentStatus displayFinancialStatus
-      lineItems(first: $lineFirst) { edges { cursor node { ${LINE_FIELDS} } } pageInfo { hasNextPage endCursor } }
+      lineItems(first: $lineFirst) { edges { cursor node { ${lineFields(options)} } } pageInfo { hasNextPage endCursor } }
     } } pageInfo { hasNextPage endCursor }
   }
 }`;
-const LINE_QUERY = `query FdmLookaheadOrderLines($id: ID!, $first: Int!, $after: String) {
+const lineQuery = options => `query FdmLookaheadOrderLines($id: ID!, $first: Int!, $after: String) {
   order(id: $id) { id updatedAt lineItems(first: $first, after: $after) {
-    edges { cursor node { ${LINE_FIELDS} } } pageInfo { hasNextPage endCursor }
+    edges { cursor node { ${lineFields(options)} } } pageInfo { hasNextPage endCursor }
   } }
 }`;
 const ACCESS_SCOPE_QUERY = `query FdmLookaheadAccessScope {
@@ -228,11 +249,14 @@ async function fetchFdmUnpickedOrders({ client, pageSize = 20, linePageSize = 10
     || typeof verifyAccessScope !== 'boolean') throw fail('Invalid lookahead pagination settings.');
   const orders = [], orderIds = new Set(), orderCursors = new Set();
   let after = null, pagesFetched = 0, linePagesFetched = 0, requests = 0;
+  let bundleOptions = { includeBundleGroup: true, includeBundleVariantSku: true };
   async function fetchData(query, variables, countPage = true) {
     if (countPage && ++requests > maxPages) throw fail('The lookahead reached its safety limit before all orders were loaded. No changes were applied.', 'FDM_LOOKAHEAD_INCOMPLETE', 502);
-    for (let attempt = 0; ; attempt++) {
+    let attempt = 0;
+    while (true) {
       let response, thrown;
-      try { response = await client.graphql(query, { variables }); } catch (error) { thrown = error; }
+      const source = typeof query === 'function' ? query(bundleOptions) : query;
+      try { response = await client.graphql(source, { variables }); } catch (error) { thrown = error; }
       const errors = response?.errors?.graphQLErrors || response?.errors || thrown?.body?.errors?.graphQLErrors
         || thrown?.body?.errors || thrown?.response?.errors || [];
       const errorList = Array.isArray(errors) ? errors : [];
@@ -244,9 +268,15 @@ async function fetchFdmUnpickedOrders({ client, pageSize = 20, linePageSize = 10
         const requested = Number(cost?.requestedQueryCost);
         const estimated = Number.isFinite(available) && restore > 0 && requested > available
           ? Math.ceil((requested - available) / restore * 1000) : 1000 * (attempt + 1);
+        attempt++;
         await wait(Math.max(250, Math.min(30000, estimated))); continue;
       }
       if (thrown || !response?.data || errorList.length || response?.data?.errors?.length) {
+        const fallback = countPage && bundleFieldFallback(bundleOptions, thrown || response);
+        if (fallback) {
+          bundleOptions = fallback;
+          continue;
+        }
         throw fail('Shopify orders could not be fully loaded. Previous lookahead work is unchanged.', 'FDM_LOOKAHEAD_FETCH_FAILED', 502);
       }
       return response.data;
@@ -269,7 +299,7 @@ async function fetchFdmUnpickedOrders({ client, pageSize = 20, linePageSize = 10
     historyWarning = historyScope === 'last_60_days' ? LIMITED_HISTORY_WARNING : '';
   }
   while (true) {
-    const data = await fetchData(ORDER_QUERY, { first: pageSize, after, lineFirst: linePageSize }); pagesFetched++;
+    const data = await fetchData(orderQuery, { first: pageSize, after, lineFirst: linePageSize }); pagesFetched++;
     const page = checkedConnection(data.orders, 'order');
     for (const edge of page.edges) {
       const order = edge.node, id = clean(order.id);
@@ -287,7 +317,7 @@ async function fetchFdmUnpickedOrders({ client, pageSize = 20, linePageSize = 10
         lineAfter = clean(linePage.pageInfo.endCursor);
         if (lineCursors.has(lineAfter)) throw fail('Line-item pagination did not advance. No changes were applied.', 'FDM_LOOKAHEAD_INCOMPLETE', 502);
         lineCursors.add(lineAfter);
-        const more = await fetchData(LINE_QUERY, { id, first: linePaginationPageSize, after: lineAfter }); linePagesFetched++;
+        const more = await fetchData(lineQuery, { id, first: linePaginationPageSize, after: lineAfter }); linePagesFetched++;
         if (!more.order || more.order.id !== id || clean(more.order.updatedAt) !== clean(order.updatedAt)) {
           throw fail('An order changed while its items were being loaded. Retry the lookahead.', 'FDM_LOOKAHEAD_INCOMPLETE', 409);
         }
@@ -423,5 +453,5 @@ function createFdmLookaheadService({ store, fetchOrders, fetchSheet, getTrackers
   return { refresh, getStatus };
 }
 
-module.exports = { buildFdmLookaheadDemand, fetchFdmUnpickedOrders, createFdmLookaheadService, isUnpickedOrder,
+module.exports = { buildFdmLookaheadDemand, fetchFdmUnpickedOrders, createFdmLookaheadService, isUnpickedOrder, bundleFieldFallback,
   remainingLineItems, awaitingDemands, buildFdmOrderPartVariants, UNPICKED_QUERY };

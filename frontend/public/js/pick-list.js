@@ -418,7 +418,7 @@ function buildAwaitingPartsCatalog(lineItems) {
 
   const addRowToCatalog = (row, contextLabel) => {
     const sku = normalizeDisplaySku(row?.sku);
-    const quantity = Math.max(1, Number(row?.quantity) || 1);
+    const quantity = getPickRowRequiredCount(row);
     if (!sku) return;
 
     if (!catalog.has(sku)) {
@@ -3590,6 +3590,11 @@ function getPickRowKey(row, sectionTitle, rowIndex, line = null) {
   ];
   const variantKey = getHypArVariantKey(line);
   if (variantKey) parts.push(`VARIANT:${variantKey}`);
+  if (line?.bundleExtras === true) {
+    parts.push(`BUNDLE_EXTRAS:${encodeURIComponent(line.bundleGroupId)}`);
+  } else if (line?.bundleGroupId) {
+    parts.push(`BUNDLE_CHILD:${encodeURIComponent(line.bundleGroupId)}:${encodeURIComponent(line.orderLineId || line.sku)}`);
+  }
   return parts.join('|');
 }
 
@@ -3682,7 +3687,7 @@ function findLineSummariesForOrderItem(orderItem = {}) {
   if (!sku && !bundleGroupId && !orderProductName && !orderTitleKey) return [];
 
   return (lastRenderedLineItems || []).filter((line) => {
-    if (line.hypGripSource) return false;
+    if (line.hypGripSource || line.bundleExtras === true) return false;
     if (wholesaleModeEnabled && orderItem.id && line.orderLineId) {
       return String(orderItem.id) === String(line.orderLineId);
     }
@@ -3703,7 +3708,8 @@ function findLineSummariesForOrderItem(orderItem = {}) {
     const lineProductName = normalizeDisplaySku(lineVariantTitle ? `${lineTitle} - ${lineVariantTitle}` : lineTitle);
     const lineTitleKey = normalizeDisplaySku(lineTitle);
 
-    if (bundleGroupId && lineBundleGroupId) {
+    if (bundleGroupId || lineBundleGroupId) {
+      if (orderItem.id && line.orderLineId) return String(orderItem.id) === String(line.orderLineId);
       return lineBundleGroupId === bundleGroupId && (!sku || !lineSku || lineSku === sku);
     }
     if (sku) return lineSku === sku;
@@ -3837,13 +3843,19 @@ function getBuilderOrderItems(orderItems = []) {
       : normalizeDisplaySku(item.sku) === normalizeDisplaySku(line.hypGripSource.sku)
   ))).map((line) => ({
     id: line.orderLineId, sku: line.sku, title: line.title, quantity: line.quantity,
-    isHypArReceiver: false, priceAmount: 0, hypGripPickLine: line,
+    isHypArReceiver: false, priceAmount: 0, linkedPickLine: line,
   }));
-  return [...orderItems, ...gripItems].flatMap((item) => {
-    const lines = item.hypGripPickLine ? [item.hypGripPickLine] : findLineSummariesForOrderItem(item);
+  // Add eligible extra components once per bundle, without making the parent a build item.
+  const bundleExtras = (lastRenderedLineItems || []).flatMap((line) => {
+    if (line.bundleExtras !== true || !line.bundleGroupId) return [];
+    const member = orderItems.find((item) => item.bundleGroup?.id === line.bundleGroupId);
+    return member ? [{ id: line.orderLineId, bundleGroup: member.bundleGroup, linkedPickLine: line }] : [];
+  });
+  return [...orderItems, ...gripItems, ...bundleExtras].flatMap((item) => {
+    const lines = item.linkedPickLine ? [item.linkedPickLine] : findLineSummariesForOrderItem(item);
     return lines.flatMap((line) => {
       const rows = getPickRowsFromLineSummary(line).filter(isBuilderEligiblePickRow);
-      const ownRow = rows.find((row) => normalizeDisplaySku(row.sku) === normalizeDisplaySku(line.sku));
+      const ownRow = !line.bundleExtras && rows.find((row) => normalizeDisplaySku(row.sku) === normalizeDisplaySku(line.sku));
       if (ownRow) return [{ ...item, builderPickRows: [ownRow] }];
       return rows.map((row) => ({
         ...item,
@@ -4858,14 +4870,16 @@ function createSection(title, rows, emptyText, line = null) {
   return section;
 }
 
-function renderLineCards(lineItems) {
+function renderLineCards(lines) {
   const container = document.getElementById('pickListLineItems');
   container.innerHTML = '';
 
   const wholesaleWarningCard = createWholesaleOrderWarningCard();
   if (wholesaleWarningCard) container.appendChild(wholesaleWarningCard);
 
-  if (!lineItems || lineItems.length === 0) {
+  const lineItems = (lines || []).filter((line) => line.bundleExtras !== true
+    || line.mustPick?.length || line.reviewItems?.length || (!pickerModeEnabled && line.deskItems?.length));
+  if (lineItems.length === 0) {
     const empty = document.createElement('p');
     empty.className = 'pick-list-empty';
     empty.textContent = 'No SKU line items found on this order.';
@@ -4876,7 +4890,7 @@ function renderLineCards(lineItems) {
   if (pickerModeEnabled && pickerVariantProgressNeedsReview) {
     const note = document.createElement('p');
     note.className = 'pick-variant-progress-note';
-    note.textContent = 'Recheck each HYP-AR colour separately. Previous picking counts were saved against the shared SKU.';
+    note.textContent = 'Recheck repeated SKUs separately. Previous picking counts were shared across multiple lines.';
     container.appendChild(note);
   }
 
@@ -4906,7 +4920,7 @@ function renderLineCards(lineItems) {
     if (bundleGroupId) {
       card.classList.add('pick-list-card--bundled');
     }
-    const awaitingPartsQty = getAwaitingPartsQty(line.sku);
+    const awaitingPartsQty = line.bundleExtras ? 0 : getAwaitingPartsQty(line.sku);
     if (awaitingPartsQty > 0) {
       card.classList.add('pick-list-card--awaiting-parts');
     }
@@ -4914,9 +4928,14 @@ function renderLineCards(lineItems) {
     const header = document.createElement('header');
     header.className = 'pick-list-card-header';
     const title = document.createElement('h3');
-    appendSkuWithPickType(title, `${line.sku} x${line.quantity}`, line.pickType || line.lineType);
     const subtitle = document.createElement('p');
-    subtitle.textContent = `${line.title || ''}${line.variantTitle ? ` - ${line.variantTitle}` : ''}`;
+    if (line.bundleExtras === true) {
+      title.textContent = 'Bundle extras';
+      subtitle.textContent = `For ${line.sku} x${line.quantity}`;
+    } else {
+      appendSkuWithPickType(title, `${line.sku} x${line.quantity}`, line.pickType || line.lineType);
+      subtitle.textContent = `${line.title || ''}${line.variantTitle ? ` - ${line.variantTitle}` : ''}`;
+    }
     header.appendChild(title);
     header.appendChild(subtitle);
     if (line.hypGripSource) {
@@ -4938,7 +4957,7 @@ function renderLineCards(lineItems) {
       }
       header.appendChild(grip);
     }
-    if (bundleGroupId) {
+    if (bundleGroupId && !line.bundleExtras) {
       const bundleMeta = document.createElement('p');
       bundleMeta.className = 'pick-list-card-bundle-meta';
       bundleMeta.textContent = bundleGroupQty
@@ -4992,10 +5011,10 @@ function getRenderedPickerRowKeys(lineItems = lastRenderedLineItems) {
     ].forEach(([sectionTitle, rows]) => {
       if (!Array.isArray(rows) || rows.length === 0) return;
       [...rows].sort(comparePickLocation).forEach((row, rowIndex) => {
-        rowKeys.push({
-          key: getPickRowKey(row, sectionTitle, rowIndex, line),
-          legacyKey: getPickRowKey(row, sectionTitle, rowIndex),
-        });
+        const key = getPickRowKey(row, sectionTitle, rowIndex, line);
+        // Extras never had legacy progress. An identical standalone row owns that key.
+        const legacyLine = line.bundleGroupId && !line.bundleExtras ? { ...line, bundleGroupId: '' } : null;
+        rowKeys.push({ key, legacyKey: line.bundleExtras ? key : getPickRowKey(row, sectionTitle, rowIndex, legacyLine) });
       });
     });
   });
@@ -5017,6 +5036,7 @@ function prunePickedRowCountsToRenderedRows() {
   let changed = false;
 
   legacyTargets.forEach((targets, legacyKey) => {
+    if (renderedKeys.has(legacyKey)) return;
     const count = currentPickedRowCounts.get(legacyKey);
     if (!(count > 0)) return;
     if (targets.size === 1) {

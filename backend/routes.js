@@ -75,7 +75,7 @@ const { checkPreformOperationFiles, setPreformSheetFileRequirements } = require(
 const { createPrintUploadRouter } = require('./printUploadRoutes');
 const { createFdmPrinterRouter } = require('./fdmPrinterRoutes');
 const { openFdmDriveFile, findFdmSlicedCandidates } = require('./fdmDriveFiles');
-const { createFdmLookaheadService, fetchFdmUnpickedOrders, buildFdmOrderPartVariants } = require('./fdmLookaheadService');
+const { createFdmLookaheadService, fetchFdmUnpickedOrders, buildFdmOrderPartVariants, bundleFieldFallback } = require('./fdmLookaheadService');
 const { startFdmLookaheadScheduler } = require('./fdmLookaheadScheduler');
 const fdmLookaheadService = createFdmLookaheadService({
   store: sessionsStore,
@@ -2517,6 +2517,7 @@ function buildCurrentOrderLineItems(edges = []) {
             id: String(node.lineItemGroup.id || '').trim(),
             title: String(node.lineItemGroup.title || '').trim(),
             quantity: Number(node.lineItemGroup.quantity) || null,
+            variantSku: normalizeSku(node.lineItemGroup.variantSku),
           }
         : null;
       const image = normalizeShopifyImage(
@@ -4290,12 +4291,6 @@ function startHypArProductionBackgroundSync({ session, shop, options = {} } = {}
   return job;
 }
 
-function includesMissingBundleFieldError(err) {
-  const raw = String(err?.message || '').toLowerCase();
-  if (!raw.includes('lineitemgroup')) return false;
-  return raw.includes('cannot query field') || raw.includes("doesn't exist");
-}
-
 function includesMissingPurchasingEntityFieldError(err) {
   const raw = String(err?.message || '').toLowerCase();
   if (!raw.includes('purchasingentity') && !raw.includes('purchasingcompany')) return false;
@@ -4320,7 +4315,7 @@ function includesProductImageFieldError(err) {
   );
 }
 
-function getPickListOrderQuery({ includeBundleGroup, includePurchasingEntity = false, includeProductImages = false }) {
+function getPickListOrderQuery({ includeBundleGroup, includeBundleVariantSku = true, includePurchasingEntity = false, includeProductImages = false }) {
   return `
       query getOrderForPickList($query: String!) {
         orders(first: ${ORDER_LOOKUP_CANDIDATE_LIMIT}, query: $query) {
@@ -4401,6 +4396,7 @@ function getPickListOrderQuery({ includeBundleGroup, includePurchasingEntity = f
                       id
                       title
                       quantity
+                      ${includeBundleVariantSku ? 'variantSku' : ''}
                     }` : ''}
                   }
                 }
@@ -4418,17 +4414,16 @@ async function fetchPickListOrderResponse({
   includePurchasingEntity = false,
   includeProductImages = false,
 } = {}) {
-  let includeBundleGroup = true;
+  let bundleOptions = { includeBundleGroup: true, includeBundleVariantSku: true };
   let usePurchasingEntity = Boolean(includePurchasingEntity);
   let useProductImages = Boolean(includeProductImages);
-  let bundleMetadataSupported = true;
   let purchasingEntitySupported = usePurchasingEntity;
   let productImagesSupported = useProductImages;
 
   while (true) {
     try {
       const response = await client.graphql(getPickListOrderQuery({
-        includeBundleGroup,
+        ...bundleOptions,
         includePurchasingEntity: usePurchasingEntity,
         includeProductImages: useProductImages,
       }), {
@@ -4437,20 +4432,20 @@ async function fetchPickListOrderResponse({
 
       return {
         response,
-        bundleMetadataSupported,
+        bundleMetadataSupported: bundleOptions.includeBundleGroup,
         purchasingEntitySupported,
         productImagesSupported,
       };
     } catch (err) {
-      if (useProductImages && includesProductImageFieldError(err)) {
-        useProductImages = false;
-        productImagesSupported = false;
+      const fallback = bundleFieldFallback(bundleOptions, err);
+      if (fallback) {
+        bundleOptions = fallback;
         continue;
       }
 
-      if (includeBundleGroup && includesMissingBundleFieldError(err)) {
-        includeBundleGroup = false;
-        bundleMetadataSupported = false;
+      if (useProductImages && includesProductImageFieldError(err)) {
+        useProductImages = false;
+        productImagesSupported = false;
         continue;
       }
 
@@ -7612,23 +7607,7 @@ router.post('/api/wholesale-progress', async (req, res) => {
           query: `${normalizedBarcode} status:any`,
         };
 
-        let bundleMetadataSupported = true;
-        let orderResponse;
-
-        try {
-          orderResponse = await client.graphql(getPickListOrderQuery({ includeBundleGroup: true }), {
-            variables: queryVariables,
-          });
-        } catch (err) {
-          if (!includesMissingBundleFieldError(err)) {
-            throw err;
-          }
-
-          bundleMetadataSupported = false;
-          orderResponse = await client.graphql(getPickListOrderQuery({ includeBundleGroup: false }), {
-            variables: queryVariables,
-          });
-        }
+        const { response: orderResponse } = await fetchPickListOrderResponse({ client, variables: queryVariables });
 
         const orderEdge = selectExactOrderEdge(orderResponse.data?.orders?.edges, normalizedBarcode);
         const order = orderEdge?.node || null;

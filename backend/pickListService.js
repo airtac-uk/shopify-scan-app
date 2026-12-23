@@ -50,6 +50,23 @@ function normalizeBundleGroupId(value) {
   return String(value || '').trim();
 }
 
+const NOTE_QUANTITY_PATTERNS = [
+  /\b(\d{1,3})\s*(?:PCS?|PIECES?)\b/gi,
+  /\b(?:QTY|QUANTITY)\s*[:=\-]?\s*(\d{1,3})\b/gi,
+  /(?<![A-Z0-9])X\s*(\d{1,3})(?![A-Z0-9])/gi,
+  /(?<![A-Z0-9])(\d{1,3})\s*X(?![A-Z0-9])/gi,
+];
+
+function getNoteQuantityMultiplier(note) {
+  let multiplier = 1;
+  for (const pattern of NOTE_QUANTITY_PATTERNS) {
+    for (const match of String(note || '').matchAll(pattern)) {
+      multiplier = Math.max(multiplier, Number(match[1]));
+    }
+  }
+  return multiplier;
+}
+
 function parsePositiveInteger(value) {
   const normalized = String(value || '').trim();
   if (!normalized) return 0;
@@ -484,20 +501,51 @@ function getSheetComponentItems(row) {
     : (row?.components || []).map((sku) => ({ sku, quantityMultiplier: 1, note: '' }));
 }
 
-function expandSkuRecursively({ skuMap, sku, quantity, outCounts, stackSet, includeHidden = false, note = null, excludeSku = '' }) {
+function addPickCount(counts, sku, quantity, note) {
+  const key = JSON.stringify([sku, note]);
+  const existing = counts.get(key);
+  counts.set(key, { sku, note, quantity: (existing?.quantity || 0) + quantity });
+}
+
+function addPieceCoverage(covered, sku, quantity, note) {
+  const pieces = quantity * getNoteQuantityMultiplier(note);
+  covered.set(sku, (covered.get(sku) || 0) + pieces);
+}
+
+// Each piece can satisfy one requirement. Keep row-specific instructions and
+// multipliers where possible, but don't multiply a partially covered set again.
+function addUncoveredPickCount(counts, covered, sku, quantity, note) {
+  const available = covered?.get(sku) || 0;
+  if (!available) {
+    addPickCount(counts, sku, quantity, note);
+    return quantity;
+  }
+
+  const multiplier = getNoteQuantityMultiplier(note);
+  const required = quantity * multiplier;
+  const credit = Math.min(available, required);
+  covered.set(sku, available - credit);
+  const remaining = required - credit;
+  if (!remaining) return 0;
+  if (remaining % multiplier === 0) {
+    addPickCount(counts, sku, remaining / multiplier, note);
+  } else {
+    const instructions = NOTE_QUANTITY_PATTERNS.reduce((text, pattern) => text.replace(pattern, ''), note).trim();
+    addPickCount(counts, sku, remaining, instructions);
+  }
+  // A cell's PCS note affects only that row, not its own descendants.
+  return Math.max(0, quantity - credit);
+}
+
+function expandSkuRecursively({ skuMap, sku, quantity, outCounts, stackSet, note = null, excludeSku = '', directChildren }) {
   if (!sku || quantity <= 0 || sku === excludeSku) return;
 
   const row = skuMap.get(sku);
-  if (includeHidden || !row?.hideOwnPickRow) {
-    const rowNote = note === null ? (row?.note || '') : note;
-    const key = JSON.stringify([sku, rowNote]);
-    const existing = outCounts.get(key);
-    outCounts.set(key, { sku, note: rowNote, quantity: (existing?.quantity || 0) + quantity });
-  }
-
-  if (stackSet.has(sku)) {
-    return;
-  }
+  const rowNote = note === null ? (row?.note || '') : note;
+  // An ordered bundle child can also appear on a sibling's PL row. Its
+  // ordered line already supplies that part and expands its own descendants.
+  const expandQuantity = addUncoveredPickCount(outCounts, stackSet.size ? directChildren : null, sku, quantity, rowNote);
+  if (!expandQuantity || stackSet.has(sku)) return;
 
   if (!row || !Array.isArray(row.components) || row.components.length === 0) {
     return;
@@ -509,11 +557,11 @@ function expandSkuRecursively({ skuMap, sku, quantity, outCounts, stackSet, incl
     expandSkuRecursively({
       skuMap,
       sku: component.sku,
-      quantity: quantity * Math.max(1, Number(component.quantityMultiplier) || 1),
+      quantity: expandQuantity * Math.max(1, Number(component.quantityMultiplier) || 1),
       outCounts,
       stackSet,
-      includeHidden,
       excludeSku,
+      directChildren,
       // An absent note here means no parent-row note, not a fallback to the
       // component's own sheet row or another occurrence elsewhere in the sheet.
       note: component.note || '',
@@ -604,10 +652,35 @@ function resolveLineItemSku({ skuMap, item }) {
   return { sku: fallbackSku, fallbackUsed: Boolean(fallbackSku) };
 }
 
-function buildPickListForOrder({ skuMap, lineItems }) {
-  const lineSummaries = [];
-  const totalCounts = new Map();
-  const groupMeta = new Map();
+// Compare physical pieces within one Shopify group. Notes still belong to
+// their own sheet cells, so a child with "2pcs" can cover two plain rows.
+function getBundleExtras({ skuMap, sku, quantity, children }) {
+  const covered = new Map();
+  for (const counts of children) {
+    for (const row of counts.values()) {
+      addPieceCoverage(covered, row.sku, row.quantity, row.note);
+    }
+  }
+
+  // Start at the parent's PL cells. The wrapper is never a pick. Apply the
+  // same sibling rule here so a parent listing A and B cannot re-add B via A.
+  const components = getSheetComponentItems(skuMap.get(sku)).map(part => ({
+    sku: part.sku, note: part.note || '', quantity: quantity * Math.max(1, Number(part.quantityMultiplier) || 1),
+  }));
+  const directChildren = new Map();
+  for (const part of components) addPieceCoverage(directChildren, part.sku, part.quantity, part.note);
+  const parent = new Map();
+  for (const part of components) {
+    expandSkuRecursively({ skuMap, ...part, outCounts: parent, stackSet: new Set(), directChildren, excludeSku: sku });
+  }
+  const extras = new Map();
+  for (const row of parent.values()) {
+    addUncoveredPickCount(extras, covered, row.sku, row.quantity, row.note);
+  }
+  return extras;
+}
+
+function expandOrderPickLines({ skuMap, lineItems }) {
   const pickingItems = lineItems.flatMap((item, index) => {
     const selectedGrip = resolveHypGrip({ item, skuMap });
     const receiver = { ...item, selectedGrip };
@@ -619,6 +692,7 @@ function buildPickListForOrder({ skuMap, lineItems }) {
       variantTitle: '',
       quantity: item.quantity,
       selectedGrip: null,
+      sourceBundleGroup: item.bundleGroup,
       hypGripSource: {
         orderLineId: String(item.id || '').trim(),
         sku: item.sku || item.title || '',
@@ -627,40 +701,68 @@ function buildPickListForOrder({ skuMap, lineItems }) {
     }];
   });
 
-  for (let lineIndex = 0; lineIndex < pickingItems.length; lineIndex += 1) {
-    const item = pickingItems[lineIndex];
-    const resolvedSku = resolveLineItemSku({ skuMap, item });
-    const sku = resolvedSku.sku;
+  const lines = [];
+  const bundles = new Map();
+  for (const item of pickingItems) {
+    const { sku, fallbackUsed } = resolveLineItemSku({ skuMap, item });
     const quantity = Number(item.quantity) || 0;
     if (!sku || quantity <= 0) continue;
 
+    const counts = new Map();
+    const group = item.bundleGroup || item.sourceBundleGroup;
+    const id = normalizeBundleGroupId(group?.id);
+    if (id && !bundles.has(id)) bundles.set(id, { group, children: [], directChildren: new Map() });
+    const bundle = bundles.get(id);
+    if (bundle) {
+      if (!normalizeSku(bundle.group.variantSku) && normalizeSku(group.variantSku)) bundle.group = group;
+      bundle.children.push(counts);
+      addPieceCoverage(bundle.directChildren, sku, quantity, skuMap.get(sku)?.note);
+    }
+    lines.push({ item, sku, fallbackUsed, quantity, counts, bundle });
+  }
+
+  // Always expand the ordered children, including bundles without a SKU.
+  for (const { item, sku, quantity, counts, bundle } of lines) {
+    expandSkuRecursively({
+      skuMap,
+      sku,
+      quantity,
+      outCounts: counts,
+      stackSet: new Set(),
+      excludeSku: item.selectedGrip?.sku || '',
+      directChildren: bundle?.directChildren,
+    });
+  }
+
+  for (const [id, { group, children }] of bundles) {
+    const sku = normalizeSku(group.variantSku);
+    const quantity = parsePositiveInteger(group.quantity);
+    if (!sku || !skuMap.has(sku) || !quantity) continue;
+    const counts = getBundleExtras({ skuMap, sku, quantity, children });
+    if (!counts.size) continue;
+    lines.push({
+      item: { id: `BUNDLE:${id}`, sku, title: 'Bundle extras', bundleGroup: group, bundleExtras: true },
+      sku, quantity, fallbackUsed: false, counts,
+    });
+  }
+  return lines;
+}
+
+function buildPickListForOrder({ skuMap, lineItems }) {
+  const lineSummaries = [];
+  const totalCounts = new Map();
+  const groupMeta = new Map();
+  const lines = expandOrderPickLines({ skuMap, lineItems });
+
+  for (const [lineIndex, { item, sku, quantity, fallbackUsed, counts }] of lines.entries()) {
     const lineCounts = new Map();
-
-    expandSkuRecursively({
-      skuMap,
-      sku,
-      quantity,
-      outCounts: lineCounts,
-      stackSet: new Set(),
-      excludeSku: item.selectedGrip?.sku || '',
-    });
-
-    const builderCounts = new Map();
-    expandSkuRecursively({
-      skuMap,
-      sku,
-      quantity,
-      outCounts: builderCounts,
-      stackSet: new Set(),
-      includeHidden: true,
-      excludeSku: item.selectedGrip?.sku || '',
-    });
-    for (const [key, entry] of lineCounts.entries()) {
-      const existing = totalCounts.get(key);
-      totalCounts.set(key, { ...entry, quantity: (existing?.quantity || 0) + entry.quantity });
+    for (const [key, entry] of counts) {
+      if (skuMap.get(entry.sku)?.hideOwnPickRow) continue;
+      lineCounts.set(key, entry);
+      addPickCount(totalCounts, entry.sku, entry.quantity, entry.note);
     }
     const grouped = mapCountsToDisplayRows({ skuMap, counts: lineCounts });
-    const builderGrouped = mapCountsToDisplayRows({ skuMap, counts: builderCounts });
+    const builderGrouped = mapCountsToDisplayRows({ skuMap, counts });
     const builderItems = [
       ...builderGrouped.mustPick,
       ...builderGrouped.deskItems,
@@ -672,9 +774,10 @@ function buildPickListForOrder({ skuMap, lineItems }) {
       title: String(skuMap.get(row.sku)?.title || '').trim(),
       hiddenByShowPick: Boolean(skuMap.get(row.sku)?.hideOwnPickRow),
     }));
+    if (item.bundleExtras && !lineCounts.size && !builderItems.length) continue;
     const lineMeta = classifyComponent(skuMap, sku);
     const sheetRow = skuMap.get(sku);
-    const ownPickRow = {
+    const ownPickRow = item.bundleExtras ? null : {
       sku,
       quantity,
       location: lineMeta.location,
@@ -700,18 +803,19 @@ function buildPickListForOrder({ skuMap, lineItems }) {
     lineSummaries.push({
       orderLineId: String(item.id || '').trim(),
       variantId: String(item.variantId || '').trim(),
-      isHypArReceiver: !item.hypGripSource && isHypArLineItem(item),
+      isHypArReceiver: !item.bundleExtras && !item.hypGripSource && isHypArLineItem(item),
       selectedGrip: item.selectedGrip,
       hypGripSource: item.hypGripSource || null,
       title: item.title,
       variantTitle: item.variantTitle,
       sku,
       originalSku: normalizeSku(item.sku),
-      skuFallbackUsed: resolvedSku.fallbackUsed,
+      skuFallbackUsed: fallbackUsed,
       quantity,
       lineType: lineMeta.type || 'UNKNOWN',
       ownPickRow,
       builderItems,
+      bundleExtras: item.bundleExtras,
       bundleGroupId,
       bundleGroupTitle,
       bundleGroupQuantity,
@@ -723,6 +827,7 @@ function buildPickListForOrder({ skuMap, lineItems }) {
       reviewItems: grouped.reviewItems,
     });
 
+    if (item.bundleExtras) continue;
     if (!groupMeta.has(sortGroupKey)) {
       groupMeta.set(sortGroupKey, {
         typeRank: lineTypeRank,
@@ -752,6 +857,8 @@ function buildPickListForOrder({ skuMap, lineItems }) {
     const groupIndexDiff = aGroup.sourceIndex - bGroup.sourceIndex;
     if (groupIndexDiff !== 0) return groupIndexDiff;
 
+    if (a.bundleExtras !== b.bundleExtras) return a.bundleExtras ? 1 : -1;
+
     const inGroupTypeDiff = a.lineTypeRank - b.lineTypeRank;
     if (inGroupTypeDiff !== 0) return inGroupTypeDiff;
 
@@ -777,6 +884,7 @@ function buildPickListForOrder({ skuMap, lineItems }) {
     lineType: line.lineType,
     ownPickRow: line.ownPickRow,
     builderItems: line.builderItems,
+    ...(line.bundleExtras ? { bundleExtras: true } : {}),
     bundleGroupId: line.bundleGroupId,
     bundleGroupTitle: line.bundleGroupTitle,
     bundleGroupQuantity: line.bundleGroupQuantity,
@@ -926,5 +1034,6 @@ module.exports = {
   buildPartExplorerCatalogFromSheet,
   normalizeSku,
   normalizePickType,
+  getNoteQuantityMultiplier,
   getWaitingPartsTypeGroup,
 };

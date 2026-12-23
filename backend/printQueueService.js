@@ -1,4 +1,4 @@
-const { normalizeSku, normalizePickType } = require('./pickListService');
+const { normalizeSku, normalizePickType, getNoteQuantityMultiplier } = require('./pickListService');
 
 const SLS_PRINT_QUEUE_STAGES = [
   { key: 'needs_printed', label: 'Needs Printed' },
@@ -91,32 +91,6 @@ function parsePositiveInteger(value, fallback = 1) {
 
   const integer = Math.floor(parsed);
   return integer > 0 ? integer : fallback;
-}
-
-function getNoteQuantityMultiplier(noteText) {
-  const note = String(noteText || '').trim().toUpperCase();
-  if (!note) return 1;
-
-  const quantities = [];
-  const patterns = [
-    /\b(\d{1,3})\s*(?:PCS?|PIECES?)\b/g,
-    /\b(?:QTY|QUANTITY)\s*[:=\-]?\s*(\d{1,3})\b/g,
-    /(?:^|[^A-Z0-9])X\s*(\d{1,3})(?=$|[^A-Z0-9])/g,
-    /(?:^|[^A-Z0-9])(\d{1,3})\s*X(?=$|[^A-Z0-9])/g,
-  ];
-
-  patterns.forEach((pattern) => {
-    let match = pattern.exec(note);
-    while (match) {
-      const quantity = Number(match[1]);
-      if (Number.isFinite(quantity) && quantity > 1) {
-        quantities.push(quantity);
-      }
-      match = pattern.exec(note);
-    }
-  });
-
-  return quantities.length ? Math.max(...quantities) : 1;
 }
 
 function normalizePrintableType(value) {
