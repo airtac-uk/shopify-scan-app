@@ -2,6 +2,8 @@
 
 const { createHash } = require('node:crypto');
 const { indexFuseBuilds, matchFuseRun, getFuseAllocations } = require('./fuseBuildMatching');
+const { expandQueueItemToBuildParts } = require('./preformBuildService');
+const { getReleasedQueueItemIds } = require('./preformProjects');
 
 const terminal = new Set(['FINISHED', 'ABORTED', 'ERROR']);
 const underway = new Set(['PRINTING', 'POSTCOAT', 'PAUSED', 'PAUSING']);
@@ -12,6 +14,56 @@ function layoutKey(build) {
   return createHash('sha256').update(JSON.stringify([
     build.projectId, build.buildId, build.checkedAt, build.layerCount, build.jobs,
   ])).digest('hex');
+}
+
+// Parent quantities aren't physical copy counts. Reuse the saved PreForm
+// selections, including optional components, custom files and overstock.
+function finishedCards({ projects, builds, byCard }, attempts) {
+  const candidates = new Map();
+  for (const { id, manifest } of projects) {
+    // Apply the same missing-file and skipped-upload checks as a full release.
+    const covered = manifest.missingFiles?.length || manifest.skippedCustomItems?.length
+      ? new Set(getReleasedQueueItemIds({ ...manifest,
+        preformBuilds: (manifest.preformBuilds || []).map(b => ({ ...b, releasedAt: true })) })) : null;
+    const stock = (manifest.overstockQueueItems || []).map(item => ({ ...item, sourceType: 'catalog' }));
+    for (const item of [...(manifest.sourceQueueItems || []), ...stock]) {
+      const card = byCard.get(Number(item.id));
+      if (card?.projectId !== id || !(manifest.approvedAt || card.released)
+        || card.quantity !== Number(item.quantity) || (covered && !covered.has(card.id))) continue;
+      const remaining = new Map();
+      try {
+        for (const part of expandQueueItemToBuildParts(item)) {
+          remaining.set(part.sku, (remaining.get(part.sku) || 0) + part.quantity);
+        }
+      } catch (err) {
+        if (err.code === 'PREFORM_COMPONENT_QUANTITY_INVALID') continue;
+        throw err;
+      }
+      if (remaining.size) candidates.set(card.id, { card, remaining, runs: [] });
+    }
+  }
+
+  for (const build of builds) {
+    const run = attempts.get(build.key);
+    const printed = new Map(run?.confirmed && run.status === 'FINISHED'
+      ? JSON.parse(run.allocationsJson).map(a => [a.queueItemId, a.fullyPrinted]) : []);
+    for (const id of build.ambiguousQueueItemIds) {
+      if (byCard.get(id)?.projectId === build.projectId) candidates.delete(id);
+    }
+    for (const { queueItemId, quantity } of build.movable) {
+      const candidate = candidates.get(queueItemId);
+      if (!candidate) continue;
+      if (printed.get(queueItemId) !== quantity) candidates.delete(queueItemId);
+      else candidate.runs.push(run);
+    }
+    for (const job of build.jobs) {
+      const candidate = candidates.get(Number(job.queueItemIds?.[0]));
+      if (candidate?.card.projectId !== build.projectId) continue;
+      const sku = String(job.sku || '').trim().toUpperCase();
+      candidate.remaining.set(sku, (candidate.remaining.get(sku) || 0) - 1);
+    }
+  }
+  return [...candidates.values()].filter(c => c.runs.length && [...c.remaining.values()].every(n => n === 0));
 }
 
 function createFuseTrackingStore(db) {
@@ -27,15 +79,20 @@ function createFuseTrackingStore(db) {
       PRIMARY KEY (shop, guid)
     );
     CREATE INDEX IF NOT EXISTS idx_fuse_runs_layout ON fuse_print_runs(shop, layoutKey, startedAt DESC);
+    CREATE TABLE IF NOT EXISTS fuse_finished_cards (
+      shop TEXT NOT NULL, queueItemId INTEGER NOT NULL, runGuids TEXT NOT NULL, handledAt TEXT NOT NULL,
+      previousStage TEXT NOT NULL, moved INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (shop, queueItemId, runGuids)
+    );
   `);
 
   function loadBuilds(shop) {
-    const cards = db.prepare(`SELECT q.id, q.stageKey, i.projectId
+    const cards = db.prepare(`SELECT q.id, q.stageKey, q.quantity, i.projectId
       FROM print_queue_items q LEFT JOIN preform_project_items i ON i.shop = q.shop AND i.queueItemId = q.id
       WHERE q.shop = ? AND q.queueKey = 'sls' AND q.removedAt IS NULL AND q.putAwayAt IS NULL
         AND (i.projectId IS NOT NULL OR q.stageKey != 'needs_printed')`).all(shop);
-    if (!cards.length) return [];
     const byCard = new Map(cards.map(card => [card.id, card]));
+    if (!cards.length) return { builds: [], projects: [], byCard };
     // Legacy individual scene releases removed reservations. Only use such an
     // association if the card is still in production and has no newer owner.
     const projects = db.prepare(`SELECT id, revision, createdAt, updatedAt, manifestJson
@@ -56,13 +113,14 @@ function createFuseTrackingStore(db) {
       }
     }
     const approved = new Set(projects.filter(p => p.manifest.approvedAt).map(p => p.id));
-    return indexFuseBuilds(projects).map(build => {
+    const builds = indexFuseBuilds(projects).map(build => {
       const ambiguous = new Set(build.ambiguousQueueItemIds);
       const allocations = getFuseAllocations(build).filter(a =>
         byCard.get(a.queueItemId)?.projectId === build.projectId && !ambiguous.has(a.queueItemId));
       return { ...build, key: layoutKey(build), allocations,
         movable: allocations.filter(a => approved.has(build.projectId) || byCard.get(a.queueItemId).released) };
     });
+    return { builds, projects, byCard };
   }
 
   // A reprint replaces an earlier attempt. Never add copy counts from two runs
@@ -88,12 +146,14 @@ function createFuseTrackingStore(db) {
   }
 
   const saveFuseFleet = db.transaction(({ shop, printers, runs, syncedAt }) => {
-    const builds = loadBuilds(shop);
+    const plan = loadBuilds(shop);
+    const { builds } = plan;
     const insert = db.prepare(`INSERT INTO fuse_print_runs
       (shop, guid, layoutKey, printer, startedAt, status, layer, layerCount, allocationsJson)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(shop, guid) DO UPDATE SET status = excluded.status, layer = excluded.layer,
-        layerCount = excluded.layerCount, allocationsJson = excluded.allocationsJson
+      layerCount = excluded.layerCount, allocationsJson = excluded.allocationsJson,
+      startedAt = CASE WHEN ? THEN excluded.startedAt ELSE startedAt END
       WHERE layoutKey = excluded.layoutKey AND printer = excluded.printer
         AND (status NOT IN ('FINISHED','ABORTED','ERROR')
           OR (status = excluded.status AND ? AND allocationsJson != excluded.allocationsJson))`);
@@ -105,7 +165,7 @@ function createFuseTrackingStore(db) {
       // those details without reviving the job on a delayed active response.
       const saved = insert.run(shop, run.guid, build.key, run.printer,
         run.startedAt || run.createdAt || run.finishedAt || syncedAt, run.status, run.layer,
-        run.layerCount, JSON.stringify(getFuseAllocations(build, run)), run.parts?.length ? 1 : 0);
+        run.layerCount, JSON.stringify(getFuseAllocations(build, run)), run.startedAt ? 1 : 0, run.parts?.length ? 1 : 0);
       if (saved.changes) matched.set(run.guid, build);
     }
     const snapshot = printers.map(({ activeRunGuid, ...printer }) => {
@@ -130,11 +190,30 @@ function createFuseTrackingStore(db) {
       // Apply the automatic transition only once so an operator's later move wins.
       db.prepare('UPDATE fuse_print_runs SET promoted = 1 WHERE shop = ? AND guid = ?').run(shop, run.guid);
     }
-    return { active: snapshot.filter(p => p.run).length, matched: snapshot.filter(p => p.run?.buildId).length };
+    // One move per card and set of runs. This also catches jobs that finished
+    // between polls, without replaying history after an operator moves a card.
+    const record = db.prepare(`INSERT INTO fuse_finished_cards
+      (shop, queueItemId, runGuids, handledAt, previousStage) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(shop, queueItemId, runGuids) DO NOTHING`);
+    const advance = db.prepare(`UPDATE print_queue_items SET stageKey = 'pre_dye', updatedAt = ?
+      WHERE shop = ? AND id = ? AND queueKey = 'sls' AND stageKey IN ('needs_printed','in_build','printing')
+        AND removedAt IS NULL AND completedAt IS NULL AND putAwayAt IS NULL`);
+    let preDye = 0;
+    for (const { card, runs: finished } of finishedCards(plan, attempts)) {
+      const runGuids = JSON.stringify(finished.map(r => r.guid).sort());
+      const audit = record.run(shop, card.id, runGuids, syncedAt, card.stageKey);
+      if (!audit.changes) continue;
+      if (card.stageKey !== 'printing' && finished.some(r => r.promoted)) continue;
+      if (advance.run(syncedAt, shop, card.id).changes) {
+        db.prepare('UPDATE fuse_finished_cards SET moved = 1 WHERE rowid = ?').run(audit.lastInsertRowid);
+        preDye++;
+      }
+    }
+    return { active: snapshot.filter(p => p.run).length, matched: snapshot.filter(p => p.run?.buildId).length, preDye };
   });
 
   function getFuseQueue({ shop }) {
-    const builds = loadBuilds(shop);
+    const { builds } = loadBuilds(shop);
     const saved = db.prepare('SELECT syncedAt, printersJson FROM fuse_fleet WHERE shop = ?').get(shop);
     const printers = saved ? JSON.parse(saved.printersJson) : [];
     const attempts = currentAttempts(shop, builds, printers);

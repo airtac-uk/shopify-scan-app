@@ -3122,6 +3122,7 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
 }
 
 module.exports = {
+  expandQueueItemToBuildParts,
   getGoogleServiceAccessToken: (scope) => getDriveAccessToken({ scope }),
   getPrintUploadFolders,
   uploadPrintModelToDrive,

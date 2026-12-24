@@ -70,6 +70,100 @@ test('project titles can say 1 of N on later scenes, but must include all exact 
   assert.equal(match({ parts: run.parts.map(part => ({ ...part, rawMeshHash: 'altered' })) }, [altered]), null);
 });
 
+test('numbered review downloads retain their project identity, without masking stale or competing IDs', () => {
+  const other = indexFuseBuilds([project('sls-build-other')]);
+  for (const suffix of ['-WARNING-REVIEW-ONLY_13', '-review-WARNING-REVIEW-ONLY (1) 2',
+    '-review-WARNING-REVIEW-ONLY 41', '-WARNING-REVIEW-ONLY 39', '-review 9']) {
+    const name = projectId + suffix;
+    assert.equal(match({ name }, [...builds, ...other]), second);
+    assert.equal(match({ name, parts: [] }), null);
+    assert.equal(match({ name, parts: run.parts.slice(1) }), null);
+    assert.equal(match({ name, layerCount: 201 }), null);
+    assert.equal(match({ name, startedAt: '2026-12-21T00:00:00Z' }), null);
+  }
+  for (const suffix of ['-02-WARNING-REVIEW-ONLY', '-review-WARNING-REVIEW-ONLY_old',
+    '-WARNING-REVIEW-ONLY_13x', '-review-WARNING-REVIEW-ONLY sls-build-other']) {
+    assert.equal(match({ name: projectId + suffix }), null);
+  }
+});
+
+test('one frame per named cage is ignored without crediting duplicate, conflicting or missing models', () => {
+  const caged = { ...second, jobs: copies.map((job, i) => ({ ...job, cageName: i < 2 ? 'Left x2' : 'Right x1' })) };
+  const left = { guid: 'frame-a', name: 'Left x2' };
+  const right = { guid: 'frame-b', name: 'cage', displayName: 'Right x1' };
+  const parts = [left, ...run.parts, right];
+  assert.equal(match({ parts }, [caged]), caged);
+  assert.equal(match({ name: caged.buildId, parts }, [caged]), caged);
+  assert.deepEqual(getFuseAllocations(caged, { ...run, parts }), getFuseAllocations(second, run));
+  for (const bad of [[...parts, { name: 'Left x2' }], [...parts, { name: 'Unknown frame' }],
+    [...parts, null], [{ ...left, guid: 'a' }, ...run.parts], [{ ...left, displayName: 'Right x1' }, ...run.parts],
+    [{ ...left, displayName: copies[0].instanceName }, ...run.parts], [left, right, ...run.parts.slice(1)]]) {
+    assert.equal(match({ parts: bad }, [caged]), null);
+  }
+  const collision = { ...second, jobs: copies.map(job => ({ ...job, cageName: copies[0].instanceName })) };
+  assert.equal(match({}, [collision]), null);
+});
+
+const stockJob = n => ({ purpose: 'overstock', sku: 'PIN', instanceName: 'Overstock PIN ' + n + '/3', queueItemIds: [8] });
+const withStock = { ...second, jobs: [...copies, ...[1, 2, 3].map(stockJob)] };
+const edited = {
+  ...run, name: projectId + '-review-WARNING-REVIEW-ONLY (1) 2', status: 'FINISHED', layer: 199,
+  parts: [...run.parts, { name: stockJob(1).instanceName, startLayer: 0, endLayer: 20 }],
+};
+
+test('a finished project export can omit only identified filler and never credits those missing copies', () => {
+  assert.equal(matchFuseRun(edited, [first, withStock]), withStock);
+  assert.deepEqual(getFuseAllocations(withStock, edited).map(c => [c.queueItemId, c.quantity, c.fullyPrinted, c.unknown]),
+    [[4, 2, 2, 0], [7, 1, 1, 0], [8, 3, 1, 2]]);
+  const caged = { ...withStock, jobs: withStock.jobs.map(job => ({ ...job, cageName: 'Mixed x6' })) };
+  const framed = { ...edited, name: projectId, parts: [{ name: 'Mixed x6' }, ...edited.parts] };
+  assert.equal(matchFuseRun(framed, [caged]), caged);
+  assert.deepEqual(getFuseAllocations(caged, framed), getFuseAllocations(withStock, edited));
+  const exact = { ...withStock, buildId: projectId + '-03', jobs: withStock.jobs.slice(0, 4), layerCount: 30 };
+  assert.equal(matchFuseRun(edited, [withStock, exact]), null, 'never break a scene tie using layer count');
+});
+
+test('missing stock is no excuse for a different ID, live or stopped runs, missing jobs or contradictory data', () => {
+  for (const patch of [{ name: 'Renamed without an ID' }, { name: second.buildId }, { name: projectId + '-old' },
+    { status: 'PRINTING' }, { status: 'ABORTED' }, { status: 'ERROR' }, { startedAt: null },
+    { startedAt: '2026-12-21T08:00:00Z' }, { finishedAt: '2026-12-23T12:00:00Z' }, { layerCount: null },
+    { parts: edited.parts.slice(1) }, { parts: [...edited.parts, { name: 'extra pin' }] },
+    { parts: [...edited.parts, { name: copies[0].instanceName }] },
+    { parts: edited.parts.map(part => ({ ...part, guid: 'duplicate' })) }]) {
+    const invalid = { ...edited, ...patch };
+    assert.equal(matchFuseRun(invalid, [withStock]), null);
+    assert.ok(getFuseAllocations(withStock, invalid).every(c => c.unknown === c.quantity));
+  }
+  for (const patch of [{ purpose: 'queued' }, { sku: '' }, { sourceType: 'custom' }, { instanceName: '' },
+    { instanceName: stockJob(3).instanceName }]) {
+    const invalid = { ...withStock, jobs: withStock.jobs.map((job, i) => i === 4 ? { ...job, ...patch } : job) };
+    assert.equal(matchFuseRun(edited, [invalid]), null);
+  }
+  const differentMesh = { ...edited, parts: edited.parts.map(part => ({ ...part, rawMeshHash: 'other' })) };
+  const hashed = { ...withStock, jobs: withStock.jobs.map(job => ({ ...job, rawMeshHash: 'original' })) };
+  assert.equal(matchFuseRun(differentMesh, [hashed]), null);
+});
+
+test('only omitted stock permits a layer-count change and each present copy needs its own valid end layer', () => {
+  const shorter = { ...edited, layerCount: 160, layer: 159, parts: edited.parts.map((part, i) =>
+    i === 0 ? { ...part, endLayer: 159 } : part) };
+  assert.equal(matchFuseRun(shorter, [withStock]), withStock);
+  assert.deepEqual(getFuseAllocations(withStock, shorter).map(c => c.fullyPrinted), [2, 1, 1]);
+  for (const layer of [null, 158, 161]) {
+    const invalid = { ...shorter, layer };
+    assert.equal(matchFuseRun(invalid, [withStock]), null);
+    assert.ok(getFuseAllocations(withStock, invalid).every(c => c.unknown === c.quantity));
+  }
+  for (const endLayer of [null, -1, 18, 160, 900]) {
+    const uncertain = { ...shorter, parts: shorter.parts.map((part, i) => i === 2 ? { ...part, endLayer } : part) };
+    assert.deepEqual(getFuseAllocations(withStock, uncertain).map(c => [c.fullyPrinted, c.unknown]),
+      [[1, 1], [1, 0], [1, 2]]);
+  }
+  const unchanged = { ...shorter, parts: shorter.parts.slice(0, 3) };
+  assert.equal(matchFuseRun(unchanged, [second]), null);
+  assert.equal(matchFuseRun(shorter, [{ ...withStock, checkedAt: '2026-12-24T00:00:00Z' }]), null);
+});
+
 test('without any identifier require unique part names, matching layers and timing; never break a reprint tie using the newest date', () => {
   const name = 'Manually renamed print';
   assert.equal(match({ name }), second);

@@ -37,7 +37,7 @@ function normalizeRun(raw, serial) {
   };
 }
 
-function createFuseDashboardClient({ env = process.env, fetchImpl = fetch, now = Date.now } = {}) {
+function createFuseDashboardClient({ env = process.env, fetchImpl = fetch, now = Date.now, includePreviousPage = false } = {}) {
   const clientId = text(env.FORMLABS_CLIENT_ID);
   const secret = text(env.FORMLABS_CLIENT_SECRET);
   const configured = Boolean(clientId && secret);
@@ -97,7 +97,7 @@ function createFuseDashboardClient({ env = process.env, fetchImpl = fetch, now =
     }
   }
 
-  async function loadFleet() {
+  async function discover() {
     if (!configured) throw error('Connect Formlabs Dashboard to enable Fuse tracking.', 503);
     if (pinned.length > 4 || new Set(pinned.map(serial => serial.toLowerCase())).size !== pinned.length) {
       throw error('Set FORMLABS_FUSE_SERIALS to up to four distinct printer serials.', 503);
@@ -108,9 +108,35 @@ function createFuseDashboardClient({ env = process.env, fetchImpl = fetch, now =
     if (!pinned.length && bySerial.size > 4) throw error('Select your four Fuse printers using FORMLABS_FUSE_SERIALS.', 503);
     if (!pinned.length && !bySerial.size) throw error('No physical Fuse printers found on this Dashboard account.', 503);
     const serials = pinned.length ? pinned : [...bySerial.keys()].sort();
+    return new Map(serials.map(key => [key, bySerial.get(key.toLowerCase())]));
+  }
+
+  async function getHistory(serial, page = 1) {
+    const path = `printers/${encodeURIComponent(serial)}/prints/?per_page=${RECENT_RUNS}`;
+    const history = await get(page === 1 ? path : path + '&page=' + page);
+    if (!Array.isArray(history?.results)) throw error('Formlabs returned an invalid print history.');
+    return history.results.slice(0, RECENT_RUNS).map(raw => normalizeRun(raw, serial)).filter(Boolean);
+  }
+
+  async function loadFleet() {
+    let devices = await discover();
+    const earlier = new Map();
+    if (includePreviousPage) {
+      // Read older runs first so catch-up still ends with fresh live telemetry.
+      // Reject incomplete snapshots instead of applying partial historical data.
+      for (const [key, device] of devices) {
+        if (!device) throw error('A selected Fuse printer is missing during catch-up.');
+        const runs = await getHistory(text(device.serial), 2);
+        earlier.set(key, runs.filter(run => TERMINAL.has(run.status)
+          && (run.startedAt || run.createdAt || run.finishedAt)));
+      }
+      devices = await discover();
+      if (devices.size !== earlier.size || [...devices].some(([key, device]) => !device || !earlier.has(key))) {
+        throw error('The Fuse printer list changed during catch-up.');
+      }
+    }
     const printers = [], runs = [];
-    for (const key of serials) {
-      const device = bySerial.get(key.toLowerCase());
+    for (const [key, device] of devices) {
       if (!device) {
         printers.push({ serial: key, name: key, status: 'MISSING', online: false, missing: true,
           lastSeenAt: null, activeRunGuid: null });
@@ -127,20 +153,19 @@ function createFuseDashboardClient({ env = process.env, fetchImpl = fetch, now =
       // Only the history response includes individual parts' start and end layers.
       // Full Fuse beds can contain hundreds of models. Keep the response
       // small and retain live printer status if one history request times out.
-      let history, historyUnavailable = false;
+      let history = [], historyUnavailable = false;
       try {
-        history = await get(`printers/${encodeURIComponent(serial)}/prints/?per_page=${RECENT_RUNS}`);
+        history = await getHistory(serial);
       } catch (err) {
-        if (err.status !== 504) throw err;
+        if (includePreviousPage || err.status !== 504) throw err;
         historyUnavailable = true;
-        history = { results: [] };
       }
-      if (!Array.isArray(history?.results)) throw error('Formlabs returned an invalid print history.');
       const records = new Map();
-      for (const raw of [device.previous_print_run, ...history.results.slice(0, RECENT_RUNS)]) {
-        const run = normalizeRun(raw, serial);
-        if (run) records.set(run.guid, run);
-      }
+      const previous = normalizeRun(device.previous_print_run, serial);
+      if (previous) records.set(previous.guid, previous);
+      // Detailed history supersedes the printer summary. Prefer page one on overlap.
+      for (const run of earlier.get(key) || []) records.set(run.guid, run);
+      for (const run of history) records.set(run.guid, run);
       const matching = records.get(active?.guid);
       if (active && !TERMINAL.has(matching?.status)) {
         records.set(active.guid, { ...active, name: active.name || matching?.name || '',
@@ -152,6 +177,9 @@ function createFuseDashboardClient({ env = process.env, fetchImpl = fetch, now =
       printers.push({ serial, name: text(device.alias) || serial, status, online, lastSeenAt, missing: false, historyUnavailable,
         activeRunGuid: active && !TERMINAL.has(records.get(active.guid).status) ? active.guid : null });
       runs.push(...records.values());
+    }
+    if (includePreviousPage && new Set(runs.map(run => run.guid)).size !== runs.length) {
+      throw error('A Formlabs run appeared on multiple printers during catch-up.');
     }
     return { printers, runs };
   }

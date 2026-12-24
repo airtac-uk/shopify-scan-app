@@ -35,6 +35,7 @@ function createFuseTracking({ store, env = process.env, now = Date.now, log = co
       lastError = null;
       const found = snapshot.printers.filter(p => !p.missing).length;
       report(`${found} printers found, ${result.active} current runs, ${result.matched} matched to builds.`);
+      if (result.preDye) log(`Fuse tracking — moved ${result.preDye} finished jobs to Pre Dye.`);
     } catch (err) {
       retryAt = now() + (Number(err.retryAfterMs) || POLL_MS);
       lastError = err.publicMessage || 'Unable to refresh Fuse printers. Retrying automatically.';

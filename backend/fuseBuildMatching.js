@@ -39,83 +39,118 @@ function indexFuseBuilds(projects) {
   return builds;
 }
 
-// Dashboard may preserve the PreForm instance name in either field. Require a
-// one-to-one match of the entire scene, never a SKU, filename or list position.
-function partsByInstance(build, parts) {
-  if (parts.length !== build.jobs.length) return null;
-  const names = new Map();
+function runIds(run, builds) {
+  const tokens = text(run.name).split(/[^\w.-]+/).map(token => token.replace(/\.form$/i, ''));
+  return tokens.filter(token => /sls-build-/i.test(token)
+    || builds.some(b => token === b.buildId || token === b.projectId || token.startsWith(b.projectId + '-')));
+}
+
+function isProjectExport(id, projectId) {
+  // Recognize the app's review download names and Dashboard's numbered
+  // duplicates without stripping scene IDs, repack revisions or arbitrary text.
+  return id.startsWith(projectId)
+    && /^(?:-review|-export|-ready)?(?:-WARNING-REVIEW-ONLY(?:_\d+)?)?$/.test(id.slice(projectId.length));
+}
+
+// Dashboard may preserve the PreForm instance name in either field. A cage
+// can have a separate frame record, which is never a copy of a queued model.
+function partsByInstance(build, run) {
+  const jobs = new Map();
+  const cages = new Set();
   for (const job of build.jobs) {
     const name = text(job.instanceName);
-    if (!name) return null;
-    names.set(name, (names.get(name) || 0) + 1);
+    if (!name || jobs.has(name)) return null;
+    jobs.set(name, job);
+    if (text(job.cageName)) cages.add(text(job.cageName));
   }
+  for (const name of cages) if (jobs.has(name)) return null;
   const matched = new Map();
   const guids = new Set();
-  for (const part of parts) {
-    if (part.guid && guids.has(part.guid)) return null;
+  const seen = new Set();
+  for (const part of run.parts) {
+    if (!part || (part.guid && guids.has(part.guid))) return null;
     if (part.guid) guids.add(part.guid);
-    const possible = new Set([text(part.name), text(part.displayName)].filter(name => names.has(name)));
+    const possible = new Set([text(part.name), text(part.displayName)].filter(name => jobs.has(name) || cages.has(name)));
     if (possible.size !== 1) return null;
     const [name] = possible;
-    if (!names.get(name)) return null;
-    names.set(name, names.get(name) - 1);
-    // Duplicate instance names cannot identify which copy reached its last layer.
-    matched.set(name, matched.has(name) ? null : part);
+    if (seen.has(name)) return null;
+    seen.add(name);
+    if (cages.has(name)) continue;
+    const job = jobs.get(name);
+    if (job.rawMeshHash && part.rawMeshHash && job.rawMeshHash !== part.rawMeshHash) return null;
+    matched.set(name, part);
   }
-  for (const job of build.jobs) {
-    const part = matched.get(text(job.instanceName));
-    if (job.rawMeshHash && part?.rawMeshHash && job.rawMeshHash !== part.rawMeshHash) return null;
+  if (!matched.size) return null;
+  if (matched.size !== jobs.size) {
+    // Some finished exports had filler removed in PreForm. Only named
+    // overstock may be absent, and only on an explicitly identified project.
+    const ids = runIds(run, [build]);
+    if (run.status !== 'FINISHED' || !ids.length || !ids.every(id => isProjectExport(id, build.projectId))) return null;
+    for (const [name, job] of jobs) {
+      if (!matched.has(name) && (job.purpose !== 'overstock' || !text(job.sku) || job.sourceType === 'custom')) return null;
+    }
   }
   return matched;
 }
 
-function compatible(run, build) {
-  if (build.layerCount && run.layerCount && build.layerCount !== run.layerCount) return false;
+function hasTiming(run, build) {
+  return Number.isFinite(Date.parse(build.createdAt))
+    && [run.startedAt, run.createdAt].some(value => Number.isFinite(Date.parse(value)));
+}
+
+function compatible(run, build, parts) {
+  const omittedStock = parts?.size && parts.size < build.jobs.length;
+  if (omittedStock && (!hasTiming(run, build) || !positive(build.layerCount) || !positive(run.layerCount))) return false;
+  if (Date.parse(run.finishedAt) < Date.parse(run.startedAt)) return false;
+  if (build.layerCount && run.layerCount && build.layerCount !== run.layerCount) {
+    // Removing filler can change a scene's final layer. Require direct
+    // evidence of finishing that run before checking the individual models.
+    if (!omittedStock || !layer(run.layer) || run.layer < run.layerCount - 1 || run.layer > run.layerCount) return false;
+  }
   // Approval updates the project timestamp without changing the packed layout.
   const earliest = Math.max(Date.parse(build.createdAt) || 0, Date.parse(build.checkedAt) || 0);
   return ![run.createdAt, run.startedAt, run.finishedAt].some(value => Date.parse(value) < earliest);
 }
 
 function corroborated(run, build) {
-  return build.layerCount && build.layerCount === run.layerCount && Date.parse(build.createdAt)
-    && (Date.parse(run.startedAt) || Date.parse(run.createdAt));
+  return build.layerCount && build.layerCount === run.layerCount && hasTiming(run, build);
 }
 
 function matchFuseRun(run, builds) {
-  const tokens = text(run.name).split(/[^\w.-]+/).map(token => token.replace(/\.form$/i, ''));
-  const ids = tokens.filter(token => /sls-build-/i.test(token)
-    || builds.some(b => token === b.buildId || token === b.projectId || token.startsWith(b.projectId + '-')));
+  const ids = runIds(run, builds);
   // A repacked scene has a new, longer ID. An old ID must never resolve via
   // its common project prefix, even when the job names happen to be identical.
-  const candidates = builds.filter(b => ids.every(id => id === b.buildId || id === b.projectId
-    || id === b.projectId + '-review' || id === b.projectId + '-export' || id === b.projectId + '-ready'));
+  const candidates = builds.filter(b => ids.every(id => id === b.buildId || isProjectExport(id, b.projectId)));
   const parts = run.parts || [];
   const scenes = candidates.filter(b => ids.includes(b.buildId));
   if (scenes.length) {
     const [build] = scenes;
     return scenes.length === 1 && compatible(run, build)
-      && (!parts.length || partsByInstance(build, parts)) ? build : null;
+      && (!parts.length || partsByInstance(build, run)) ? build : null;
   }
   // The project title can say "1 of N" even when the operator prints a later
   // scene. Only the actual model instances disambiguate these submissions.
   if (!parts.length) return null;
-  let match = null;
+  let match = null, instances;
   for (const build of candidates) {
-    const mapped = partsByInstance(build, parts);
-    if (!mapped || [...mapped.values()].includes(null)) continue;
+    const mapped = partsByInstance(build, run);
+    if (!mapped) continue;
     if (match) return null;
     match = build;
+    instances = mapped;
   }
   // Reprints often reuse the same model names. A timestamp or layer count
   // must not break a tie between two otherwise identical sets of parts.
-  if (!match || !compatible(run, match)) return null;
+  if (!match || !compatible(run, match, instances)) return null;
   if (!ids.length && !corroborated(run, match)) return null;
   return match;
 }
 
-function coverage(run, part, layerCount) {
+function coverage(run, part, savedLayerCount) {
   if (!run || part === null) return 'unknown';
+  const layerCount = run.layerCount || savedLayerCount;
   const { startLayer, endLayer } = part || {};
+  if (savedLayerCount && layerCount !== savedLayerCount && !layer(endLayer)) return 'unknown';
   if ((layer(startLayer) && layer(endLayer) && startLayer > endLayer)
     || (layerCount && [run.layer, startLayer, endLayer].some(value => value > layerCount))) return 'unknown';
   if (run.status === 'FINISHED') {
@@ -132,10 +167,10 @@ function coverage(run, part, layerCount) {
 
 function getFuseAllocations(build, run = null) {
   const cards = new Map();
-  const parts = run?.parts?.length ? partsByInstance(build, run.parts) : new Map();
+  const parts = run?.parts?.length ? partsByInstance(build, run) : new Map();
   // A scene ID can survive a top-up. Without a parts list, only infer full
   // coverage if the saved layer count and timing also support that layout.
-  const matched = run && parts && compatible(run, build)
+  const matched = run && parts && compatible(run, build, parts)
     && (parts.size || corroborated(run, build)) ? run : null;
   for (const job of build.jobs) {
     if (job.queueItemIds?.length !== 1) continue;
@@ -145,7 +180,9 @@ function getFuseAllocations(build, run = null) {
       cards.set(queueItemId, { queueItemId, quantity: 0, fullyPrinted: 0, partial: 0, notStarted: 0, unknown: 0 });
     }
     const card = cards.get(queueItemId);
-    const state = coverage(matched, parts?.get(text(job.instanceName)), matched?.layerCount || build.layerCount);
+    // An omitted model is unknown, distinct from a whole run lacking part data.
+    const part = parts?.size ? parts.get(text(job.instanceName)) ?? null : undefined;
+    const state = coverage(matched, part, build.layerCount);
     card.quantity++;
     card[state]++;
   }

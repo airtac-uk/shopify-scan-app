@@ -484,8 +484,8 @@ function renderBuildProject() {
   if ($('buildTopUp')) $('buildTopUp').hidden = returned;
   if ($('buildApprovalActions')) $('buildApprovalActions').hidden = returned || !savedProject?.builds?.length;
   if ($('buildApprovalSummary')) $('buildApprovalSummary').textContent = savedProject?.approvedAt
-    ? `Approved ${new Date(savedProject.approvedAt).toLocaleString('en-GB')}. Connected Fuse printers move matched jobs to Printing. Inspect the parts before moving them to Pre Dye.`
-    : 'Approve the builds after reviewing the downloaded FORM. Matched jobs can move to Printing automatically.';
+    ? `Approved ${new Date(savedProject.approvedAt).toLocaleString('en-GB')}. Fuse printers move matched jobs to Printing. Jobs move to Pre Dye when all required copies finish. Inspect the parts before dyeing.`
+    : 'Review the downloaded FORM before approval. Matched jobs can move automatically to Printing and Pre Dye.';
   if (returned) {
     renderSavedProjectChoices();
   }
@@ -1090,7 +1090,7 @@ async function actOnBuild(operation, extra = {}, task = null) {
       renderSavedProjectChoices();
       renderBuildProject();
       const review = getSavedBuildReviewStatus();
-      setBuildStatus(`Builds approved. Queue stages are unchanged. You can move unmatched jobs manually.${review.level !== 'ok' ? ` Saved-file warning: ${review.message}` : ''}`,
+      setBuildStatus(`Builds approved. The next printer sync will check for active and finished jobs. You can move unmatched jobs manually.${review.level !== 'ok' ? ` Saved-file warning: ${review.message}` : ''}`,
         review.level !== 'ok' ? review.level : 'success');
       return;
     }

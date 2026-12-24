@@ -1170,11 +1170,32 @@ function renderFuseAllocations(item) {
 
 function renderCustomProgress(item) {
   const builds = item.fuseTracking?.builds || [];
-  if (builds.length < 2 || fuseTracking?.status !== 'live') return '';
-  const covered = builds.reduce((sum, build) => sum + Number(build.fullyPrinted || 0), 0);
-  const planned = builds.reduce((sum, build) => sum + Number(build.quantity || 0), 0);
-  if (!covered || planned > item.quantity) return '';
-  return `<span class="fuse-custom-progress">${covered} of ${escapeHtml(item.quantity)} through final layer</span>`;
+  if (!builds.length || fuseTracking?.status !== 'live') return '';
+  const seen = new Set();
+  let planned = 0, printing = 0, covered = 0;
+  for (const build of builds) {
+    if (!build.buildId || seen.has(build.buildId)) return '';
+    seen.add(build.buildId);
+    if (!Number.isSafeInteger(build.quantity) || build.quantity < 1) return '';
+    planned += build.quantity;
+    if (planned > item.quantity) return '';
+    if (build.status === 'UNCONFIRMED') continue;
+    if (Number.isSafeInteger(build.fullyPrinted) && build.fullyPrinted > 0 && build.fullyPrinted <= build.quantity) {
+      covered += build.fullyPrinted;
+    }
+
+    // Count copies in a running build independently of which layers it has reached.
+    if (build.status !== 'PRINTING') continue;
+    const printer = fuseTracking.printers?.find(p => p.serial === build.printer);
+    if (printer?.online && !printer.missing && printer.run?.status === 'PRINTING'
+        && printer.run.projectId === build.projectId && printer.run.buildId === build.buildId) {
+      printing += build.quantity;
+    }
+  }
+  const total = escapeHtml(item.quantity);
+  const active = printing ? `<strong class="fuse-printing-count" title="Copies in builds currently printing">${printing} of ${total} printing</strong>` : '';
+  const layers = covered && builds.length > 1 ? `<span class="fuse-custom-progress">${covered} of ${total} through final layer</span>` : '';
+  return active + layers;
 }
 
 function renderFuseTracking() {

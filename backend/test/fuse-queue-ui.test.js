@@ -50,13 +50,14 @@ function queue(data, key = 'sls') {
 }
 
 test('SLS renders each allocation, its layer coverage and any unmatched copies only on queue cards', async () => {
-  const builds = [build, { ...build, buildNumber: '23/12 · 2 of 4', printer: 'SLS-2', status: 'PAUSED',
+  const builds = [build, { ...build, buildId: 'build #2', buildNumber: '23/12 · 2 of 4', printer: 'SLS-2', status: 'PAUSED',
     quantity: 2, layer: 0, fullyPrinted: 0, partial: 0, notStarted: 0, unknown: 2 }];
   const { load, html } = queue({ items: [{ ...custom, fuseTracking: { builds } }], fuseTracking: live });
   await load();
   const page = fs.readFileSync(path.join(__dirname, '../../frontend/public/print_queue.html'), 'utf8');
   assert.doesNotMatch(page, /fuseCustomList|fuseCustomParts|Custom parts/);
   assert.doesNotMatch(html('fusePrinters'), /adapter/);
+  assert.match(html('printQueueBoard'), /3 of 6 printing/);
   assert.match(html('printQueueBoard'), /1 of 6 through final layer/);
   assert.match(html('printQueueBoard'), /project=one%2Ftwo&amp;scene=build%20%231/);
   const stages = Array.from(html('printQueueBoard').matchAll(/data-print-drop-stage="([^"]+)"/g), m => m[1]);
@@ -67,6 +68,50 @@ test('SLS renders each allocation, its layer coverage and any unmatched copies o
   assert.match(html('printQueueBoard'), /Layer 32 \/ 80.*1\/3 through final layer · inspect · 1 partial · 1 not started/);
   assert.match(html('printQueueBoard'), /×2.*2 of 4[\s\S]*Workshop B[\s\S]*Paused.*Layer 0 \/ 80.*2 unknown/);
   assert.match(html('printQueueBoard'), /×1 · No matched build · Printer unassigned/);
+});
+
+test('custom cards count copies on active printers separately from completed builds and refresh into Pre Dye', async () => {
+  const second = { ...build, buildId: 'build #2', printer: 'SLS-2', quantity: 2, fullyPrinted: 0 };
+  const finished = b => ({ ...b, status: 'FINISHED', fullyPrinted: b.quantity, partial: 0, notStarted: 0 });
+  const data = (builds, stageKey = 'printing') => ({
+    items: [{ ...custom, quantity: 5, stageKey, fuseTracking: { builds } }],
+    fuseTracking: { ...live, printers: builds.map(b => ({
+      serial: b.printer, online: true, run: b.status === 'FINISHED' ? null : b,
+    })) },
+  });
+  const { state, load, html } = queue(data([build]));
+  await load();
+  assert.match(html('printQueueBoard'), /3 of 5 printing/);
+  assert.match(html('printQueueBoard'), /×2 · No matched build/);
+  state.data = data([build, second]);
+  await load();
+  assert.match(html('printQueueBoard'), /5 of 5 printing/);
+  state.data = data([build, finished(second)]);
+  await load();
+  assert.match(html('printQueueBoard'), /3 of 5 printing/);
+  assert.match(html('printQueueBoard'), /3 of 5 through final layer/);
+  state.data = data([finished(build), finished(second)], 'pre_dye');
+  await load();
+  assert.doesNotMatch(html('printQueueBoard'), /of 5 printing/);
+  assert.match(html('printQueueBoard'), /data-print-drop-stage="pre_dye"[\s\S]*data-print-item-stage="pre_dye"[\s\S]*5 of 5 through final layer/);
+});
+
+test('custom cards suppress live counts for stale, unconfirmed, inactive or inconsistent allocations', async () => {
+  const { state, load, html } = queue();
+  const offline = { ...live.printers[0], online: false };
+  for (const [fleet, builds] of [
+    [{ ...live, status: 'stale' }, [build]],
+    [{ ...live, printers: [offline] }, [build]],
+    [{ ...live, printers: [] }, [build]],
+    [live, [build, build]],
+    [live, [build, { ...build, buildId: 'build #2', quantity: 4 }]],
+    ...['PAUSED', 'POSTCOAT', 'ABORTED', 'UNCONFIRMED', 'IN_BUILD'].map(status => [live, [{ ...build, status }]]),
+  ]) {
+    state.data = { items: [{ ...custom, fuseTracking: { builds } }], fuseTracking: fleet };
+    await load();
+    assert.match(html('printQueueBoard'), /Left adapter/);
+    assert.doesNotMatch(html('printQueueBoard'), /of 6 printing/);
+  }
 });
 
 test('custom STL cards hide the filename line but keep the original file for preview and download', async () => {

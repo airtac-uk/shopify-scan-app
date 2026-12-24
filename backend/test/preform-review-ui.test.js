@@ -237,8 +237,8 @@ test('one approval records the whole project without exporting, packing or movin
   assert.equal(f.element('buildApprove').dataset.approved, 'true');
   assert.equal(f.element('buildState').textContent, 'Approved');
   assert.match(f.element('buildSceneSelect').innerHTML, /Build 1 · approved.*Build 2 · approved/);
-  assert.match(f.element('buildStatus').textContent, /Builds approved.*stages are unchanged.*unmatched jobs manually/);
-  assert.match(f.element('buildApprovalSummary').textContent, /Approved.*matched jobs to Printing.*Inspect the parts/);
+  assert.match(f.element('buildStatus').textContent, /Builds approved.*next printer sync.*unmatched jobs manually/);
+  assert.match(f.element('buildApprovalSummary').textContent, /Approved.*matched jobs to Printing.*Pre Dye.*all required copies.*Inspect the parts/);
   assert.ok(f.run('savedProject.builds.every(build => !build.releasedAt)'));
   assert.equal(f.element('buildReviewDownload').href, href);
 });

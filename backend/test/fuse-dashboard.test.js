@@ -81,6 +81,56 @@ test('a slow printer history still leaves all live statuses and other printers a
   assert.equal(data.runs[0].layer, 12);
 });
 
+test('catch-up reads dated terminal runs before refreshing live devices and prefers detailed, recent history', async () => {
+  const stamp = '2026-12-23T10:00:00Z';
+  const old = { guid: 'old', status: 'finished', print_started_at: stamp };
+  const overlap = { ...old, guid: 'overlap' };
+  const west = { ...device, serial: 'West' };
+  const active = { guid: 'live', status: 'PRINTING', currently_printing_layer: 42 };
+  const refreshed = [
+    { ...west, previous_print_run: overlap },
+    { ...device, previous_print_run: old, printer_status: { current_print_run: active } },
+  ];
+  const client = fixture([token, [device, west],
+    { results: [
+      { ...old, parts: [{ name: 'old part' }] },
+      { guid: 'stopped', status: 'ABORTED', print_finished_at: stamp },
+      { guid: 'failed', status: 'ERROR', created_at: stamp },
+      { ...old, guid: 'not-terminal', status: 'PRINTING' },
+      { ...old, guid: 'undated', print_started_at: 'invalid' },
+    ] },
+    { results: [{ ...overlap, name: 'older name' }] },
+    refreshed, { results: [{ ...active, parts: [{ name: 'live part' }] }] },
+    { results: [{ ...overlap, name: 'fresh name', parts: [{ name: 'recent part' }] }] },
+  ], { includePreviousPage: true });
+  const { printers, runs } = await client.fetchFleet();
+  assert.deepEqual(client.calls.slice(1).map(c => c.url.slice(host.length)), [
+    'printers/', 'printers/Smith/prints/?per_page=5&page=2', 'printers/West/prints/?per_page=5&page=2',
+    'printers/', 'printers/Smith/prints/?per_page=5', 'printers/West/prints/?per_page=5',
+  ]);
+  assert.ok(client.calls.every(c => c.timeout === 25000));
+  assert.equal(printers[0].activeRunGuid, 'live');
+  assert.deepEqual(runs.map(r => [r.guid, r.parts[0]?.name]), [
+    ['old', 'old part'], ['stopped', undefined], ['failed', undefined], ['live', 'live part'], ['overlap', 'recent part'],
+  ]);
+  assert.equal(runs.at(-1).name, 'fresh name');
+});
+
+test('catch-up rejects incomplete or conflicting snapshots before they can be saved', async () => {
+  const timeout = Object.assign(new Error('timeout'), { type: 'request-timeout' });
+  const west = { ...device, serial: 'West' };
+  const history = { results: [{ guid: 'same', status: 'FINISHED', print_started_at: '2026-12-23T10:00:00Z' }] };
+  for (const [responses, message] of [
+    [[[device], timeout], /timed out/],
+    [[[device], history, [device], timeout], /timed out/],
+    [[[device], { results: null }], /invalid print history/],
+    [[[device], history, [west]], /printer list changed/],
+    [[[device, west], history, empty, [device, west], empty, history], /multiple printers/],
+  ]) {
+    await assert.rejects(fixture([token, ...responses], { includePreviousPage: true }).fetchFleet(), message);
+  }
+});
+
 test('keeps live and previous runs even when history lags, retaining unidentified part slots', async () => {
   const current = { guid: 'live', status: 'PREHEAT' };
   const previous = { guid: 'older', status: 'FINISHED', parts: [null] };

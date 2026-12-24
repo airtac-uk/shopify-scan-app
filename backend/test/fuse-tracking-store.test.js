@@ -74,7 +74,98 @@ test('split custom copies retain per-printer progress and final layer estimates 
   assert.deepEqual(reloaded.items[f.id].builds.map(x => [x.status, x.fullyPrinted, x.partial]), [
     ['ABORTED', 1, 1], ['FINISHED', 1, 0],
   ]);
-  assert.equal(f.stage(), 'printing', 'terminal telemetry cannot move a card past printing');
+  assert.equal(f.stage(), 'printing', 'an aborted split keeps the card out of Pre Dye');
+});
+
+const finished = run => ({ ...run, status: 'FINISHED', layer: run.layerCount - 1 });
+
+test('only the last finished split advances a custom card, once, across polls and restarts', t => {
+  const f = fixture(t);
+  f.approve();
+  const [a, b] = f.runs;
+  f.sync([finished(a), { ...b, layer: 99 }]);
+  assert.equal(f.stage(), 'printing', 'passing every final model layer does not finish a live print');
+  assert.equal(f.sync([finished(b)]).preDye, 1, 'the earlier split is still in the database');
+  assert.equal(f.stage(), 'pre_dye');
+  assert.equal(f.store.getPrintQueueItem({ shop, id: f.id }).completedAt, null);
+  assert.deepEqual(f.db.prepare('SELECT previousStage, moved FROM fuse_finished_cards').all(),
+    [{ previousStage: 'printing', moved: 1 }]);
+  f.move('printing');
+  const restarted = createFuseTrackingStore(f.db);
+  assert.equal(restarted.saveFuseFleet({ shop, syncedAt, runs: [finished(a), finished(b)], printers: [] }).preDye, 0);
+  assert.equal(f.stage(), 'printing', 'sync must not undo a manual correction');
+  const retry = { ...b, guid: 'fresh', startedAt: '2099-01-01T10:00:00Z' };
+  f.sync([retry]);
+  f.sync([finished(retry)]);
+  assert.equal(f.stage(), 'pre_dye', 'a newly finished retry counts independently');
+});
+
+test('backfill includes already stored, approved results and never moves later stages backwards', t => {
+  const f = fixture(t);
+  const completed = f.runs.map(finished);
+  f.sync(completed);
+  assert.equal(f.stage(), 'needs_printed');
+  f.approve();
+  f.move('in_build');
+  const { saveFuseFleet } = createFuseTrackingStore(f.db);
+  assert.equal(saveFuseFleet({ shop, syncedAt, runs: [], printers: [] }).preDye, 1);
+  assert.equal(f.stage(), 'pre_dye');
+  for (const key of ['post_dye', 'complete']) {
+    const g = fixture(t);
+    g.approve();
+    g.move(key);
+    assert.equal(g.sync(completed).preDye, 0);
+    assert.equal(g.stage(), key);
+  }
+});
+
+test('a manual return to In Build is respected when that run finishes', t => {
+  const f = fixture(t);
+  f.approve();
+  f.sync(f.runs);
+  f.move('in_build');
+  f.sync(f.runs.map(finished));
+  assert.equal(f.stage(), 'in_build');
+});
+
+test('failed, partial, contradictory or superseded runs cannot auto-finish a card', t => {
+  for (const patch of [{ status: 'ABORTED' }, { status: 'ERROR' }, { layer: 90 }]) {
+    const f = fixture(t);
+    f.approve();
+    const [a, b] = f.runs.map(finished);
+    f.sync([a, { ...b, ...patch }]);
+    assert.equal(f.stage(), 'needs_printed');
+  }
+  const g = fixture(t);
+  g.approve();
+  g.sync([...g.runs.map(finished), { ...g.runs[0], guid: 'later', status: 'ERROR', startedAt: '2099-01-01T10:00:00Z' }]);
+  assert.equal(g.stage(), 'needs_printed');
+});
+
+test('every selected bundle component must be present, and siblings on a shared build advance separately', t => {
+  const f = fixture(t);
+  const [bundle, incomplete, extra] = f.store.addPrintQueueItems({ shop, items: [
+    { sku: 'SET', quantity: 1, requiresModelFile: false, childItems: [
+      { sku: 'A', quantity: 2 }, { sku: 'B', quantity: 2 }, { sku: 'C', quantity: 1, isRework: true },
+    ] },
+    { sku: 'BOX', quantity: 1, childItems: [{ sku: 'D', quantity: 1 }] },
+    { sourceType: 'custom', title: 'More', customFileName: 'more.stl', quantity: 2 },
+  ] });
+  bundle.childItems[1].preformBuildQuantity = 1;
+  const id = 'sls-build-bundle';
+  const jobs = [['A', bundle], ['A', bundle], ['B', bundle], ['BOX', incomplete], ['BOX', incomplete], ['', extra]]
+    .map(([sku, card], n) => ({ sku, instanceName: 'job ' + n, queueItemIds: [card.id] }));
+  const project = f.store.savePreformProjectRecord({ shop, id, manifest: {
+    buildId: id, preformFormFilePath: '/saved/set.form', sourceQueueItems: [bundle, incomplete, extra],
+    preformBuilds: [{ buildId: id + '-01', jobs, layerCount: 100 }],
+  } });
+  f.approve(project);
+  const run = finished({ ...f.runs[0], name: id + '-01', parts: jobs.map(j => ({ name: j.instanceName })) });
+  assert.equal(f.sync([run]).preDye, 1);
+  const stage = card => f.store.getPrintQueueItem({ shop, id: card.id }).stageKey;
+  assert.equal(stage(bundle), 'pre_dye');
+  assert.equal(stage(incomplete), 'needs_printed', 'two BOX models cannot stand in for a missing D');
+  assert.equal(stage(extra), 'needs_printed', 'one planned copy cannot satisfy two requested copies');
 });
 
 test('history can fill in the missing per-part layers of a stopped print', t => {
