@@ -1097,7 +1097,7 @@ function renderFuseStatus(value) {
   const status = String(value || 'unknown').replace(/_/g, ' ').toLowerCase();
   const stale = ['stale', 'error'].includes(fuseTracking?.status);
   const caution = /abort|fail|error|pause|cancel|offline|missing|unknown|unmatched|unconfirmed/.test(status);
-  const tone = caution || stale ? 'fuse-warning' : status === 'printing' ? 'fuse-printing' : '';
+  const tone = caution || stale ? 'fuse-warning' : '';
   const label = status[0].toUpperCase() + status.slice(1);
   return `<strong class="${tone}">${stale ? 'Last reported · ' : ''}${escapeHtml(label)}</strong>`;
 }
@@ -1109,19 +1109,6 @@ function renderFuseBuild(build) {
   return build.projectId
     ? `<a href="/print_build.html?project=${encodeURIComponent(build.projectId)}${scene}">${label}</a>`
     : `<strong>${label}</strong>`;
-}
-
-function renderFusePrinter(printer) {
-  const { serial, name, run, online, missing, status, lastSeenAt } = printer;
-  const state = missing ? 'Missing' : online === false ? 'Offline' : run?.status || status;
-  return `<div class="fuse-printer">
-    <div><strong>${escapeHtml(name || serial)}</strong> ${renderFuseStatus(state)}</div>
-    ${name && name !== serial ? `<span class="fuse-hint">${escapeHtml(serial)}</span>` : ''}
-    ${online === null && !missing ? '<span class="fuse-warning">Connection unknown</span>' : ''}
-    ${lastSeenAt && (missing || !online) ? `<span class="fuse-hint">Last seen ${formatTimestamp(lastSeenAt)}</span>` : ''}
-    ${run ? `<div>${renderFuseBuild(run)}</div>
-      ${!run.buildNumber && run.name ? `<span class="fuse-hint">${escapeHtml(run.name)}</span>` : ''}` : ''}
-  </div>`;
 }
 
 function renderFuseAllocations(item) {
@@ -1155,22 +1142,15 @@ function renderFuseAllocations(item) {
   return `<div class="fuse-allocations">${rows.join('')}</div>`;
 }
 
-function renderFuseTracking() {
-  const panel = document.getElementById('fuseTracking');
-  if (!panel) return;
-  panel.hidden = !fuseTracking;
-  if (panel.hidden) return;
-
-  const { status, message, syncedAt, printers = [] } = fuseTracking || {};
-  const labels = { live: 'Live', syncing: 'Syncing', stale: 'Out of date', error: 'Sync failed', unconfigured: 'Not connected' };
-  document.getElementById('fusePrinters').innerHTML = `
-    <header class="fuse-heading">
-      <h2>Fuse printers</h2>
-      <strong class="${status === 'live' ? 'fuse-printing' : 'fuse-warning'}">${labels[status] || 'Status unavailable'}</strong>
-      ${message ? `<span>${escapeHtml(message)}</span>` : ''}
-      ${syncedAt ? `<span class="fuse-hint">Last sync ${formatTimestamp(syncedAt)}</span>` : ''}
-    </header>
-    ${printers.length ? `<div class="fuse-printers">${printers.map(renderFusePrinter).join('')}</div>` : ''}`;
+function renderFuseSyncWarning() {
+  const warning = document.getElementById('fuseSyncWarning');
+  if (!warning) return;
+  const { status, message, syncedAt } = fuseTracking || {};
+  const label = { stale: 'Out of date', error: 'Sync failed', unconfigured: 'Not connected' }[status];
+  warning.hidden = !label;
+  warning.textContent = label
+    ? ['Fuse', label, syncedAt && `Last sync ${formatTimestamp(syncedAt)}`, message].filter(Boolean).join(' · ')
+    : '';
 }
 
 function renderQueueCard(item) {
@@ -1434,7 +1414,7 @@ function renderBoard() {
   const container = document.getElementById('printQueueBoard');
   if (!container) return;
   container.classList.toggle('is-disco-mode', printQueueDiscoEnabled);
-  if (PRINT_QUEUE_KEY === 'sls') renderFuseTracking();
+  if (PRINT_QUEUE_KEY === 'sls') renderFuseSyncWarning();
 
   const grouped = new Map(printQueueStages.map((stage) => [stage.key, []]));
   printQueueItems.forEach((item) => {

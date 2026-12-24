@@ -81,7 +81,7 @@
 /* Reuse the live Complete cards, including expanded components and location
    checks. Switching views never changes a job or its queue stage. */
 .print-queue-layout:has(#queuePutAwayView:checked) :is(
-  .fdm-lookahead, .fdm-printers-summary, .fuse-tracking, .print-queue-entry-grid,
+  .fdm-lookahead, .fdm-printers-summary, .print-queue-entry-grid,
   .print-queue-column:not([data-print-drop-stage="complete"])
 ) { display: none; }
 .print-queue-layout:has(#queuePutAwayView:checked) .print-queue-board {
@@ -110,36 +110,17 @@ html.theme-light [data-print-queue-key="sls"] {
 }
 [data-print-drop-stage="printing"] .print-queue-column__head { background: #2fb7b41c; }
 .print-queue-board .print-queue-card--custom .print-queue-card__head p { color: var(--fuse-amber); font-weight: 700; }
-.fuse-tracking, .fuse-allocations {
+.fuse-allocations {
   font-size: 13px;
   line-height: 1.45;
   overflow-wrap: anywhere;
   color: var(--fuse-text);
   font-variant-numeric: tabular-nums;
 }
-.fuse-tracking { margin: 0 0 12px; }
-.fuse-heading {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 2px 12px;
-  padding: 6px 12px;
-}
-.fuse-heading h2 { margin: 0; font-size: 16px; color: inherit; }
-.fuse-heading .fuse-hint { margin-left: auto; }
 .fuse-warning { color: var(--fuse-amber); }
 .fuse-allocation span.fuse-warning { display: block; }
-.fuse-printing { color: var(--fuse-active); }
 .fuse-hint { display: block; color: var(--fuse-muted); }
-.fuse-tracking a, .fuse-allocations a { color: inherit; font-weight: 700; text-underline-offset: 2px; }
-.fuse-printers { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
-.fuse-printer {
-  padding: 8px 12px;
-  border: 1px solid var(--fuse-line);
-  background: #7394b00d;
-  border-radius: 8px;
-}
-.fuse-printer > div:first-child { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 2px 8px; }
+.fuse-allocations a { color: inherit; font-weight: 700; text-underline-offset: 2px; }
 .fuse-assignment {
   display: flex;
   flex-wrap: wrap;
@@ -150,13 +131,6 @@ html.theme-light [data-print-queue-key="sls"] {
 .fuse-allocation b { color: var(--fuse-active); margin-right: 4px; }
 .print-queue-card .fuse-allocations { border-left: 2px solid var(--fuse-active); padding-left: 8px; }
 .print-queue-card--custom .fuse-allocations { border-color: var(--fuse-amber); }
-@media (max-width: 960px) {
-  .fuse-printers { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-}
-@media (max-width: 600px) {
-  .fuse-heading .fuse-hint { margin-left: 0; }
-  .fuse-printer { padding: 6px 8px; }
-}
 
 /* On-demand model previews */
 .print-preview-button,

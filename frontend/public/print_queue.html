@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Print Queue</title>
   <link rel="stylesheet" href="css/style.css?v=workshop-20261219" />
-  <link rel="stylesheet" href="css/queue-board.css?v=fuse-20261224-5" />
+  <link rel="stylesheet" href="css/queue-board.css?v=fuse-20261224-6" />
   <link rel="stylesheet" href="css/print-put-away.css?v=ipad-put-away-20261219" />
   <script type="importmap">
     {
@@ -50,6 +50,7 @@
         <button id="printQueueRefreshBtn" type="button">Refresh</button>
       </div>
       <p id="printQueueStatus" class="print-queue-status" data-type="info">Ready.</p>
+      <p id="fuseSyncWarning" class="fuse-warning" role="status" hidden></p>
       <div id="printQueueStatusActions" class="print-queue-status-actions" aria-live="polite"></div>
       <p id="printQueueBuildNotice" class="print-queue-muted" role="status" hidden></p>
       <div id="printQueueBuildProgress" class="preform-task-progress" hidden>
@@ -57,10 +58,6 @@
         <progress id="printQueueBuildProgressBar" aria-label="Current build preparation step"></progress>
         <p id="printQueueBuildProgressDetail" class="print-queue-muted"></p>
       </div>
-    </section>
-
-    <section id="fuseTracking" class="fuse-tracking" aria-label="Fuse printers" hidden>
-      <div id="fusePrinters"></div>
     </section>
 
     <section class="print-queue-entry-grid">
@@ -105,7 +102,7 @@
   <script src="js/secondary-locations.js?v=request-clears-overstock-20261214"></script>
   <script src="js/preform-task-progress.js?v=cage-review-20261214-2"></script>
   <script src="js/print-model-preview.js?v=20261223"></script>
-  <script src="js/print-queue.js?v=fuse-20261224-7"></script>
+  <script src="js/print-queue.js?v=fuse-20261224-8"></script>
   <script src="js/print-file-drop.js?v=upload-feedback-20261214"></script>
 </body>
 </html>
