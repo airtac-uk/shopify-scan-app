@@ -5,7 +5,8 @@ const { preformBuildName } = require('./preformBuildNames');
 const text = value => typeof value === 'string' ? value.trim() : '';
 const positive = value => Number.isSafeInteger(value) && value > 0;
 const layer = value => Number.isSafeInteger(value) && value >= 0;
-const withLayerProgress = new Set(['PRINTING', 'PAUSED', 'PAUSING', 'POSTCOAT', 'ABORTED', 'ERROR']);
+const underway = new Set(['PRINTING', 'PAUSED', 'PAUSING', 'POSTCOAT']);
+const withLayerProgress = new Set([...underway, 'ABORTED', 'ERROR']);
 
 function indexFuseBuilds(projects) {
   const builds = [];
@@ -82,10 +83,12 @@ function partsByInstance(build, run) {
   }
   if (!matched.size) return null;
   if (matched.size !== jobs.size) {
-    // Some finished exports had filler removed in PreForm. Only named
-    // overstock may be absent, and only on an explicitly identified project.
+    // Dashboard can omit filler from a project export. Never infer that an
+    // absent copy is printing or finished. Require all non-stock instances.
     const ids = runIds(run, [build]);
-    if (run.status !== 'FINISHED' || !ids.length || !ids.every(id => isProjectExport(id, build.projectId))) return null;
+    if (!ids.length || !ids.every(id => isProjectExport(id, build.projectId))) return null;
+    if (run.status !== 'FINISHED' && (!underway.has(run.status)
+      || !build.jobs.some(job => job.purpose !== 'overstock'))) return null;
     for (const [name, job] of jobs) {
       if (!matched.has(name) && (job.purpose !== 'overstock' || !text(job.sku) || job.sourceType === 'custom')) return null;
     }
@@ -105,7 +108,8 @@ function compatible(run, build, parts) {
   if (build.layerCount && run.layerCount && build.layerCount !== run.layerCount) {
     // Removing filler can change a scene's final layer. Require direct
     // evidence of finishing that run before checking the individual models.
-    if (!omittedStock || !layer(run.layer) || run.layer < run.layerCount - 1 || run.layer > run.layerCount) return false;
+    if (!omittedStock || run.status !== 'FINISHED' || !layer(run.layer)
+      || run.layer < run.layerCount - 1 || run.layer > run.layerCount) return false;
   }
   // Approval updates the project timestamp without changing the packed layout.
   const earliest = Math.max(Date.parse(build.createdAt) || 0, Date.parse(build.checkedAt) || 0);
@@ -182,6 +186,7 @@ function getFuseAllocations(build, run = null) {
     const card = cards.get(queueItemId);
     // An omitted model is unknown, distinct from a whole run lacking part data.
     const part = parts?.size ? parts.get(text(job.instanceName)) ?? null : undefined;
+    if (matched && part === null) card.omitted = (card.omitted || 0) + 1;
     const state = coverage(matched, part, build.layerCount);
     card.quantity++;
     card[state]++;
@@ -189,4 +194,4 @@ function getFuseAllocations(build, run = null) {
   return [...cards.values()];
 }
 
-module.exports = { indexFuseBuilds, matchFuseRun, getFuseAllocations };
+module.exports = { indexFuseBuilds, matchFuseRun, getFuseAllocations, underway };

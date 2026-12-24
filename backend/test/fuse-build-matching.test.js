@@ -123,9 +123,22 @@ test('a finished project export can omit only identified filler and never credit
   assert.equal(matchFuseRun(edited, [withStock, exact]), null, 'never break a scene tie using layer count');
 });
 
-test('missing stock is no excuse for a different ID, live or stopped runs, missing jobs or contradictory data', () => {
+test('active exports with unreported stock need matching layers and all non-stock instances', () => {
+  const active = { ...edited, status: 'PRINTING', layer: 0, name: projectId + '-review (1) 16' };
+  assert.equal(matchFuseRun(active, [first, withStock]), withStock);
+  assert.deepEqual(getFuseAllocations(withStock, active).map(c => [c.quantity, c.omitted, c.unknown]),
+    [[2, undefined, 0], [1, undefined, 0], [3, 2, 2]]);
+  for (const patch of [{ layerCount: 201 }, { name: 'Manual' }, { parts: active.parts.slice(1) },
+    { startedAt: null }, { status: 'QUEUED' }]) {
+    assert.equal(matchFuseRun({ ...active, ...patch }, [withStock]), null);
+  }
+  const onlyStock = { ...withStock, jobs: withStock.jobs.slice(3) };
+  assert.equal(matchFuseRun({ ...active, parts: active.parts.slice(3) }, [onlyStock]), null);
+});
+
+test('missing stock is no excuse for a different ID, stopped runs, missing jobs or contradictory data', () => {
   for (const patch of [{ name: 'Renamed without an ID' }, { name: second.buildId }, { name: projectId + '-old' },
-    { status: 'PRINTING' }, { status: 'ABORTED' }, { status: 'ERROR' }, { startedAt: null },
+    { status: 'ABORTED' }, { status: 'ERROR' }, { startedAt: null },
     { startedAt: '2026-12-21T08:00:00Z' }, { finishedAt: '2026-12-23T12:00:00Z' }, { layerCount: null },
     { parts: edited.parts.slice(1) }, { parts: [...edited.parts, { name: 'extra pin' }] },
     { parts: [...edited.parts, { name: copies[0].instanceName }] },

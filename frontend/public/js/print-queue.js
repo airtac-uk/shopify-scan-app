@@ -1140,9 +1140,12 @@ function renderFuseCoverage(build) {
   if (build.fullyPrinted > 0) counts.push(`${build.fullyPrinted}/${build.quantity} through final layer · inspect`);
   if (build.partial > 0) counts.push(`${build.partial} partial`);
   if (build.notStarted > 0) counts.push(`${build.notStarted} not started`);
-  if (build.unknown > 0) counts.push(`${build.unknown} unknown`);
+  const omitted = build.omitted || 0;
+  if (build.unknown > omitted) counts.push(`${build.unknown - omitted} unknown`);
   const coverage = counts.join(' · ') || 'Awaiting layer data';
-  return `<span class="fuse-hint">${escapeHtml(coverage)}</span>`;
+  const reported = omitted
+    ? `<span class="fuse-warning">${escapeHtml(build.quantity - omitted)} of ${escapeHtml(build.quantity)} reported by Formlabs</span>` : '';
+  return reported + `<span class="fuse-hint">${escapeHtml(coverage)}</span>`;
 }
 
 function renderFuseAllocations(item) {

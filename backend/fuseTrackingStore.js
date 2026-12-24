@@ -1,12 +1,11 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
-const { indexFuseBuilds, matchFuseRun, getFuseAllocations } = require('./fuseBuildMatching');
+const { indexFuseBuilds, matchFuseRun, getFuseAllocations, underway } = require('./fuseBuildMatching');
 const { expandQueueItemToBuildParts } = require('./preformBuildService');
 const { getReleasedQueueItemIds } = require('./preformProjects');
 
 const terminal = new Set(['FINISHED', 'ABORTED', 'ERROR']);
-const underway = new Set(['PRINTING', 'POSTCOAT', 'PAUSED', 'PAUSING']);
 
 // Approval changes the project revision without changing the actual print.
 // Never carry a previous attempt's totals over to a repacked scene.
@@ -186,7 +185,11 @@ function createFuseTrackingStore(db) {
     for (const build of builds) {
       const run = attempts.get(build.key);
       if (!run?.active || !run.confirmed || run.promoted || !underway.has(run.status) || !build.movable.length) continue;
-      for (const card of build.movable) promote.run(syncedAt, shop, card.queueItemId);
+      const present = new Set(JSON.parse(run.allocationsJson)
+        .filter(a => (a.omitted || 0) < a.quantity).map(a => a.queueItemId));
+      for (const card of build.movable) {
+        if (present.has(card.queueItemId)) promote.run(syncedAt, shop, card.queueItemId);
+      }
       // Apply the automatic transition only once so an operator's later move wins.
       db.prepare('UPDATE fuse_print_runs SET promoted = 1 WHERE shop = ? AND guid = ?').run(shop, run.guid);
     }
@@ -224,12 +227,12 @@ function createFuseTrackingStore(db) {
         ? JSON.parse(attempt.allocationsJson).map(a => [a.queueItemId, a]) : []);
       for (const allocation of build.allocations) {
         const id = allocation.queueItemId;
-        const { quantity, fullyPrinted, partial, notStarted, unknown } = counts.get(id) || allocation;
+        const { quantity, fullyPrinted, partial, notStarted, unknown, omitted } = counts.get(id) || allocation;
         items[id] ||= { builds: [] };
         items[id].builds.push({ projectId: build.projectId, buildId: build.buildId, buildNumber: build.buildNumber,
           printer: attempt?.printer || '', status: !attempt ? 'IN_BUILD' : attempt.confirmed ? attempt.status : 'UNCONFIRMED',
           layer: attempt?.confirmed ? attempt.layer : null, layerCount: attempt?.layerCount || build.layerCount,
-          quantity, fullyPrinted, partial, notStarted, unknown });
+          quantity, fullyPrinted, partial, notStarted, unknown, ...(omitted ? { omitted } : {}) });
       }
     }
     return { items, fleet: { printers, syncedAt: saved?.syncedAt || null } };

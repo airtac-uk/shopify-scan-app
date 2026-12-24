@@ -129,7 +129,8 @@ test('build-prep overstock uses a small badge and leaves operator notes intact',
   const stock = { id: 1, sku: 'BASE', sourceType: 'catalog', stageKey: 'in_build', quantity: 3,
     notes: 'Overstock added in build prep: sls-build-2026-12-23T10-58-22-283Z-51adae' };
   const { load, html } = queue({ items: [
-    stock, { ...stock, id: 2, stageKey: 'pre_dye', notes: stock.notes + '\r\nKeep <undyed>' },
+    { ...stock, fuseTracking: { builds: [{ ...build, unknown: 1, omitted: 1, notStarted: 0 }] } },
+    { ...stock, id: 2, stageKey: 'pre_dye', notes: stock.notes + '\r\nKeep <undyed>' },
     { ...stock, id: 3, notes: 'Check overstock before packing' },
   ] });
   await load();
@@ -137,6 +138,8 @@ test('build-prep overstock uses a small badge and leaves operator notes intact',
   assert.equal(board.match(/>Overstock<\/span>/g)?.length, 2);
   assert.equal(board.match(/class="print-queue-card__notes"/g)?.length, 2);
   assert.doesNotMatch(board, /Overstock added in build prep/);
+  assert.match(board, /2 of 3 reported by Formlabs/);
+  assert.doesNotMatch(board, /1 unknown/);
   assert.match(board, /Keep &lt;undyed&gt;/);
   assert.match(board, /Check overstock before packing/);
 });

@@ -179,6 +179,33 @@ test('history can fill in the missing per-part layers of a stopped print', t => 
   assert.equal(f.builds()[0].partial, 1);
 });
 
+test('reported stock can start alongside a custom job but only the complete job reaches Pre Dye', t => {
+  const f = fixture(t);
+  const manifest = f.project.manifest;
+  const scene = manifest.preformBuilds[0];
+  scene.jobs.push(...['A', 'A', 'B'].map((sku, i) => ({
+    purpose: 'overstock', sku, quantity: 1, instanceName: 'Stock ' + i, queueItemIds: [],
+  })));
+  scene.importedCount = scene.jobs.length;
+  const p = f.store.savePreformProjectRecord({ shop, id: projectId, manifest, expectedRevision: f.project.revision });
+  const [a, b] = p.manifest.overstockQueueItems;
+  const stage = item => f.store.getPrintQueueItem({ shop, id: item.id }).stageKey;
+  f.approve(p);
+  const [first, last] = f.runs;
+  const run = { ...first, name: projectId + '-review (1) 16',
+    parts: [...first.parts, { name: 'Stock 1', startLayer: 1, endLayer: 77 }] };
+  f.sync([run, finished(last)]);
+  assert.equal(f.stage(), 'printing');
+  assert.equal(stage(a), 'printing');
+  assert.equal(stage(b), 'needs_printed');
+  assert.equal(f.queue().items[a.id].builds[0].omitted, 1);
+  f.sync([finished(run)]);
+  assert.equal(f.stage(), 'pre_dye');
+  assert.equal(stage(a), 'printing');
+  assert.equal(stage(b), 'needs_printed');
+  assert.equal(f.queue().items[a.id].builds[0].fullyPrinted, 1);
+});
+
 test('an unapproved layout, another shop and an offline printer cannot promote a card', t => {
   const f = fixture(t);
   const [run] = f.runs;
