@@ -1198,6 +1198,7 @@ function renderFuseTracking() {
 function renderQueueCard(item) {
   const isCustom = item.sourceType === 'custom';
   const isPrototype = isCustom && PRINT_QUEUE_KEY === 'sls';
+  const showFileName = isCustom && item.customFileName && !(isPrototype && /\.stl$/i.test(item.customFileName));
   const isRework = !isPrototype && item.isRework;
   const manualCad = isManualCadPrintItem(item);
   const isComplete = item.stageKey === 'complete';
@@ -1388,7 +1389,7 @@ function renderQueueCard(item) {
         <div>
           <h3>${escapeHtml(getItemLabel(item))}</h3>
           ${renderFdmCardVariant(item)}
-          ${isCustom && item.customFileName ? `<p>${escapeHtml(item.customFileName)}</p>` : ''}
+          ${showFileName ? `<p>${escapeHtml(item.customFileName)}</p>` : ''}
         </div>
         <div class="print-queue-card__head-actions">
           ${quantityControl}

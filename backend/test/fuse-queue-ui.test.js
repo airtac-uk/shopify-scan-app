@@ -7,7 +7,7 @@ const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, '../../frontend/public/js/print-queue.js'), 'utf8');
 const custom = {
-  id: 1, sourceType: 'custom', customFileName: 'adapter <left>.stl', quantity: 6, stageKey: 'printing',
+  id: 1, sourceType: 'custom', title: 'Left adapter', customFileName: 'adapter <left>.stl', quantity: 6, stageKey: 'printing',
 };
 const build = {
   projectId: 'one/two', buildId: 'build #1', buildNumber: '23/12 · 1 of 4', quantity: 3, printer: 'SLS-1',
@@ -61,11 +61,23 @@ test('SLS renders each allocation, its layer coverage and any unmatched copies o
   assert.match(html('printQueueBoard'), /project=one%2Ftwo&amp;scene=build%20%231/);
   const stages = Array.from(html('printQueueBoard').matchAll(/data-print-drop-stage="([^"]+)"/g), m => m[1]);
   assert.deepEqual(stages, ['needs_printed', 'in_build', 'printing', 'pre_dye', 'post_dye', 'complete']);
-  assert.match(html('printQueueBoard'), /adapter &lt;left&gt;\.stl/);
+  assert.match(html('printQueueBoard'), /<h3>Left adapter<\/h3>/);
+  assert.doesNotMatch(html('printQueueBoard'), /<p>adapter &lt;left&gt;\.stl<\/p>/);
   assert.match(html('printQueueBoard'), /×3.*\/print_build\.html\?project=one%2Ftwo.*Build 23\/12 · 1 of 4[\s\S]*Workshop A[\s\S]*SLS-1/);
   assert.match(html('printQueueBoard'), /Layer 32 \/ 80.*1\/3 through final layer · inspect · 1 partial · 1 not started/);
   assert.match(html('printQueueBoard'), /×2.*2 of 4[\s\S]*Workshop B[\s\S]*Paused.*Layer 0 \/ 80.*2 unknown/);
   assert.match(html('printQueueBoard'), /×1 · No matched build · Printer unassigned/);
+});
+
+test('custom STL cards hide the filename line but keep the original file for preview and download', async () => {
+  const item = { ...custom, stageKey: 'needs_printed', customFileName: 'adapter <left>.STL',
+    customFileUrl: 'https://drive.google.com/file/d/adapter/view' };
+  const { load, html } = queue({ items: [item] });
+  await load();
+  const board = html('printQueueBoard');
+  assert.doesNotMatch(board, /<p>adapter &lt;left&gt;\.STL<\/p>/);
+  assert.match(board, /aria-label="Preview adapter &lt;left&gt;\.STL in 3D"/);
+  assert.match(board, />Download file<\/a>/);
 });
 
 test('an old rework flag cannot put the PreForm exclusion badge on a prototype', async () => {
@@ -126,6 +138,7 @@ test('FDM keeps On printer and three columns without Fuse tracking', async () =>
   const { load, html } = queue({ items: [item], fuseTracking: live }, 'fdm');
   await load();
   assert.match(html('printQueueBoard'), /On printer/);
+  assert.match(html('printQueueBoard'), /<p>adapter &lt;left&gt;\.stl<\/p>/);
   assert.equal(html('printQueueBoard').match(/data-print-drop-stage/g).length, 3);
   assert.doesNotMatch(html('printQueueBoard'), /SLS-1|fuse-allocation|data-print-drop-stage="printing"/);
   assert.equal(html('fusePrinters'), '');
