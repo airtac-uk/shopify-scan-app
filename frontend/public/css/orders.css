@@ -129,6 +129,69 @@
 .pick-verify-summary .pick-list-card-header p { margin: 0; white-space: normal; }
 .pick-verify-item-info :is(h3, p) { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
 .pick-verify-item-info h3 { font-size: 17px; }
+.order-part-notes--build { --note-accent: #ffca58; }
+.order-part-notes--shipping { --note-accent: #62dcff; }
+.order-part-notes--qc { --note-accent: #c8afff; }
+.order-part-notes {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  grid-column: 1 / -1;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--note-accent);
+  border-left-width: 6px;
+  border-radius: 8px;
+  color: #fff;
+  background: color-mix(in srgb, var(--note-accent) 12%, #101722);
+  cursor: text;
+  -webkit-user-select: text;
+  user-select: text;
+  overflow-wrap: anywhere;
+}
+.pick-verify-item-info .order-part-notes { margin-top: 8px; }
+.pick-shipping-panel .order-part-notes { margin-bottom: 12px; }
+.order-part-notes__title {
+  padding: 4px 8px;
+  border-radius: 4px;
+  font-size: 13px;
+  line-height: 1.25;
+  font-weight: 900;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  background: var(--note-accent);
+  color: #101722;
+}
+.order-part-notes__entry { display: contents; }
+.order-part-notes__entry strong {
+  font-size: 15px;
+  color: var(--note-accent);
+}
+.order-part-notes__entry + .order-part-notes__entry strong {
+  grid-column: 1 / -1;
+  border-top: 1px solid #859fbc66;
+  padding-top: 8px;
+  margin-top: 2px;
+}
+.order-part-notes__entry span {
+  grid-column: 1 / -1;
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.35;
+  white-space: pre-wrap;
+}
+@media (max-width: 380px) {
+  .order-part-notes { grid-template-columns: minmax(0, 1fr); }
+  .order-part-notes__title { justify-self: start; }
+}
+html.theme-light .order-part-notes--build { --note-accent: #8d5600; }
+html.theme-light .order-part-notes--shipping { --note-accent: #006684; }
+html.theme-light .order-part-notes--qc { --note-accent: #6640ac; }
+html.theme-light .order-part-notes {
+  color: #101722;
+  background: color-mix(in srgb, var(--note-accent) 9%, white);
+}
+html.theme-light .order-part-notes__title { color: white; }
 .pick-verify-item--tap-scan .pick-verify-item-image { width: 44px; min-width: 44px; height: 44px; }
 .pick-verify-item--tap-scan .pick-verify-item-progress { font-size: 20px; }
 .pick-verify-location-row { max-width: 100%; flex-wrap: wrap; }

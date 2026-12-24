@@ -752,11 +752,16 @@ function buildPickListForOrder({ skuMap, lineItems }) {
   const lineSummaries = [];
   const totalCounts = new Map();
   const groupMeta = new Map();
+  const partSkus = new Set();
   const lines = expandOrderPickLines({ skuMap, lineItems });
 
   for (const [lineIndex, { item, sku, quantity, fallbackUsed, counts }] of lines.entries()) {
+    // Work instructions also apply to bundle wrappers and parts hidden from picking.
+    const bundleSku = normalizeSku(item.bundleGroup?.variantSku);
+    if (bundleSku) partSkus.add(bundleSku);
     const lineCounts = new Map();
     for (const [key, entry] of counts) {
+      partSkus.add(entry.sku);
       if (skuMap.get(entry.sku)?.hideOwnPickRow) continue;
       lineCounts.set(key, entry);
       addPickCount(totalCounts, entry.sku, entry.quantity, entry.note);
@@ -898,6 +903,7 @@ function buildPickListForOrder({ skuMap, lineItems }) {
   return {
     lineItems: cleanLineSummaries,
     totals,
+    partSkus: [...partSkus],
   };
 }
 

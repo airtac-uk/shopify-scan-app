@@ -19,6 +19,7 @@ let currentOrderBarcode = '';
 let currentOrderNumber = '';
 let currentOrderNote = '';
 let currentOrderHumanNote = '';
+let currentPartStageNotesBySku = new Map();
 let currentOrderTimeline = [];
 let currentWorkflowBlock = null;
 let currentOrderTags = [];
@@ -97,6 +98,7 @@ const QC_MODE_COOKIE = 'pick_list_qc_mode';
 const LAST_RACKED_ORDER_STORAGE_KEY = 'pick_list_last_racked_order';
 const NON_DEDUPE_ACTION_TAGS = new Set(['awaiting_parts', 'qc_fail', 'wholesale_adapter_built', 'on_hold']);
 const VERIFY_RESTRICTED_PICK_TYPES = new Set(['DROP IN', '3RD PARTY']);
+const VERIFY_TAP_EXCLUSIONS = 'button, a, input, select, textarea, .order-part-notes';
 const VERIFY_RESTRICTED_LONG_PRESS_MS = 5000;
 const HPA_TANK_REG_REMOVAL_SKUS = new Set(['T1P_TANK-1', 'T1P_TANK-2']);
 const SHIPPING_PACKAGE_DIMENSION_UNIT = 'centimeter';
@@ -1671,6 +1673,7 @@ function clearLoadedOrderState({ preserveOrderLookup = false } = {}) {
   currentOrderNumber = '';
   currentOrderNote = '';
   currentOrderHumanNote = '';
+  currentPartStageNotesBySku.clear();
   currentOrderTimeline = [];
   currentWorkflowBlock = null;
   currentOrderTags = [];
@@ -5258,6 +5261,7 @@ function buildVerifyState(orderItems, initialProgressByItemKey = null) {
         isWholesaleBundle,
         bundleItemCount: 0,
         bundleParts: [],
+        stageNoteSkus: new Set(),
         imageUrl,
         imageAltText,
         sortIndex: index,
@@ -5273,6 +5277,10 @@ function buildVerifyState(orderItems, initialProgressByItemKey = null) {
     }
 
     const row = grouped.get(key);
+    if (isWholesaleBundle && item.bundleGroup.variantSku) {
+      row.stageNoteSkus.add(normalizeDisplaySku(item.bundleGroup.variantSku));
+    }
+    if (normalizedSku) row.stageNoteSkus.add(normalizedSku);
     row.requiresRegRemoval = row.requiresRegRemoval || requiresRegRemoval;
     row.isHypArReceiver = row.isHypArReceiver || item.isHypArReceiver === true;
     mergeVerifyPickRows(row, pickRows);
@@ -6711,6 +6719,8 @@ function renderVerifyShippingPanel(card, { includeHeader = true } = {}) {
     card.appendChild(header);
   }
 
+  appendPartStageNotes(card, 'shipping');
+
   if (shippingPanelState.actionLoading) {
     const loadingText = document.createElement('div');
     loadingText.className = 'pick-shipping-loading';
@@ -7025,7 +7035,7 @@ function attachVerifyRestrictedLongPress(item, key) {
     if (event.button != null && event.button !== 0) return;
 
     const target = event.target instanceof Element ? event.target : null;
-    if (target?.closest('button, a, input, select, textarea')) return;
+    if (target?.closest(VERIFY_TAP_EXCLUSIONS)) return;
 
     if (isCurrentOrderWorkflowBlocked()) {
       showWorkflowBlockedWarning(currentWorkflowBlock?.message);
@@ -7059,16 +7069,46 @@ function attachVerifyRestrictedLongPress(item, key) {
   });
 }
 
+function appendPartStageNotes(container, stage, skus = currentPartStageNotesBySku.keys()) {
+  const labels = { build: 'Build', shipping: 'Shipping', qc: 'QC' };
+  let panel;
+  for (const sku of skus) {
+    const text = currentPartStageNotesBySku.get(sku)?.[stage]?.trim();
+    if (!text) continue;
+    if (!panel) {
+      panel = document.createElement('div');
+      panel.className = `order-part-notes order-part-notes--${stage}`;
+      const title = document.createElement('strong');
+      title.className = 'order-part-notes__title';
+      title.textContent = `${labels[stage]} notes`;
+      panel.appendChild(title);
+      container.appendChild(panel);
+    }
+    const entry = document.createElement('div');
+    entry.className = 'order-part-notes__entry';
+    const part = document.createElement('strong');
+    part.textContent = sku;
+    const note = document.createElement('span');
+    note.textContent = text;
+    entry.append(part, note);
+    panel.appendChild(entry);
+  }
+  return panel;
+}
+
 function renderVerifyOrderCards() {
+  if (!isVerificationStyleModeEnabled()) return;
   const container = document.getElementById('pickListLineItems');
   if (!container) return;
   container.innerHTML = '';
+  const stage = qcModeEnabled ? 'qc' : (wholesaleModeEnabled ? 'build' : 'shipping');
 
   if (!verifyItems.length) {
     const emptyText = qcModeEnabled
       ? 'No QC-eligible line items found on this order.'
       : `No order line items found for ${getVerificationModeTitle()}.`;
     container.innerHTML = `<p class="pick-list-empty">${emptyText}</p>`;
+    appendPartStageNotes(container, stage);
     return;
   }
 
@@ -7157,6 +7197,7 @@ function renderVerifyOrderCards() {
   list.className = 'pick-verify-list';
 
   const shouldRenderBundleMarkers = !wholesaleModeEnabled && !qcModeEnabled;
+  const otherPartSkus = new Set(currentPartStageNotesBySku.keys());
   let previousBundleGroupId = '';
   verifyItems.forEach((row, index) => {
     const bundleGroupId = String(row.bundleGroupId || '').trim();
@@ -7224,13 +7265,13 @@ function renderVerifyOrderCards() {
         item.addEventListener('click', async (event) => {
           if (loading) return;
           const target = event.target instanceof Element ? event.target : null;
-          if (target?.closest('button, a, input, select, textarea')) return;
+          if (target?.closest(VERIFY_TAP_EXCLUSIONS)) return;
           await processVerifyTap(row.key);
           refocusBarcodeInputForScanner();
         });
         item.addEventListener('keydown', async (event) => {
           const target = event.target instanceof Element ? event.target : null;
-          if (target?.closest('button, a, input, select, textarea')) return;
+          if (target?.closest(VERIFY_TAP_EXCLUSIONS)) return;
           if (event.key !== 'Enter' && event.key !== ' ') return;
           if (event.key === 'Enter' && hidBuffer.trim().length > 0) return;
           event.preventDefault();
@@ -7313,6 +7354,12 @@ function renderVerifyOrderCards() {
       info.appendChild(variant);
     }
     info.appendChild(meta);
+    const notes = appendPartStageNotes(info, stage, row.stageNoteSkus);
+    for (const sku of row.stageNoteSkus) otherPartSkus.delete(sku);
+    if (notes && usePickStyleVerifyTap) {
+      notes.id = `shipping-notes-${index}`;
+      item.setAttribute('aria-describedby', notes.id);
+    }
     const builderQcFailBlock = createBuilderQcFailReasonsBlock(builderQcFailReasons);
     if (builderQcFailBlock) {
       info.appendChild(builderQcFailBlock);
@@ -7521,6 +7568,8 @@ function renderVerifyOrderCards() {
     }
   });
 
+  // Some components and bundle parents have no verification row of their own.
+  appendPartStageNotes(container, stage, otherPartSkus);
   listCard.appendChild(list);
   container.appendChild(listCard);
   setActionButtonsEnabled(actionButtonsUnlocked);
@@ -8883,6 +8932,7 @@ async function fetchPickList(barcodeInput, { skipActionReminder = false } = {}) 
     currentOrderNumber = data.orderNumber;
     currentOrderNote = data.orderNote || '';
     currentOrderHumanNote = data.orderHumanNote || '';
+    currentPartStageNotesBySku = new Map(Object.entries(data.partStageNotesBySku || {}));
     currentOrderTimeline = Array.isArray(data.orderTimeline) ? data.orderTimeline : [];
     currentOrderFinancialStatus = String(data.orderFinancialStatus || '').trim();
     setHpaTankShippingWarning(data.hpaTankShippingWarning);

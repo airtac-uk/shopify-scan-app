@@ -12,6 +12,7 @@ const { createPreformQueueRequirementsStore } = require('./preformQueueRequireme
 const { createPreformTaskStore } = require('./preformTasks');
 const { createPrintQueueUploadStore } = require('./printQueueUploads');
 const { createSecondaryLocationStore } = require('./secondaryLocations');
+const { createPartStageNoteStore } = require('./partStageNotes');
 const { createFdmDispatchStore } = require('./fdmDispatchStore');
 const { createFdmLookaheadStore } = require('./fdmLookaheadStore');
 
@@ -46,6 +47,7 @@ const preformQueueRequirementsStore = createPreformQueueRequirementsStore(db);
 const preformTaskStore = createPreformTaskStore(db);
 const printQueueUploadStore = createPrintQueueUploadStore(db);
 const secondaryLocationStore = createSecondaryLocationStore(db);
+const partStageNoteStore = createPartStageNoteStore(db);
 const fdmDispatchStore = createFdmDispatchStore(db, {
   getAwaitingParts: ({ shop }) => module.exports.getAwaitingPartsSummary({ shop, typeGroup: 'FDM' }).items,
   getLookaheadDemand: (args) => module.exports.getFdmLookaheadDemand(args),
@@ -1309,6 +1311,7 @@ module.exports = {
   ...fdmLookaheadStore,
   ...fdmDispatchStore,
   ...secondaryLocationStore,
+  ...partStageNoteStore,
   ...printOrientationRequestStore,
   ...preformProjectStore,
   ...preformComponentChoicesStore,

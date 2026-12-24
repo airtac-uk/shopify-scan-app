@@ -43,6 +43,9 @@ function syncControlAvailability() {
   const clearButton = document.getElementById('putAwayClearBtn');
   if (lookupButton) lookupButton.disabled = loading;
   if (clearButton) clearButton.disabled = loading || scannedItems.size === 0;
+  for (const entry of scannedItems.values()) {
+    if (entry.notesEditor) entry.notesEditor.panel.disabled = loading;
+  }
   document.querySelectorAll('[data-cage-sku]').forEach(input => {
     input.disabled = loading || pendingCageFlags.has(normalizeSku(input.dataset.cageSku));
   });
@@ -658,7 +661,7 @@ function renderScannedItems() {
     notePanel.className = 'put-away-panel put-away-panel--note';
     const noteTitle = document.createElement('p');
     noteTitle.className = 'put-away-panel__label';
-    noteTitle.textContent = 'Note';
+    noteTitle.textContent = 'Pick list note';
     const note = document.createElement('p');
     note.className = 'put-away-note';
     note.textContent = item.note || '-';
@@ -671,6 +674,11 @@ function renderScannedItems() {
 
     card.appendChild(header);
     card.appendChild(body);
+    if (item.stageNotes) {
+      // Reuse the fields when a location or CAGE update redraws the card.
+      entry.notesEditor ??= createStageNotesEditor(item);
+      card.appendChild(entry.notesEditor.panel);
+    }
     card.appendChild(renderComponentList(item.components));
     container.appendChild(card);
   });
@@ -679,6 +687,129 @@ function renderScannedItems() {
   syncControlAvailability();
   renderPartExplorerCatalog();
 }
+
+function createStageNotesEditor(item) {
+  const panel = document.createElement('fieldset');
+  panel.className = 'put-away-panel part-stage-notes';
+  panel.setAttribute('aria-label', `Stage notes for ${item.sku}`);
+  const fields = document.createElement('div');
+  fields.className = 'part-stage-notes__fields';
+  const inputs = {};
+  const stages = { build: 'Build', shipping: 'Shipping', qc: 'QC' };
+  for (const [key, title] of Object.entries(stages)) {
+    const label = document.createElement('label');
+    label.dataset.stage = key;
+    const caption = document.createElement('span');
+    caption.className = 'put-away-panel__label';
+    caption.textContent = `${title} notes`;
+    const input = document.createElement('textarea');
+    input.className = 'pick-modal-textarea';
+    input.name = key;
+    input.rows = 3;
+    input.maxLength = 2000;
+    input.value = item.stageNotes[key];
+    input.addEventListener('input', () => update());
+    inputs[key] = input;
+    label.append(caption, input);
+    fields.appendChild(label);
+  }
+
+  const actions = document.createElement('div');
+  actions.className = 'part-stage-notes__actions';
+  const status = document.createElement('span');
+  status.setAttribute('role', 'status');
+  const reset = document.createElement('button');
+  reset.type = 'button';
+  reset.className = 'part-explorer-clear-btn';
+  reset.textContent = 'Discard edits';
+  const save = document.createElement('button');
+  save.type = 'button';
+  save.className = 'pick-modal-btn';
+  save.textContent = 'Save notes';
+  actions.append(status, reset, save);
+  panel.append(fields, actions);
+
+  const changedKeys = () => Object.keys(inputs).filter(key => inputs[key].value.trim() !== item.stageNotes[key]);
+
+  function update(message, type = 'info') {
+    for (const input of Object.values(inputs)) {
+      input.dataset.hasNote = input.value.trim() ? 'true' : 'false';
+    }
+    const dirty = changedKeys().length > 0;
+    reset.hidden = !dirty;
+    save.disabled = !dirty;
+    status.dataset.type = type;
+    status.textContent = message || (dirty ? 'Unsaved changes' : 'Clear a field and save to remove a note.');
+  }
+
+  function refresh(notes, keep = []) {
+    item.stageNotes = notes;
+    for (const key of Object.keys(inputs)) {
+      if (!keep.includes(key)) inputs[key].value = notes[key] || '';
+    }
+  }
+
+  reset.addEventListener('click', () => {
+    refresh(item.stageNotes);
+    update();
+  });
+  save.addEventListener('click', async () => {
+    const changed = changedKeys();
+    if (loading || !changed.length) return;
+    const notes = {}, expected = {};
+    for (const key of changed) {
+      notes[key] = inputs[key].value.trim();
+      expected[key] = item.stageNotes[key];
+    }
+
+    setLoading(true);
+    update('Saving notes…');
+    try {
+      const response = await fetch(`/api/parts/${encodeURIComponent(item.sku)}/stage-notes`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ notes, expected }),
+      });
+      const data = await readJsonResponse(response, 'Could not save notes.');
+      refresh(data.stageNotes);
+      update('Notes saved.', 'success');
+    } catch (error) {
+      const current = error.data?.stageNotes;
+      if (current) {
+        refresh(current, changed);
+        const conflicts = changedKeys().filter(key => current[key] !== expected[key]);
+        const details = conflicts.map(key => `Saved ${stages[key]} notes\n${current[key] || '(blank)'}`);
+        if (changedKeys().length) {
+          update(['Notes changed elsewhere. Review before saving again or discard your edits.', ...details].join('\n'), 'error');
+        } else {
+          update('Notes are up to date.', 'success');
+        }
+      } else {
+        update(error.message || 'Could not save notes.', 'error');
+      }
+    } finally {
+      setLoading(false);
+    }
+  });
+  update();
+  return { panel, changedKeys };
+}
+
+function unsavedNoteSku() {
+  const entry = scannedItems.values().next().value;
+  return entry?.notesEditor?.changedKeys().length ? entry.item.sku : '';
+}
+
+function canLeaveSelectedPart() {
+  const sku = unsavedNoteSku();
+  return !sku || window.confirm(`Discard unsaved notes for ${sku}?`);
+}
+
+window.addEventListener('beforeunload', (event) => {
+  if (!unsavedNoteSku()) return;
+  event.preventDefault();
+  event.returnValue = true;
+});
 
 function applyCageFlagState(state) {
   const sku = normalizeSku(state.sku);
@@ -840,7 +971,7 @@ async function lookupSku(rawSku) {
     return;
   }
 
-  if (loading) return;
+  if (loading || !canLeaveSelectedPart()) return;
 
   setLoading(true);
   setStatus(`Looking up ${sku}...`, 'info');
@@ -957,6 +1088,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   if (clearButton) {
     clearButton.addEventListener('click', () => {
+      if (!canLeaveSelectedPart()) return;
       scannedItems = new Map();
       renderScannedItems();
       setStatus('Selection cleared.', 'info');

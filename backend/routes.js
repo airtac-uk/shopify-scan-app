@@ -7962,6 +7962,9 @@ router.post('/api/pick-list', async (req, res) => {
       pickedRowCounts,
       hpaTankShippingWarning,
       wholesaleOrderWarning,
+      partStageNotesBySku: Object.fromEntries(sessionsStore.getPartStageNotesBySku({
+        shop, skus: pickListResult.partSkus,
+      })),
       orderItems: orderLineItems.map((item) => ({
         ...item,
         isHypArReceiver: isHypArLineItem(item),
@@ -8559,6 +8562,29 @@ router.post('/api/pick-list-qc-progress', async (req, res) => {
   }
 });
 
+router.post('/api/parts/:sku/stage-notes', async (req, res) => {
+  try {
+    const auth = resolveAuthenticatedRequest(req, res, { requireUser: true });
+    if (!auth) return;
+    const sku = normalizeSku(req.params.sku);
+    const sheet = await fetchPickListSheet();
+    if (!sheet.skuMap.has(sku)) {
+      return res.status(404).json({ success: false, error: 'SKU not found in the pick list.' });
+    }
+    const stageNotes = sessionsStore.savePartStageNotes({
+      shop: auth.shop, sku, staff: auth.userId,
+      notes: req.body?.notes, expected: req.body?.expected,
+    });
+    return res.json({ success: true, stageNotes });
+  } catch (error) {
+    if (error.status === 400 || error.status === 409) {
+      return res.status(error.status).json({ success: false, error: error.message, stageNotes: error.stageNotes });
+    }
+    console.error('Error saving part stage notes:', error);
+    return res.status(500).json({ success: false, error: 'Could not save part notes.' });
+  }
+});
+
 router.post('/api/put-away-sku', async (req, res) => {
   try {
     const { sku } = req.body || {};
@@ -8596,7 +8622,7 @@ router.post('/api/put-away-sku', async (req, res) => {
 
     return res.json({
       success: true,
-      item,
+      item: { ...item, stageNotes: sessionsStore.getPartStageNotes({ shop, sku: normalizedSku }) },
       sheetFetchedAt: pickListSheet.fetchedAt,
       sheetSkuCount: pickListSheet.sourceRowCount,
       notesEnabled: pickListSheet.notesEnabled || false,

@@ -91,8 +91,10 @@
   overflow-wrap: anywhere;
 }
 
-.putting-away-page #putAwayStatus[data-type="success"] { color: #47d18c; }
-.putting-away-page #putAwayStatus[data-type="error"] { color: #ff7b72; }
+.putting-away-page #putAwayStatus[data-type="success"],
+.putting-away-page .part-stage-notes [data-type="success"] { color: #47d18c; }
+.putting-away-page #putAwayStatus[data-type="error"],
+.putting-away-page .part-stage-notes [data-type="error"] { color: #ff7b72; }
 
 .putting-away-page .part-explorer-workspace {
   display: grid;
@@ -176,6 +178,68 @@
   font-size: 14px;
 }
 
+.part-stage-notes {
+  min-width: 0;
+  margin: 0;
+  border: 0;
+}
+
+.part-stage-notes__fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  gap: 12px;
+}
+
+.part-stage-notes [data-stage="build"] { --note-accent: #ffca58; }
+.part-stage-notes [data-stage="shipping"] { --note-accent: #62dcff; }
+.part-stage-notes [data-stage="qc"] { --note-accent: #c8afff; }
+html.theme-light .part-stage-notes [data-stage="build"] { --note-accent: #8d5600; }
+html.theme-light .part-stage-notes [data-stage="shipping"] { --note-accent: #006684; }
+html.theme-light .part-stage-notes [data-stage="qc"] { --note-accent: #6640ac; }
+
+.putting-away-page .part-stage-notes .put-away-panel__label {
+  color: var(--note-accent);
+}
+
+.part-stage-notes__fields textarea {
+  display: block;
+  box-sizing: border-box;
+  min-height: 76px;
+  margin-top: 6px;
+  font: 16px/1.35 var(--font-body);
+}
+
+.part-stage-notes .pick-modal-textarea[data-has-note="true"] {
+  border-left: 4px solid var(--note-accent);
+  background: color-mix(in srgb, var(--note-accent) 9%, var(--part-explorer-surface));
+  font-weight: 600;
+}
+
+.part-stage-notes textarea:focus {
+  outline: 2px solid var(--note-accent);
+  outline-offset: 2px;
+}
+
+.part-stage-notes__actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.part-stage-notes__actions [role="status"] {
+  flex: 1 1 200px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  font-size: 14px;
+  line-height: 1.4;
+}
+
+.part-stage-notes button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 .putting-away-page .pick-location-value {
   overflow: visible;
   text-overflow: clip;
@@ -255,8 +319,10 @@ html.theme-light .putting-away-page .part-explorer-browse-btn {
   color: #203449;
 }
 
-html.theme-light .putting-away-page #putAwayStatus[data-type="success"] { color: #167045; }
-html.theme-light .putting-away-page #putAwayStatus[data-type="error"] { color: #b4232c; }
+html.theme-light .putting-away-page #putAwayStatus[data-type="success"],
+html.theme-light .putting-away-page .part-stage-notes [data-type="success"] { color: #167045; }
+html.theme-light .putting-away-page #putAwayStatus[data-type="error"],
+html.theme-light .putting-away-page .part-stage-notes [data-type="error"] { color: #b4232c; }
 
 @media (max-width: 900px), (max-height: 600px) {
   .putting-away-page .putting-away-layout {
