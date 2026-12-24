@@ -140,19 +140,12 @@ html.theme-light [data-print-queue-key="sls"] {
   border-radius: 8px;
 }
 .fuse-printer > div:first-child { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 2px 8px; }
-.fuse-printing-count {
-  display: block;
-  margin: 6px 0;
-  padding: 5px 8px;
-  border-radius: 6px;
-  background: #2fb7b41c;
-  color: var(--fuse-active);
-  font-size: 16px;
-  font-weight: 800;
-  font-variant-numeric: tabular-nums;
+.fuse-assignment {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 10px;
 }
-.fuse-custom-progress { display: block; margin: 4px 0; color: var(--fuse-active); font-weight: 700; }
-.fuse-printing-count + .fuse-custom-progress { font-size: 13px; color: var(--fuse-text); }
 .fuse-allocations > * + * { margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--fuse-line); }
 .fuse-allocation b { color: var(--fuse-active); margin-right: 4px; }
 .print-queue-card .fuse-allocations { border-left: 2px solid var(--fuse-active); padding-left: 8px; }

@@ -1111,12 +1111,6 @@ function renderFuseBuild(build) {
     : `<strong>${label}</strong>`;
 }
 
-function renderFuseLayers({ layer, layerCount }) {
-  if (!Number.isInteger(layer) || layer < 0) return '';
-  const total = Number.isInteger(layerCount) && layerCount > 0 ? ` / ${layerCount}` : '';
-  return ` · Layer ${layer}${total}`;
-}
-
 function renderFusePrinter(printer) {
   const { serial, name, run, online, missing, status, lastSeenAt } = printer;
   const state = missing ? 'Missing' : online === false ? 'Offline' : run?.status || status;
@@ -1125,27 +1119,9 @@ function renderFusePrinter(printer) {
     ${name && name !== serial ? `<span class="fuse-hint">${escapeHtml(serial)}</span>` : ''}
     ${online === null && !missing ? '<span class="fuse-warning">Connection unknown</span>' : ''}
     ${lastSeenAt && (missing || !online) ? `<span class="fuse-hint">Last seen ${formatTimestamp(lastSeenAt)}</span>` : ''}
-    ${run ? `<div>${renderFuseBuild(run)}${renderFuseLayers(run)}</div>
+    ${run ? `<div>${renderFuseBuild(run)}</div>
       ${!run.buildNumber && run.name ? `<span class="fuse-hint">${escapeHtml(run.name)}</span>` : ''}` : ''}
   </div>`;
-}
-
-// A file can span multiple builds. Keep the layer counts local to each scene,
-// especially when an aborted run is followed by a reprint.
-function renderFuseCoverage(build) {
-  if (build.status === 'UNCONFIRMED') {
-    return '<span class="fuse-warning">Verify this run before counting parts.</span>';
-  }
-  const counts = [];
-  if (build.fullyPrinted > 0) counts.push(`${build.fullyPrinted}/${build.quantity} through final layer · inspect`);
-  if (build.partial > 0) counts.push(`${build.partial} partial`);
-  if (build.notStarted > 0) counts.push(`${build.notStarted} not started`);
-  const omitted = build.omitted || 0;
-  if (build.unknown > omitted) counts.push(`${build.unknown - omitted} unknown`);
-  const coverage = counts.join(' · ') || 'Awaiting layer data';
-  const reported = omitted
-    ? `<span class="fuse-warning">${escapeHtml(build.quantity - omitted)} of ${escapeHtml(build.quantity)} reported by Formlabs</span>` : '';
-  return reported + `<span class="fuse-hint">${escapeHtml(coverage)}</span>`;
 }
 
 function renderFuseAllocations(item) {
@@ -1154,13 +1130,21 @@ function renderFuseAllocations(item) {
   const rows = builds.map(build => {
     const printer = fuseTracking?.printers?.find(p => p.serial === build.printer);
     const assigned = printer?.name || build.printer;
+    // The column and card header already show stage and total. Break out
+    // quantities only when the job spans builds or is partly allocated.
+    const split = builds.length > 1 || build.quantity !== item.quantity;
+    const quantity = split || item.stageKey === 'complete' ? `<b>×${escapeHtml(build.quantity)}</b> ` : '';
+    const showStatus = !['PRINTING', 'IN_BUILD'].includes(build.status)
+      && (build.status !== 'FINISHED' || split || item.stageKey === 'printing');
     return `<div class="fuse-allocation">
-      <div><b>×${escapeHtml(build.quantity)}</b> ${renderFuseBuild(build)}</div>
-      <div>${assigned ? `Printer <strong>${escapeHtml(assigned)}</strong>` : 'Printer unassigned'}
-        ${assigned && assigned !== build.printer ? `<span class="fuse-hint">${escapeHtml(build.printer)}</span>` : ''}
-        ${printer?.missing || printer?.online === false ? '<span class="fuse-warning">Offline or missing</span>' : ''}
+      <div class="fuse-assignment">
+        <span>${quantity}${renderFuseBuild(build)}</span>
+        ${assigned ? `<strong>${escapeHtml(assigned)}</strong>` : '<span>Printer unassigned</span>'}
+        ${showStatus ? renderFuseStatus(build.status) : ''}
       </div>
-      <div>${renderFuseStatus(build.status)}${renderFuseLayers(build)}${renderFuseCoverage(build)}</div>
+      ${printer?.missing || printer?.online === false ? '<span class="fuse-warning">Offline or missing</span>' : ''}
+      ${build.status === 'UNCONFIRMED' ? '<span class="fuse-warning">Verify this run before counting parts.</span>' : ''}
+      ${build.omitted > 0 ? `<span class="fuse-warning">${escapeHtml(build.quantity - build.omitted)} of ${escapeHtml(build.quantity)} reported by Formlabs</span>` : ''}
     </div>`;
   });
   const remaining = item.quantity - builds.reduce((sum, build) => sum + build.quantity, 0);
@@ -1169,36 +1153,6 @@ function renderFuseAllocations(item) {
     rows.push(`<div class="fuse-hint">${builds.length ? `×${remaining} · ` : ''}${manual}No matched build · Printer unassigned</div>`);
   }
   return `<div class="fuse-allocations">${rows.join('')}</div>`;
-}
-
-function renderCustomProgress(item) {
-  const builds = item.fuseTracking?.builds || [];
-  if (!builds.length || fuseTracking?.status !== 'live') return '';
-  const seen = new Set();
-  let planned = 0, printing = 0, covered = 0;
-  for (const build of builds) {
-    if (!build.buildId || seen.has(build.buildId)) return '';
-    seen.add(build.buildId);
-    if (!Number.isSafeInteger(build.quantity) || build.quantity < 1) return '';
-    planned += build.quantity;
-    if (planned > item.quantity) return '';
-    if (build.status === 'UNCONFIRMED') continue;
-    if (Number.isSafeInteger(build.fullyPrinted) && build.fullyPrinted > 0 && build.fullyPrinted <= build.quantity) {
-      covered += build.fullyPrinted;
-    }
-
-    // Count copies in a running build independently of which layers it has reached.
-    if (build.status !== 'PRINTING') continue;
-    const printer = fuseTracking.printers?.find(p => p.serial === build.printer);
-    if (printer?.online && !printer.missing && printer.run?.status === 'PRINTING'
-        && printer.run.projectId === build.projectId && printer.run.buildId === build.buildId) {
-      printing += build.quantity;
-    }
-  }
-  const total = escapeHtml(item.quantity);
-  const active = printing ? `<strong class="fuse-printing-count" title="Copies in builds currently printing">${printing} of ${total} printing</strong>` : '';
-  const layers = covered && builds.length > 1 ? `<span class="fuse-custom-progress">${covered} of ${total} through final layer</span>` : '';
-  return active + layers;
 }
 
 function renderFuseTracking() {
@@ -1437,7 +1391,6 @@ function renderQueueCard(item) {
         ${parentMeta}
       </div>
       ${childRows}
-      ${isPrototype ? renderCustomProgress(item) : ''}
       ${PRINT_QUEUE_KEY === 'sls' ? renderFuseAllocations(item) : ''}
       ${renderFdmRequestSources(item)}
       ${renderFdmQueueProgress(item)}
