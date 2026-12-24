@@ -82,25 +82,36 @@ function fixture(t, { files = [file('A'), file('B')], capacity = 2, partMassKg =
         assert.match(body.file, /\.form$/i);
         const source = fs.readFileSync(body.file, 'utf8');
         const sourceScenes = source.startsWith('[') ? JSON.parse(source) : [formModels];
-        return response({ scenes: sourceScenes.map((entries) => {
+        return response({ scenes: sourceScenes.map((sourceScene) => {
           const scene_id = `scene-${++sceneSequence}`;
+          const entries = Array.isArray(sourceScene) ? sourceScene : sourceScene.models;
+          // Reopening a FORM allocates fresh IDs for both the cage and its members.
+          const groupIds = new Map((sourceScene.groups || []).map(group => [group.id, `group-${++modelSequence}`]));
           const models = entries.map((model) => ({
             visible: true, in_bounds: true, position: { x: 0, y: 0, z: 0 },
             orientation: { x: 0, y: 0, z: 0 }, scale: 1,
             bounding_box: { min_corner: { x: 0, y: 0, z: 0 }, max_corner: { x: 20, y: 30, z: 10 } },
             ...clean(model), id: `model-${++modelSequence}`,
+            ...(model.group_id ? { group_id: groupIds.get(model.group_id) || model.group_id } : {}),
           }));
-          const scene = { models };
+          const modelIds = new Map(entries.map((model, i) => [model.id, models[i].id]));
+          const groups = (sourceScene.groups || []).map(group => ({ ...group, id: groupIds.get(group.id),
+            model_ids: group.model_ids.map(id => modelIds.get(id) || id) }));
+          const scene = { models, groups };
           onOpenScene(scene);
           scenes.set(scene_id, scene);
           return { scene_id, new_model_ids: models.map((model) => model.id) };
         }) });
       }
       case '/v1/scene/model/send-to-scene/': {
-        const selected = scene.models.filter((model) => body.model_ids.includes(model.id));
-        scene.models = scene.models.filter((model) => !body.model_ids.includes(model.id));
-        scenes.get(body.target_scene_id).models.push(...selected);
-        return response({ modified_model_ids: body.model_ids, warnings: [] });
+        const destination = scenes.get(body.target_scene_id);
+        const groups = scene.groups.filter(group => body.model_ids.includes(group.id));
+        const moved = new Set([...body.model_ids, ...groups.flatMap(group => group.model_ids)]);
+        destination.groups.push(...groups);
+        destination.models.push(...scene.models.filter(model => moved.has(model.id)));
+        scene.groups = scene.groups.filter(group => !moved.has(group.id));
+        scene.models = scene.models.filter(model => !moved.has(model.id));
+        return response({ modified_model_ids: [...moved], warnings: [] });
       }
       case '/v1/scene/model/duplicate/': {
         assert.equal(body.count, 1);
@@ -120,7 +131,7 @@ function fixture(t, { files = [file('A'), file('B')], capacity = 2, partMassKg =
       case '/v1/scene/create/': {
         assert.equal(body.machine_type, 'FS30-1-0', 'the legacy Fuse 1+ 30W label matches Fuse 1+, never Fuse 1');
         const id = `scene-${++sceneSequence}`;
-        scenes.set(id, { models: [] });
+        scenes.set(id, { models: [], groups: [] });
         return response({ scene_id: id });
       }
       case '/v1/scene/model/import/': {
@@ -140,8 +151,12 @@ function fixture(t, { files = [file('A'), file('B')], capacity = 2, partMassKg =
         scene.models.find((model) => model.id === body.model_ids[0]).orientation = body.orientation;
         return response({ modified_model_ids: body.model_ids });
       case '/v1/scene/model/update/':
-        scene.models.find((model) => model.id === body.model_ids[0]).lock = body.lock;
-        if (body.name) scene.models.find((model) => model.id === body.model_ids[0]).name = body.name;
+        for (const id of body.model_ids) {
+          const entry = [...scene.models, ...scene.groups].find(model => model.id === id);
+          assert.ok(entry);
+          if (body.lock) entry.lock = body.lock;
+          if (body.name) entry.name = body.name;
+        }
         return response({ modified_model_ids: body.model_ids });
       case '/v1/scene/model/auto-pack/': {
         assert.equal(call.method, 'POST');
@@ -153,10 +168,21 @@ function fixture(t, { files = [file('A'), file('B')], capacity = 2, partMassKg =
         assert.equal(body.seed, 42);
         assert.ok(body.model_ids.length > 0, 'pack all requested models in one selection');
         const selected = new Set(body.model_ids);
-        const requested = scene.models.filter((model) => selected.has(model.id));
-        const fixed = scene.models.filter((model) => !selected.has(model.id)).length;
+        const roots = [...scene.models.filter(model => !model.group_id), ...scene.groups];
+        const requested = roots.filter((model) => selected.has(model.id));
+        const fixed = roots.length - requested.length;
         requested.forEach((model, index) => {
           model.in_bounds = index < Math.max(0, capacity - fixed);
+          if (model.type === 'CAGE') {
+            const shift = model.in_bounds ? 10 + index * 40 : 200;
+            for (const child of scene.models.filter(child => child.group_id === model.id)) {
+              child.in_bounds = model.in_bounds;
+              child.position.x += shift;
+              child.bounding_box.min_corner.x += shift;
+              child.bounding_box.max_corner.x += shift;
+            }
+            return;
+          }
           model.position = { x: scene.models.indexOf(model) * 30, y: 0, z: 0 };
         });
         const result = {
@@ -169,9 +195,11 @@ function fixture(t, { files = [file('A'), file('B')], capacity = 2, partMassKg =
         assert.equal(call.method, 'DELETE');
         assert.ok(body.model_ids.length > 0, 'never delete all models accidentally');
         scene.models = scene.models.filter((model) => !body.model_ids.includes(model.id));
+        scene.groups = scene.groups.filter(group => !body.model_ids.includes(group.id));
+        for (const model of scene.models) if (body.model_ids.includes(model.group_id)) model.group_id = null;
         return response();
       case '/v1/scene/get/':
-        return response({ ...scene, build_volume: { dimensions_mm: { x: 165, y: 165, z: 300 } }, layer_count: 100,
+        return response({ ...scene, id: body.scene_id, build_volume: { dimensions_mm: { x: 165, y: 165, z: 300 } }, layer_count: 100,
           material_usage: { total_sintered_powder_ml: scene.models.length ? 12 : 0,
             total_sintered_powder_kg: scene.models.length * partMassKg,
             total_powder_kg: 1, mass_packing_density: 0.07, volume_packing_density: 0.15 } });
@@ -190,7 +218,10 @@ function fixture(t, { files = [file('A'), file('B')], capacity = 2, partMassKg =
         const builds = body.scene_ids.map((id) => clean(scenes.get(id).models));
         if (!body.file.includes('.packing-checkpoints')) assert.ok(builds.flat().every((model) => model.in_bounds));
         forms.push(...builds);
-        fs.writeFileSync(body.file, JSON.stringify(builds));
+        fs.writeFileSync(body.file, JSON.stringify(body.scene_ids.map(id => {
+          const saved = scenes.get(id);
+          return saved.groups.length ? saved : saved.models;
+        })));
         return response();
       }
       case '/v1/scene/delete/':
@@ -213,6 +244,7 @@ function fixture(t, { files = [file('A'), file('B')], capacity = 2, partMassKg =
       if (name === './preformCageTopUp') return require('../preformCageTopUp');
       if (name === './preformProgress') return require('../preformProgress');
       if (name === './preformNativeValidation') return require('../preformNativeValidation');
+      if (name === './preformNativeCage') return require('../preformNativeCage');
       if (name === './preformPackingValidation') return require('../preformPackingValidation');
       if (name === './preformCagePolicy') return require('../preformCagePolicy');
       if (name === './preformPartMetrics') return require('../preformPartMetrics');
@@ -1009,6 +1041,131 @@ test('a multi-model FORM selects only the model named for the SKU', async (t) =>
   assert.equal(f.forms.flat().length, 2);
   assert.ok(f.forms.flat().every((model) => model.texture === 'keep-A'));
   assert.equal(f.scenes.size, 0);
+});
+
+function suppliedCage() {
+  const models = Array.from({ length: 16 }, (_, i) => {
+    const x = 20 + (i % 4) * 8, y = 20 + Math.floor(i / 4) * 8;
+    return {
+      id: `child-${i}`, name: i === 0 ? 'A.stl' : 'Small part.stl', group_id: 'frame',
+      visible: true, lock: 'FREE', raw_mesh_hash: 'same-part', scale: 1.125,
+      position: { x, y, z: 12 }, orientation: { x: 0, y: 0, z: 90 },
+      bounding_box: { min_corner: { x: x - 2, y: y - 2, z: 10 }, max_corner: { x: x + 2, y: y + 2, z: 14 } },
+    };
+  });
+  return { models, groups: [{ id: 'frame', type: 'CAGE', name: 'As supplied', model_ids: models.map(m => m.id) }] };
+}
+
+test('a supplied 16-part FORM cage packs by root and remains one custom queue unit', async t => {
+  const source = suppliedCage();
+  const title = 'AMAROK MAG SMALL PART';
+  const native = file('custom-cage', { name: `${title}.form` });
+  const f = fixture(t, { files: [native], capacity: 1, modelBuffer: Buffer.from(JSON.stringify([source])) });
+  const card = item('', 1, { id: 19, sourceType: 'custom', title, customFileName: native.name,
+    customFileUrl: `https://drive.google.com/file/d/${native.id}/view` });
+  const result = await f.prepare([card], { partOrientations: {} });
+  const [build] = result.manifest.preformBuilds;
+  assert.equal(result.manifest.preformBuilds.length, 1);
+  assert.equal(build.jobs.length, 1);
+  assert.equal(build.importedCount, 1);
+  assert.equal(build.parts[0].quantity, 1);
+  const [job] = build.jobs;
+  assert.deepEqual(clean(job.queueItemIds), [card.id]);
+  assert.equal(job.requiresCage, true);
+  assert.equal(job.nativeForm, true);
+  assert.equal(job.cageSettings.nativeForm, true);
+  assert.equal(job.nativeCage.members.length, 16);
+  assert.equal(build.packingValidation.valid, true);
+  assert.equal(build.packingValidation.cageCount, 1);
+  assert.equal(build.packingValidation.modelCount, 16);
+  const [packed] = JSON.parse(fs.readFileSync(result.preform.formFilePath, 'utf8'));
+  assert.equal(packed.groups.length, 1);
+  const [frame] = packed.groups;
+  assert.equal(frame.type, 'CAGE');
+  assert.ok(job.cageName);
+  assert.equal(frame.name, job.cageName);
+  assert.equal(packed.models.length, 16);
+  assert.deepEqual(new Set(frame.model_ids), new Set(packed.models.map(m => m.id)));
+  const names = new Set(packed.models.map(m => m.name));
+  assert.equal(names.size, 16);
+  assert.ok(!names.has(job.cageName));
+  assert.deepEqual(names, new Set(job.nativeCage.members.map(member => member.instanceName)));
+  for (const [i, member] of packed.models.entries()) {
+    const original = source.models[i];
+    assert.equal(member.group_id, frame.id);
+    assert.equal(member.lock, 'LOCKED_XY_ROTATION_FREE_TRANSLATION');
+    assert.deepEqual(member.orientation, original.orientation);
+    assert.equal(member.scale, original.scale);
+    assert.deepEqual(member.position, { ...original.position, x: original.position.x + 10 });
+  }
+  const transfers = f.calls.filter(call => call.path === '/v1/scene/model/send-to-scene/');
+  assert.ok(transfers.length && transfers.every(({ body }) =>
+    body.model_ids.length === 1 && body.model_ids[0].startsWith('group-')));
+  const packs = f.calls.filter(call => call.path === '/v1/scene/model/auto-pack/');
+  assert.deepEqual(packs.map(call => call.body.model_ids), [[frame.id]]);
+  const preview = f.calls.find(call => call.path === '/v1/scene/model/export/');
+  assert.deepEqual(new Set(preview.body.model_ids), new Set(frame.model_ids));
+  assert.ok(f.calls.some(call => call.path === '/v1/scene/open/' && call.body.file.includes('.packing-checkpoints')));
+  assert.ok(f.calls.some(call => call.path === '/v1/scene/model/validate/in-bounds/' && call.body.model_ids.includes(frame.id)));
+  assert.equal(f.calls.some(call => ['/v1/scene/model/import/', '/v1/scene/model/cage/'].includes(call.path)), false);
+  const repacked = await f.service.updateSavedPreformProject({ operation: 'repack',
+    project: { id: result.manifest.buildId, revision: 1, manifest: result.manifest } });
+  const [again] = repacked.manifest.preformBuilds;
+  assert.equal(again.jobs.length, 1);
+  assert.equal(again.parts[0].nativeFormCage, true);
+  assert.equal(again.packingValidation.modelCount, 16);
+  assert.equal(f.scenes.size, 0);
+});
+
+test('two copies of a supplied cage overflow as complete units without leaving loose members behind', async t => {
+  const f = fixture(t, { files: [file('A', { name: 'A.form' })], capacity: 1,
+    modelBuffer: Buffer.from(JSON.stringify([suppliedCage()])) });
+  const result = await f.prepare([item('A', 2)]);
+  const scenes = JSON.parse(fs.readFileSync(result.preform.formFilePath, 'utf8'));
+  assert.equal(scenes.length, 2);
+  assert.equal(new Set(scenes.flatMap(scene => scene.models.map(member => member.name))).size, 32);
+  for (const [i, scene] of scenes.entries()) {
+    const build = result.manifest.preformBuilds[i];
+    assert.equal(build.jobs.length, 1);
+    assert.equal(build.parts[0].quantity, 1);
+    assert.equal(scene.groups.length, 1);
+    assert.equal(scene.models.length, 16);
+    assert.deepEqual(new Set(scene.groups[0].model_ids), new Set(scene.models.map(m => m.id)));
+  }
+  assert.equal(f.calls.some(call => call.path === '/v1/scene/model/duplicate/'), false);
+  assert.equal(f.scenes.size, 0);
+});
+
+test('a supplied cage rejects a child that drifts inside its frame during packing', async t => {
+  const f = fixture(t, {
+    files: [file('A', { name: 'A.form' })],
+    modelBuffer: Buffer.from(JSON.stringify([suppliedCage()])),
+    mutatePack(result, scene) {
+      scene.models[4].position.z += 0.5;
+      return result;
+    },
+  });
+  await assert.rejects(f.prepare([item('A')]), { code: 'PREFORM_PACKING_INVALID', message: /retain the complete layout/ });
+  assert.equal(f.calls.some(call => call.path === '/v1/scene/save/'
+    && !call.body.file.includes('.packing-checkpoints') && !call.body.file.includes('WARNING-REVIEW-ONLY')), false);
+  assert.equal(f.scenes.size, 0);
+});
+
+test('a matching SKU cannot extract one child from a mixed, partial or hidden FORM cage', async t => {
+  for (const change of [
+    scene => scene.models.push({ id: 'loose', name: 'Loose.stl' }),
+    scene => scene.groups[0].model_ids.pop(),
+    scene => { scene.models[1].group_id = null; },
+    scene => { scene.models[1].visible = false; },
+  ]) {
+    const source = suppliedCage();
+    change(source);
+    const f = fixture(t, { files: [file('A', { name: 'A.form' })], modelBuffer: Buffer.from(JSON.stringify([source])) });
+    await assert.rejects(f.prepare([item('A')]), /one complete visible cage/i);
+    assert.equal(f.calls.some(call => call.path === '/v1/scene/model/send-to-scene/'), false);
+    assert.equal(f.forms.length, 0);
+    assert.equal(f.scenes.size, 0);
+  }
 });
 
 test('ambiguous FORM contents are rejected without duplicating a build or leaking scenes', async (t) => {

@@ -9,6 +9,7 @@ const { isPreformQueueItemEligible, isManualCadQueueItem, getPreformChildBuildQu
   isPreformPartFileRequired } = require('./printQueueService');
 const { getBuildReadiness, projectError } = require('./preformProjects');
 const { createPreformCaging, cleanCageJob } = require('./preformCaging');
+const { sourceCage, transferNativeCage, physicalJobs } = require('./preformNativeCage');
 const { rebuildCagedTopUp } = require('./preformCageTopUp');
 const { CAGE_POLICY } = require('./preformCagePolicy');
 const { reportPreformProgress, withPreformProgress } = require('./preformProgress');
@@ -1249,6 +1250,7 @@ function summarizeBuildJobs(jobs) {
         driveWebViewLink: job.driveWebViewLink,
         localPath: job.localPath,
         requiresCage: job.requiresCage === true,
+        ...(job.nativeFormCage ? { nativeFormCage: true } : {}),
         ...(isCustomPreformFile(job) ? { customFileUrl: job.customFileUrl || '' } : {}),
       });
     }
@@ -1506,6 +1508,8 @@ async function openFormModel(file, sku) {
     const models = [];
     for (const sceneId of sceneIds) {
       const scene = await getPreformScene(sceneId);
+      const cage = sourceCage(scene, sceneIds.length, sku);
+      if (cage) return { sceneId, cage, cleanup };
       for (const model of scene.models || []) models.push({ sceneId, model });
     }
     let selected = models.length === 1 ? models[0] : null;
@@ -1517,14 +1521,14 @@ async function openFormModel(file, sku) {
       if (matching.length === 1) selected = matching[0];
     }
     if (!selected || selected.model.visible === false) {
-      throw new Error(`The FORM file for ${sku} must contain one visible part, or exactly one model named ${sku}. It contains ${models.length} models; no parts were added.`);
+      throw new Error(`The FORM file for ${sku} must contain one visible part, one complete cage, or exactly one model named ${sku}. It contains ${models.length} models. No parts were added.`);
     }
     return { ...selected, cleanup };
   } catch (err) { await cleanup(); throw err; }
 }
 
 async function getFormModelPreview(file, sku) {
-  const key = crypto.createHash('sha256').update(JSON.stringify(['native-pose-v1', file.id, file.modifiedTime, file.size, sku])).digest('hex');
+  const key = crypto.createHash('sha256').update(JSON.stringify(['native-pose-v2', file.id, file.modifiedTime, file.size, sku])).digest('hex');
   const folder = path.join(path.resolve(process.env.PRINT_STL_DOWNLOAD_DIR || DEFAULT_DOWNLOAD_ROOT), '.model-previews', key);
   const target = path.join(folder, 'base-mesh.stl');
   if (fs.existsSync(target)) return target;
@@ -1535,7 +1539,7 @@ async function getFormModelPreview(file, sku) {
     const opened = await openFormModel(source, sku);
     try {
       const result = await preformRequest('/v1/scene/model/export/', {
-        scene_id: opened.sceneId, model_ids: [opened.model.id], folder_path: folder,
+        scene_id: opened.sceneId, model_ids: opened.cage?.group.model_ids || [opened.model.id], folder_path: folder,
         export_mode: 'NORMAL', single_file: true, filename_postfix: '_base_preview',
       });
       const exported = result?.exported_files?.[0];
@@ -1552,7 +1556,7 @@ async function getFormModelPreview(file, sku) {
   finally { formPreviewRequests.delete(key); }
 }
 
-async function importFormModel(sceneId, job, templates) {
+async function importFormModel(sceneId, job, templates, measuring = false) {
   const stat = fs.statSync(job.localPath);
   const key = JSON.stringify([job.localPath, stat.size, stat.mtimeMs]);
   let modelId;
@@ -1565,6 +1569,14 @@ async function importFormModel(sceneId, job, templates) {
   } else {
     const opened = await openFormModel(job.localPath, job.sku || job.title);
     try {
+      if (opened.cage) {
+        // Discovery happens once per source during measurement. Never count
+        // a single child as the dimensions or mass of the entire cage.
+        if (measuring) return { nativeFormCage: true };
+        if (!job.nativeFormCage) throw projectError('Repack the supplied FORM cage in a fresh build.', 422);
+        return await transferNativeCage({ request: preformRequest, opened, sceneId, job, lockMode: PREFORM_ROTATION_LOCK });
+      }
+      if (job.nativeFormCage) throw projectError('The original FORM cage is missing. No build was saved.', 422);
       modelId = opened.model.id;
       // Move the native model, including textures and other PreForm edits.
       // STL exports deliberately omit these and must never be used for printing.
@@ -2076,6 +2088,7 @@ function validatePreformPackingIntegrity(scene, jobs) {
 }
 
 async function validatePreformScenePacking({ sceneId, scene, jobs, packingConfig = getPreformPackingConfig() }) {
+  jobs = physicalJobs(scene, jobs);
   const validation = validatePreformPackingIntegrity(scene, jobs);
   if (!(scene.groups || []).some(group => group.type === 'CAGE')) return validation;
   reportPreformProgress({ stage: 'validating' });
@@ -2087,9 +2100,14 @@ async function validatePreformScenePacking({ sceneId, scene, jobs, packingConfig
 
 function remapPreformJobs(scene, sourceJobs) {
   const idsByName = new Map((scene.models || []).map(model => [model.name, model.id]));
+  const roots = new Map((scene.groups || []).filter(group => group.type === 'CAGE').map(group => [group.name, group.id]));
   const cageByModel = new Map((scene.groups || []).filter(group => group.type === 'CAGE')
     .flatMap(group => group.model_ids.map(id => [id, group.id])));
   const jobs = sourceJobs.map(({ modelId, cageModelId, ...job }) => {
+    if (job.nativeCage) {
+      const root = roots.get(job.cageName);
+      return { ...job, modelId: root, cageModelId: root };
+    }
     const id = idsByName.get(job.instanceName);
     return { ...job, modelId: id, ...(cageByModel.has(id) ? { cageModelId: cageByModel.get(id) } : {}) };
   });
@@ -2107,6 +2125,16 @@ async function validateSavedPreformScene({ sceneId, build, packingConfig = getPr
   build.packingValidation = await validatePreformScenePacking({ sceneId, scene, jobs, packingConfig });
 }
 
+function restorePreformJobs(scene, jobs) {
+  const restored = remapPreformJobs(scene, jobs);
+  const expected = physicalJobs(scene, restored);
+  if (scene.models.length !== expected.length || new Set(expected.map(job => job.modelId)).size !== expected.length
+    || new Set(scene.models.map(model => model.name)).size !== expected.length) {
+    throw projectError('The saved parts could not be matched to the build contents. No changes were saved.', 502);
+  }
+  return restored;
+}
+
 async function capturePreformBuildScene({ buildId, buildDir, sceneId, buildJobs, overflowJobs = [], packingConfig = getPreformPackingConfig() }) {
   reportPreformProgress({ stage: 'saving' });
   const scene = await getPreformScene(sceneId);
@@ -2119,7 +2147,7 @@ async function capturePreformBuildScene({ buildId, buildDir, sceneId, buildJobs,
   // Cage bars are virtual group geometry and do not appear in model bounds.
   const buildHeightMm = cages.length ? Math.max(partHeightMm, layerHeightMm) : (heights.length ? partHeightMm : layerHeightMm);
   const metrics = { buildHeightMm, buildDimensions: dimensions, heightRatio: dimensions.z > 0 ? buildHeightMm / dimensions.z : 0 };
-  const { previews, previewWarnings } = await exportPreformPreview(sceneId, buildId, buildDir, buildJobs);
+  const { previews, previewWarnings } = await exportPreformPreview(sceneId, buildId, buildDir, physicalJobs(scene, buildJobs));
   const materialVolumeMl = getSceneMaterialVolumeMl(scene);
   const modelInstanceCount = cages.length ? buildJobs.length : (getSceneModelCount(scene) || buildJobs.length);
   const layerCount = getSceneLayerCount(scene);
@@ -2234,10 +2262,12 @@ async function measurePreformPlanningJobs({ jobs, scenePayload, packingConfig, b
         try {
           // Only one copy is measured. This scene performs no packing or
           // caging, and never contributes geometry to a saved build.
-          imported = await importPreformModel(sceneId, cleanCageJob(job), new Map());
-          const scene = await getPreformScene(sceneId);
-          cache.write(job, readNativePartMetrics(scene, imported.modelId) ||
-            { version: 1, massKg: null, dimensionsMm: null, confidence: 'unknown' });
+          imported = getFileExtension(job.localPath) === 'form'
+            ? await importFormModel(sceneId, cleanCageJob(job), new Map(), true)
+            : await importPreformModel(sceneId, cleanCageJob(job), new Map());
+          const metrics = imported.nativeFormCage ? { version: 1, nativeFormCage: true, confidence: 'unknown' }
+            : readNativePartMetrics(await getPreformScene(sceneId), imported.modelId);
+          cache.write(job, metrics || { version: 1, massKg: null, dimensionsMm: null, confidence: 'unknown' });
         } finally {
           if (imported?.modelId) await deletePreformModel(sceneId, imported.modelId);
         }
@@ -2254,9 +2284,12 @@ async function measurePreformPlanningJobs({ jobs, scenePayload, packingConfig, b
       }
     }
   }
-  return { cache, jobs: jobs.map(job => ({ ...job,
-    planningEstimate: estimatePlanningCost(cache.read(job), { requiresCage: job.requiresCage,
-      modelSpacingMm: packingConfig.modelSpacingMm }) })) };
+  return { cache, jobs: jobs.map(job => {
+    const metrics = cache.read(job);
+    return { ...job, ...(metrics?.nativeFormCage ? { nativeFormCage: true, requiresCage: true } : {}),
+      planningEstimate: estimatePlanningCost(metrics, { requiresCage: job.requiresCage || metrics?.nativeFormCage,
+        modelSpacingMm: packingConfig.modelSpacingMm }) };
+  }) };
 }
 
 function uncoveredPreformPlanningContext(context, retainedBuilds) {
@@ -2895,13 +2928,7 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
     const sceneIds = opened.scenes.map((scene) => scene.scene_id);
     let targetId = sceneIds[targetIndex];
     const scene = await getPreformScene(targetId);
-    const modelNames = new Map((scene.models || []).map((model) => [model.name, model.id]));
-    const groupsByModel = new Map((scene.models || []).map(model => [model.id, model.group_id]));
-    let originalJobs = (builds[targetIndex].jobs || []).map((job) => ({ ...job, modelId: modelNames.get(job.instanceName),
-      ...(groupsByModel.get(modelNames.get(job.instanceName)) ? { cageModelId: groupsByModel.get(modelNames.get(job.instanceName)) } : {}) }));
-    if (scene.models.length !== originalJobs.length || modelNames.size !== originalJobs.length || originalJobs.some((job) => !job.modelId)) {
-      throw projectError('The saved parts could not be matched to the build contents. No changes were saved.', 502);
-    }
+    let originalJobs = restorePreformJobs(scene, builds[targetIndex].jobs || []);
     let addedCount = 0;
     let notFitCount = 0;
     let acceptedParts = [];
@@ -2920,11 +2947,7 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
       for (let index = 0; index < builds.length; index += 1) {
         if (index === targetIndex) continue;
         const saved = await getPreformScene(sceneIds[index]);
-        const names = new Set(builds[index].jobs.map((job) => job.instanceName));
-        if (saved.models?.length !== names.size || new Set(saved.models.map((model) => model.name)).size !== names.size
-          || saved.models.some((model) => !names.has(model.name))) {
-          throw projectError('The saved parts could not be matched to the build contents. No changes were saved.', 502);
-        }
+        restorePreformJobs(saved, builds[index].jobs);
       }
       const retainedNames = new Set(retained.flatMap((build) => build.jobs.map((job) => job.instanceName)));
       const pending = namePreformJobs([
@@ -2959,14 +2982,14 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
       const removeSkus = new Set(parts.map((part) => normalizeSku(part.sku)));
       const removed = originalJobs.filter((job) => job.purpose === 'overstock' && removeSkus.has(job.sku));
       if (!removed.length) throw projectError('No matching overstock parts were found in this build.', 400);
-      const removedIds = new Set(removed.map(job => job.modelId));
+      const removedIds = new Set(physicalJobs(scene, removed).map(job => job.modelId));
       for (const group of scene.groups || []) if (group.type === 'CAGE' && group.model_ids.some(id => removedIds.has(id))) {
         if (!group.model_ids.every(id => removedIds.has(id))) {
           throw projectError('This cage contains other parts. Repack the build before removing its overstock.');
         }
         await deletePreformModel(targetId, group.id);
       }
-      for (const job of removed) await deletePreformModel(targetId, job.modelId);
+      for (const id of removedIds) await deletePreformModel(targetId, id);
       builds[targetIndex] = await capturePreformBuildScene({
         buildId: sceneKey, buildDir: directory, sceneId: targetId,
         buildJobs: originalJobs.filter((job) => !removed.includes(job)),
@@ -2974,7 +2997,23 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
     } else if (operation === 'overstock' || operation === 'fill_queue') {
       const packingConfig = getPreformPackingConfig();
       let deferredAdditions = [];
-      if (operation === 'fill_queue' && additions.length) {
+      if (operation === 'overstock') {
+        // Fixed-quantity top-ups bypass planning, so inspect FORM sources
+        // before deciding whether to rebuild the target in a fresh scene.
+        const forms = new Map();
+        for (const job of [...additions, fillAddition].filter(Boolean)) {
+          if (getFileExtension(job.localPath) !== 'form') continue;
+          if (!forms.has(job.localPath)) {
+            const opened = await openFormModel(job.localPath, job.sku || job.title);
+            forms.set(job.localPath, Boolean(opened.cage));
+            await opened.cleanup();
+          }
+          if (forms.get(job.localPath)) {
+            if (job === fillAddition) throw projectError('Enter a quantity of whole cages for a supplied FORM cage.', 422);
+            job.nativeFormCage = job.requiresCage = true;
+          }
+        }
+      } else if (additions.length) {
         const measured = await measurePreformPlanningJobs({ jobs: additions,
           scenePayload: manifest.preformSceneSettings || {
             machine_type: scene.scene_settings.machine_type, material_code: scene.scene_settings.material_code,

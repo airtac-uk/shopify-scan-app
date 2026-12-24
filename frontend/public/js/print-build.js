@@ -366,6 +366,20 @@ function summarizeBuildContents(builds) {
   return [...rows.values()];
 }
 
+function renderBuildCage(cage, all) {
+  const label = escapeHtml(cage.label || cage.name || 'Cage');
+  const details = [`${all ? `Build ${escapeHtml(cage.buildIndex)} · ` : ''}<strong>${label}</strong>`];
+  if (cage.nativeForm) {
+    details.push('Native FORM cage');
+    if (Number.isSafeInteger(cage.quantity) && cage.quantity > 0) {
+      details.push(`${cage.quantity} ${cage.quantity === 1 ? 'part' : 'parts'} inside`);
+    }
+  }
+  if (Number.isFinite(cage.modelSpacingMm) && cage.modelSpacingMm > 0) details.push(`${cage.modelSpacingMm} mm minimum inside`);
+  if (Number.isFinite(cage.holeSizeMm) && cage.holeSizeMm > 0) details.push(`${cage.holeSizeMm} mm openings`);
+  return details.join(' · ');
+}
+
 function renderBuildContentsTable() {
   const build = currentBuild();
   if (!build) return;
@@ -384,8 +398,8 @@ function renderBuildContentsTable() {
     : savedProject.builds.length > 1
       ? `Showing ${build.count} parts in Build ${build.index}. All builds shows every SKU, including parts packed into the other ${savedProject.builds.length - 1} builds.`
       : `${build.count} parts in this build.`;
-  $('buildParts').innerHTML = `${cages.length ? `<p class="muted">Labelled cages: ${cages.map(cage => `${all ? `Build ${cage.buildIndex}: ` : ''}<strong>${escapeHtml(cage.label || cage.name)}</strong> · ${Number(cage.modelSpacingMm)} mm minimum inside · ${Number(cage.holeSizeMm)} mm openings`).join('; ')}.</p>` : ''}<table class="print-build-parts"><thead><tr><th>Part</th><th>Purpose</th><th>Qty</th><th>${all ? 'Builds' : ''}</th></tr></thead><tbody>${rows.map((part) => `
-    <tr><td><strong>${escapeHtml(part.sku || part.title)}</strong>${part.title && part.title !== part.sku ? `<small>${escapeHtml(part.title)}</small>` : ''}${part.requiresCage ? '<small>Caged · 1.5 mm minimum internal spacing</small>' : ''}${part.notes ? `<small>Instructions: ${escapeHtml(part.notes)}</small>` : ''}</td>
+  $('buildParts').innerHTML = `${cages.length ? `<p class="muted">${cages.map(cage => renderBuildCage(cage, all)).join('<br>')}</p>` : ''}<table class="print-build-parts"><thead><tr><th>Part</th><th>Purpose</th><th>Qty</th><th>${all ? 'Builds' : ''}</th></tr></thead><tbody>${rows.map((part) => `
+    <tr><td><strong>${escapeHtml(part.sku || part.title)}</strong>${part.title && part.title !== part.sku ? `<small>${escapeHtml(part.title)}</small>` : ''}${part.nativeFormCage ? '<small>Native FORM cage</small>' : part.requiresCage ? '<small>Caged · 1.5 mm minimum internal spacing</small>' : ''}${part.notes ? `<small>Instructions: ${escapeHtml(part.notes)}</small>` : ''}</td>
     <td>${part.purpose === 'overstock' ? 'Overstock' : 'Queued'}</td><td>${part.quantity}</td><td>${all
       ? `<div class="print-build-part-locations">${part.locations.map((location) => `<button type="button" data-build-contents-key="${escapeHtml(location.key)}" aria-label="View Build ${location.index}, containing ${location.quantity} of ${escapeHtml(part.sku || part.title)}">Build ${location.index} × ${location.quantity}</button>`).join('')}</div>`
       : part.purpose === 'overstock' && !isReturnedBuildProject()

@@ -41,7 +41,7 @@ function createPreformPartMetricsCache({ directory, profile, nativeVersion }) {
       ? [job.driveFileId, job.file?.modifiedTime || job.driveModifiedTime, job.file?.size || job.driveFileSize || stat.size]
       : [path.resolve(job.localPath), stat.size, stat.mtimeMs];
     return digest([profileKey, source, format, format === '.form' ? job.sku || job.title : job.orientation,
-      'native-detected-units-and-scale']);
+      format === '.form' ? 'native-form-with-cages' : 'native-detected-units-and-scale']);
   }
   function filename(id) { return path.join(directory, `${id}.json`); }
   function valid(value) {

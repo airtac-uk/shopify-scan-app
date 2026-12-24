@@ -56,41 +56,57 @@ function isProjectExport(id, projectId) {
 // Dashboard may preserve the PreForm instance name in either field. A cage
 // can have a separate frame record, which is never a copy of a queued model.
 function partsByInstance(build, run) {
-  const jobs = new Map();
+  // A matching scene ID alone cannot confirm the contents of a pre-caged FORM.
+  if (!run.parts?.length) return build.jobs.some(job => job.nativeCage) ? null : new Map();
+  const jobNames = new Set();
+  const models = new Map();
   const cages = new Set();
   for (const job of build.jobs) {
     const name = text(job.instanceName);
-    if (!name || jobs.has(name)) return null;
-    jobs.set(name, job);
+    if (!name || jobNames.has(name)) return null;
+    jobNames.add(name);
+    const members = job.nativeCage ? job.nativeCage.members : [job];
+    if (!Array.isArray(members) || !members.length) return null;
+    for (const member of members) {
+      const label = text(member?.instanceName);
+      if (!label || models.has(label)) return null;
+      models.set(label, { job, rawMeshHash: member.rawMeshHash });
+    }
     if (text(job.cageName)) cages.add(text(job.cageName));
   }
-  for (const name of cages) if (jobs.has(name)) return null;
+  for (const name of cages) if (models.has(name)) return null;
   const matched = new Map();
   const guids = new Set();
   const seen = new Set();
   for (const part of run.parts) {
     if (!part || (part.guid && guids.has(part.guid))) return null;
     if (part.guid) guids.add(part.guid);
-    const possible = new Set([text(part.name), text(part.displayName)].filter(name => jobs.has(name) || cages.has(name)));
+    const possible = new Set([text(part.name), text(part.displayName)].filter(name => models.has(name) || cages.has(name)));
     if (possible.size !== 1) return null;
     const [name] = possible;
     if (seen.has(name)) return null;
     seen.add(name);
     if (cages.has(name)) continue;
-    const job = jobs.get(name);
-    if (job.rawMeshHash && part.rawMeshHash && job.rawMeshHash !== part.rawMeshHash) return null;
-    matched.set(name, part);
+    const { job, rawMeshHash } = models.get(name);
+    if (rawMeshHash && part.rawMeshHash && rawMeshHash !== part.rawMeshHash) return null;
+    if (!matched.has(job)) matched.set(job, []);
+    matched.get(job).push(part);
   }
   if (!matched.size) return null;
-  if (matched.size !== jobs.size) {
+  // A native cage is one requested item. Its children must all be present
+  // in the same run, even when the cage itself is an overstock item.
+  for (const job of build.jobs) {
+    if (job.nativeCage && matched.get(job)?.length !== job.nativeCage.members.length) return null;
+  }
+  if (matched.size !== build.jobs.length) {
     // Dashboard can omit filler from a project export. Never infer that an
     // absent copy is printing or finished. Require all non-stock instances.
     const ids = runIds(run, [build]);
     if (!ids.length || !ids.every(id => isProjectExport(id, build.projectId))) return null;
     if (run.status !== 'FINISHED' && (!underway.has(run.status)
       || !build.jobs.some(job => job.purpose !== 'overstock'))) return null;
-    for (const [name, job] of jobs) {
-      if (!matched.has(name) && (job.purpose !== 'overstock' || !text(job.sku) || job.sourceType === 'custom')) return null;
+    for (const job of build.jobs) {
+      if (!matched.has(job) && (job.purpose !== 'overstock' || !text(job.sku) || job.sourceType === 'custom')) return null;
     }
   }
   return matched;
@@ -129,8 +145,7 @@ function matchFuseRun(run, builds) {
   const scenes = candidates.filter(b => ids.includes(b.buildId));
   if (scenes.length) {
     const [build] = scenes;
-    return scenes.length === 1 && compatible(run, build)
-      && (!parts.length || partsByInstance(build, run)) ? build : null;
+    return scenes.length === 1 && compatible(run, build) && partsByInstance(build, run) ? build : null;
   }
   // The project title can say "1 of N" even when the operator prints a later
   // scene. Only the actual model instances disambiguate these submissions.
@@ -169,9 +184,17 @@ function coverage(run, part, savedLayerCount) {
   return run.layer < startLayer ? 'notStarted' : 'partial';
 }
 
+function jobCoverage(run, models, savedLayerCount) {
+  if (!models) return coverage(run, models, savedLayerCount);
+  if (models.length === 1) return coverage(run, models[0], savedLayerCount);
+  const states = models.map(model => coverage(run, model, savedLayerCount));
+  if (states.includes('unknown')) return 'unknown';
+  return states.every(state => state === states[0]) ? states[0] : 'partial';
+}
+
 function getFuseAllocations(build, run = null) {
   const cards = new Map();
-  const parts = run?.parts?.length ? partsByInstance(build, run) : new Map();
+  const parts = run && partsByInstance(build, run);
   // A scene ID can survive a top-up. Without a parts list, only infer full
   // coverage if the saved layer count and timing also support that layout.
   const matched = run && parts && compatible(run, build, parts)
@@ -185,9 +208,9 @@ function getFuseAllocations(build, run = null) {
     }
     const card = cards.get(queueItemId);
     // An omitted model is unknown, distinct from a whole run lacking part data.
-    const part = parts?.size ? parts.get(text(job.instanceName)) ?? null : undefined;
-    if (matched && part === null) card.omitted = (card.omitted || 0) + 1;
-    const state = coverage(matched, part, build.layerCount);
+    const models = parts?.size ? parts.get(job) ?? null : undefined;
+    if (matched && models === null) card.omitted = (card.omitted || 0) + 1;
+    const state = jobCoverage(matched, models, build.layerCount);
     card.quantity++;
     card[state]++;
   }

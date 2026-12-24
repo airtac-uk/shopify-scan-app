@@ -41,6 +41,7 @@ function fixture({ existing = [], failStart = false, badChecksum = false, badSes
       : name === './preformNativeValidation' ? require('../preformNativeValidation')
       : name === './preformPackingValidation' ? require('../preformPackingValidation')
       : name === './preformCaging' ? require('../preformCaging')
+      : name === './preformNativeCage' ? require('../preformNativeCage')
       : name === './preformCageTopUp' ? require('../preformCageTopUp')
       : name === './preformCagePolicy' ? require('../preformCagePolicy')
       : name === './preformPartMetrics' ? require('../preformPartMetrics')

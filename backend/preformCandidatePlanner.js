@@ -33,6 +33,7 @@ const purpose = job => job?.purpose === 'overstock' ? 'overstock' : 'queued';
 const sourceKey = job => String(job?.planningEstimate?.key || job?.planningEstimate?.sourceKey
   || job?.driveFileId || job?.localPath || job?.customFileUrl || job?.sku || jobName(job) || '');
 function getPreformCageCohortKey(job = {}) {
+  if (job.nativeFormCage) return JSON.stringify(['supplied', job.instanceName]);
   const custom = isCustomPreformFile(job);
   const identity = custom ? getCustomPreformFileKey(job) : normalizeSku(job.sku) || sourceKey(job);
   const file = job.file || job.driveFile || {};

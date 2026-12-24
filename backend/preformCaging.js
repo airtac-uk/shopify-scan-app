@@ -1,6 +1,7 @@
 const { CAGE_POLICY, planCageBatches, isCompactCageLayout } = require('./preformCagePolicy');
 const { reportPreformProgress } = require('./preformProgress');
 const { getPreformCageCohortKey } = require('./preformCandidatePlanner');
+const { physicalJobs } = require('./preformNativeCage');
 
 const CAGE_PACK_SEEDS = [42, 43, 44];
 
@@ -32,8 +33,9 @@ function createPreformCaging({ request, getScene, importModel, deleteModel,
     const models = namedEntries(scene.models, 'model');
     const groups = namedEntries(scene.groups, 'group');
     return jobs.map(job => {
-      const model = models.get(job.instanceName);
       const group = job.cageName ? groups.get(job.cageName) : null;
+      if (job.nativeCage && group) return { ...job, modelId: group.id, cageModelId: group.id };
+      const model = models.get(job.instanceName);
       if (!model || job.cageName && (!group || group.type !== 'CAGE'
         || !group.model_ids.includes(model.id) || model.group_id !== group.id)) {
         throw fail('PreForm did not retain the complete named parts and cages when reopening the build. No changes were saved.');
@@ -43,6 +45,7 @@ function createPreformCaging({ request, getScene, importModel, deleteModel,
     });
   }
   function describeCages(scene, jobs) {
+    jobs = physicalJobs(scene, jobs);
     return (scene.groups || []).filter(group => group.type === 'CAGE').map(group => {
       const ids = new Set(group.model_ids || []);
       const members = jobs.filter(job => ids.has(job.modelId));
@@ -60,6 +63,9 @@ function createPreformCaging({ request, getScene, importModel, deleteModel,
       && /fit|volume|too (?:large|big)/i.test(error.data?.error?.message || error.message || '');
   }
   function checkCageMembers(members, models, stage, checkEnvelope = true) {
+    // Supplied layouts are checked against their original rigid arrangement
+    // in physicalJobs, instead of applying the generated layout heuristic.
+    if (members[0].nativeCage) return;
     const name = members[0].cageName;
     if (!isCompactCageLayout(members.map(job => models.get(job.modelId)), { partLabel: name, checkEnvelope })) {
       throw fail(`The contents of ${name} separated during ${stage}. No build was saved.`, 'PREFORM_PACKING_INVALID');
@@ -72,8 +78,9 @@ function createPreformCaging({ request, getScene, importModel, deleteModel,
     if (before.models?.length || before.groups?.length) {
       throw fail('Caged build preparation needs a fresh scene. Rebuild the complete build from its source parts.', 'PREFORM_CAGE_FRESH_SCENE_REQUIRED');
     }
-    const cagedJobs = jobs.filter(job => job.requiresCage);
-    if (cagedJobs.length && typeof refreshScene !== 'function') {
+    const supplied = jobs.filter(job => job.nativeFormCage);
+    const cagedJobs = jobs.filter(job => job.requiresCage && !job.nativeFormCage);
+    if ((cagedJobs.length || supplied.length) && typeof refreshScene !== 'function') {
       throw fail('Native cages must be saved and reopened before packing. No changes were saved.', 'PREFORM_CAGE_REFRESH_REQUIRED');
     }
     if (!Number.isInteger(maxPartsPerCage) || maxPartsPerCage < 1 || maxPartsPerCage > 1000) {
@@ -102,7 +109,7 @@ function createPreformCaging({ request, getScene, importModel, deleteModel,
         scene_id: sceneId, model_ids: [unit.modelId], lock: lockMode,
       });
       const models = new Map(refreshed.models.map(model => [model.id, model]));
-      if (units.some(unit => unit.members.some(job => models.get(job.modelId)?.lock !== lockMode))) {
+      if (physicalJobs(refreshed, units.flatMap(unit => unit.members)).some(job => models.get(job.modelId)?.lock !== lockMode)) {
         throw fail('PreForm did not retain the saved orientation locks for the cage contents. No changes were saved.');
       }
       for (const unit of units) checkCageMembers(unit.members, models, 'scene reopening');
@@ -211,6 +218,13 @@ function createPreformCaging({ request, getScene, importModel, deleteModel,
       // copies without arranging them. Reopen this complete final scene.
       await checkpoint();
     }
+    for (const source of supplied) {
+      const job = await importJob(source);
+      if (!job.nativeCage || names.has(job.cageName)) throw fail('The supplied FORM cage could not be identified.');
+      names.add(job.cageName);
+      units.push({ modelId: job.cageModelId, members: [job] });
+      await checkpoint();
+    }
     const cohorts = new Map();
     for (const job of cagedJobs) {
       const key = getPreformCageCohortKey(job);
@@ -226,7 +240,7 @@ function createPreformCaging({ request, getScene, importModel, deleteModel,
         offset += count;
       }
     }
-    for (const job of jobs.filter(job => !job.requiresCage)) ordinary.push(await importJob(job));
+    for (const job of jobs.filter(job => !job.requiresCage && !job.nativeFormCage)) ordinary.push(await importJob(job));
     if (units.length && ordinary.length) await checkpoint();
     const allUnits = [...ordinary.map(job => ({ modelId: job.modelId, members: [job] })), ...units];
     reportPreformProgress({ stage: 'packing' });
@@ -239,14 +253,14 @@ function createPreformCaging({ request, getScene, importModel, deleteModel,
     for (const unit of partition.overflowJobs) {
       // Removing a cage ungroups its children. Delete both the parked root and
       // every child so none can accidentally enter the valid saved scene.
+      const children = unit.members[0].nativeCage ? physicalJobs(await getScene(sceneId), unit.members) : unit.members;
       if (unit.members[0].cageModelId) await deleteModel(sceneId, unit.modelId);
-      for (const job of unit.members) {
-        await deleteModel(sceneId, job.modelId);
-        overflowJobs.push(cleanCageJob(job));
-      }
+      for (const job of children) await deleteModel(sceneId, job.modelId);
+      overflowJobs.push(...unit.members.map(cleanCageJob));
     }
-    const fitted = partition.buildJobs.flatMap(unit => unit.members);
+    const buildJobs = partition.buildJobs.flatMap(unit => unit.members);
     const after = await getScene(sceneId), byId = new Map(after.models.map(model => [model.id, model]));
+    const fitted = physicalJobs(after, buildJobs);
     if (fitted.some(job => job.requiresCage && byId.get(job.modelId)?.lock !== lockMode)) {
       throw fail('PreForm did not retain the saved orientation locks for the cage contents. No changes were saved.');
     }
@@ -260,7 +274,7 @@ function createPreformCaging({ request, getScene, importModel, deleteModel,
       if (unit.members[0].cageModelId) checkCageMembers(unit.members, byId, 'final packing', false);
     }
     if (typeof validateScene === 'function') await validateScene({ sceneId, scene: after, jobs: fitted, packingConfig });
-    return { sceneId, buildJobs: fitted, overflowJobs };
+    return { sceneId, buildJobs, overflowJobs };
   }
   return { pack, describeCages, selectionIds, remapJobs };
 }

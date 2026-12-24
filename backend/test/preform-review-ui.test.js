@@ -114,6 +114,26 @@ test('the review page displays persistent failure warnings without hiding its sa
   assert.match(f.element('buildReviewDownload').textContent, /⚠ Download failed build for review/);
 });
 
+test('native FORM cages show their contents without guessing dimensions or multiplying the requested quantity', () => {
+  const f = fixture('print-build.js');
+  const initial = project();
+  initial.builds[0].cages = [{ name: 'Small <parts>', nativeForm: true, quantity: 16 }];
+  initial.builds[0].parts = [{ sku: 'KIT', quantity: 1, requiresCage: true, nativeFormCage: true }];
+  initial.builds.push({ ...initial.builds[0], key: 'scene-2', index: 2,
+    cages: [{ label: 'Pins ×2', quantity: 2, modelSpacingMm: 1.5, holeSizeMm: 2 }],
+    parts: [{ sku: 'PINS', quantity: 2, requiresCage: true }], count: 2 });
+  f.setProject(initial);
+  const html = f.element('buildParts').innerHTML;
+  assert.match(html, /Small &lt;parts&gt;.*Native FORM cage.*16 parts/);
+  assert.doesNotMatch(html, /NaN|undefined|\bmm\b|<parts>/);
+  assert.match(html, /KIT<\/strong><small>Native FORM cage<\/small>[\s\S]*<td>1<\/td>/);
+  f.run("buildContentsScope = 'all'; renderBuildContentsTable();");
+  const combined = f.element('buildParts').innerHTML;
+  assert.match(combined, /Build 1.*Native FORM cage.*16 parts/);
+  assert.match(combined, /Build 2.*Pins ×2.*1\.5 mm minimum inside.*2 mm openings/);
+  assert.doesNotMatch(combined, /NaN|undefined/);
+});
+
 test('a partial review-page update is a warning rather than green success, while a verified update clears the warning', async () => {
   const f = fixture('print-build.js');
   f.setProject();

@@ -104,6 +104,50 @@ test('one frame per named cage is ignored without crediting duplicate, conflicti
   assert.equal(match({}, [collision]), null);
 });
 
+const nativeCageJob = {
+  instanceName: 'Small parts 1/1', sku: 'SMALL', queueItemIds: [9], cageName: 'Small parts x16',
+  nativeCage: { members: Array.from({ length: 16 }, (_, i) => ({ instanceName: 'Piece ' + (i + 1), rawMeshHash: 'piece' })) },
+};
+const cageScene = { ...first, jobs: [nativeCageJob] };
+const children = nativeCageJob.nativeCage.members.map((member, i) => ({
+  guid: 'piece-' + i, name: 'Source.form', displayName: member.instanceName, rawMeshHash: 'piece',
+  startLayer: 10 + i * 10, endLayer: 15 + i * 10,
+}));
+
+test('a pre-caged FORM counts once, tracking all member layers independently of record order or frame', () => {
+  const frame = { name: nativeCageJob.cageName, startLayer: 0, endLayer: 199 };
+  for (const parts of [children, [frame, ...children.slice().reverse()]]) {
+    assert.equal(match({ parts }, [cageScene]), cageScene);
+    for (const [layer, state] of [[5, 'notStarted'], [96, 'partial'], [165, 'partial'], [166, 'fullyPrinted']]) {
+      const [card] = getFuseAllocations(cageScene, { ...run, parts, layer });
+      assert.equal(card.quantity, 1);
+      assert.equal(card[state], 1);
+    }
+    const [done] = getFuseAllocations(cageScene, { ...run, parts, status: 'FINISHED', layer: 199 });
+    assert.deepEqual([done.quantity, done.fullyPrinted], [1, 1]);
+  }
+  const uncertain = [{ ...children[0], endLayer: null }, ...children.slice(1)];
+  assert.equal(getFuseAllocations(cageScene, { ...run, parts: uncertain, layer: 190 })[0].unknown, 1);
+});
+
+test('a native cage requires every unique member in one run, even with an exact scene ID or overstock flag', () => {
+  const done = { ...run, name: first.buildId, status: 'FINISHED', layer: 199 };
+  for (const parts of [[], [{ name: nativeCageJob.cageName }], [{ name: nativeCageJob.instanceName }],
+    children.slice(1), children.slice(0, 1), [...children.slice(1), { ...children[1], guid: 'extra' }],
+    [{ ...children[0], rawMeshHash: 'changed' }, ...children.slice(1)],
+    [{ ...children[0], displayName: 'Piece 1b' }, ...children.slice(1)]]) {
+    assert.equal(matchFuseRun({ ...done, parts }, [cageScene]), null);
+    assert.equal(getFuseAllocations(cageScene, { ...done, parts })[0].unknown, 1);
+  }
+  const mixed = { ...second, jobs: [...copies, { ...nativeCageJob, purpose: 'overstock' }] };
+  assert.equal(match({ parts: [...run.parts, ...children.slice(1)] }, [mixed]), null);
+  const active = { ...run, parts: [...run.parts, ...children] };
+  assert.equal(matchFuseRun(active, [mixed]), mixed);
+  assert.deepEqual(getFuseAllocations(mixed, active).map(c => [c.queueItemId, c.quantity]), [[4, 2], [7, 1], [9, 1]]);
+  const duplicate = { ...nativeCageJob, nativeCage: { members: [...nativeCageJob.nativeCage.members, { instanceName: 'Piece 1' }] } };
+  assert.equal(match({ parts: children }, [{ ...first, jobs: [duplicate] }]), null);
+});
+
 const stockJob = n => ({ purpose: 'overstock', sku: 'PIN', instanceName: 'Overstock PIN ' + n + '/3', queueItemIds: [8] });
 const withStock = { ...second, jobs: [...copies, ...[1, 2, 3].map(stockJob)] };
 const edited = {
