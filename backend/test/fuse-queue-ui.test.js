@@ -49,24 +49,23 @@ function queue(data, key = 'sls') {
   return { state, element, html: id => element(id).innerHTML, load: context.fetchPrintQueue };
 }
 
-test('SLS renders each allocation, its layer coverage and any unmatched copies in the tracker and on cards', async () => {
+test('SLS renders each allocation, its layer coverage and any unmatched copies only on queue cards', async () => {
   const builds = [build, { ...build, buildNumber: '23/12 · 2 of 4', printer: 'SLS-2', status: 'PAUSED',
     quantity: 2, layer: 0, fullyPrinted: 0, partial: 0, notStarted: 0, unknown: 2 }];
-  const { load, element, html } = queue({ items: [{ ...custom, fuseTracking: { builds } }], fuseTracking: live });
+  const { load, html } = queue({ items: [{ ...custom, fuseTracking: { builds } }], fuseTracking: live });
   await load();
-  assert.equal(element('fuseCustomCount').textContent, '1 job · 6 parts');
-  assert.match(html('fuseCustomList'), /Qty 6 · Queue stage <b>Printing/);
-  assert.match(html('fuseCustomList'), /1 of 6 through final layer/);
-  assert.match(html('fuseCustomList'), /project=one%2Ftwo&amp;scene=build%20%231/);
+  const page = fs.readFileSync(path.join(__dirname, '../../frontend/public/print_queue.html'), 'utf8');
+  assert.doesNotMatch(page, /fuseCustomList|fuseCustomParts|Custom parts/);
+  assert.doesNotMatch(html('fusePrinters'), /adapter/);
+  assert.match(html('printQueueBoard'), /1 of 6 through final layer/);
+  assert.match(html('printQueueBoard'), /project=one%2Ftwo&amp;scene=build%20%231/);
   const stages = Array.from(html('printQueueBoard').matchAll(/data-print-drop-stage="([^"]+)"/g), m => m[1]);
   assert.deepEqual(stages, ['needs_printed', 'in_build', 'printing', 'pre_dye', 'post_dye', 'complete']);
-  for (const id of ['fuseCustomList', 'printQueueBoard']) {
-    assert.match(html(id), /adapter &lt;left&gt;\.stl/);
-    assert.match(html(id), /×3.*\/print_build\.html\?project=one%2Ftwo.*Build 23\/12 · 1 of 4[\s\S]*Workshop A[\s\S]*SLS-1/);
-    assert.match(html(id), /Layer 32 \/ 80.*1\/3 through final layer · inspect · 1 partial · 1 not started/);
-    assert.match(html(id), /×2.*2 of 4[\s\S]*Workshop B[\s\S]*Paused.*Layer 0 \/ 80.*2 unknown/);
-    assert.match(html(id), /×1 · No matched build · Printer unassigned/);
-  }
+  assert.match(html('printQueueBoard'), /adapter &lt;left&gt;\.stl/);
+  assert.match(html('printQueueBoard'), /×3.*\/print_build\.html\?project=one%2Ftwo.*Build 23\/12 · 1 of 4[\s\S]*Workshop A[\s\S]*SLS-1/);
+  assert.match(html('printQueueBoard'), /Layer 32 \/ 80.*1\/3 through final layer · inspect · 1 partial · 1 not started/);
+  assert.match(html('printQueueBoard'), /×2.*2 of 4[\s\S]*Workshop B[\s\S]*Paused.*Layer 0 \/ 80.*2 unknown/);
+  assert.match(html('printQueueBoard'), /×1 · No matched build · Printer unassigned/);
 });
 
 test('an old rework flag cannot put the PreForm exclusion badge on a prototype', async () => {
@@ -77,11 +76,10 @@ test('an old rework flag cannot put the PreForm exclusion badge on a prototype',
 });
 
 test('the normal queue poll refreshes all Fuse printers even if no cards changed and flags a lost connection', async () => {
-  const { state, html, element } = queue({ items: [], fuseTracking: live });
+  const { state, html } = queue({ items: [], fuseTracking: live });
   state.start();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(state.delay, 30000);
-  assert.equal(element('fuseCustomParts').hidden, true);
   const fleet = html('fusePrinters');
   assert.equal(fleet.match(/class="fuse-printer"/g).length, 4);
   assert.match(fleet, /Workshop A.*Printing[\s\S]*Layer 32 \/ 80/);
@@ -107,8 +105,7 @@ test('manual jobs remain visible without credentials, complete cards and catalog
   await load();
   assert.match(html('fusePrinters'), /Not connected[\s\S]*Set up &lt;credentials&gt;/);
   assert.doesNotMatch(html('fusePrinters'), /class="fuse-printer"/);
-  assert.match(html('fuseCustomList'), /Manual.step[\s\S]*Needs Printed[\s\S]*Manual preparation · No matched build · Printer unassigned/);
-  assert.doesNotMatch(html('fuseCustomList'), /Done\.3mf|CATALOG/);
+  assert.match(html('printQueueBoard'), /Manual.step[\s\S]*Manual preparation · No matched build · Printer unassigned/);
   assert.match(html('printQueueBoard'), /CATALOG[\s\S]*SLS-1[\s\S]*Done\.3mf[\s\S]*SLS-1/);
 });
 
@@ -120,11 +117,8 @@ test('unconfirmed runs cannot claim that a part has passed its final layer', asy
   ];
   const { load, html } = queue({ items, fuseTracking: live });
   await load();
-  assert.match(html('fuseCustomList'), /adapter[\s\S]*backlog/);
-  for (const id of ['fuseCustomList', 'printQueueBoard']) {
-    assert.match(html(id), /Printer unassigned[\s\S]*Unconfirmed[\s\S]*Verify this run/);
-    assert.doesNotMatch(html(id), /through final layer/);
-  }
+  assert.match(html('printQueueBoard'), /Printer unassigned[\s\S]*Unconfirmed[\s\S]*Verify this run/);
+  assert.doesNotMatch(html('printQueueBoard'), /through final layer/);
 });
 
 test('FDM keeps On printer and three columns without Fuse tracking', async () => {

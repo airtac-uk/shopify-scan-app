@@ -140,42 +140,15 @@ html.theme-light [data-print-queue-key="sls"] {
   border-radius: 8px;
 }
 .fuse-printer > div:first-child { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 2px 8px; }
-.fuse-custom {
-  margin-top: 8px;
-  border: 1px solid #d6953f94;
-  border-left: 4px solid #e9a344;
-  border-radius: 8px;
-  background: #d6953f09;
-}
-.fuse-custom .fuse-heading { background: #d6953f1c; color: var(--fuse-amber); }
-.fuse-custom-list { max-height: min(35vh, 360px); overflow: auto; }
-.fuse-custom-job {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 2.5fr);
-  align-items: center;
-  gap: 10px;
-  padding: 8px 12px;
-  border-top: 1px solid var(--fuse-line);
-}
-.fuse-custom-job > div:first-child strong { font-size: 15px; }
 .fuse-custom-progress { color: var(--fuse-active); font-weight: 700; }
 .fuse-allocations > * + * { margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--fuse-line); }
-.fuse-custom .fuse-allocation {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.7fr);
-  gap: 10px;
-  align-items: center;
-}
 .fuse-allocation b { color: var(--fuse-active); margin-right: 4px; }
 .print-queue-card .fuse-allocations { border-left: 2px solid var(--fuse-active); padding-left: 8px; }
 .print-queue-card--custom .fuse-allocations { border-color: var(--fuse-amber); }
 @media (max-width: 960px) {
   .fuse-printers { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .fuse-custom-job { grid-template-columns: minmax(0, 1fr); gap: 4px; }
-  .fuse-custom-job > div:first-child { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 12px; }
 }
 @media (max-width: 600px) {
-  .fuse-custom .fuse-allocation { display: flex; flex-wrap: wrap; gap: 2px 12px; }
   .fuse-heading .fuse-hint { margin-left: 0; }
   .fuse-printer { padding: 6px 8px; }
 }

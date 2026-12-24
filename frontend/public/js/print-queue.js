@@ -1180,9 +1180,7 @@ function renderCustomProgress(item) {
 function renderFuseTracking() {
   const panel = document.getElementById('fuseTracking');
   if (!panel) return;
-  const custom = printQueueItems.filter(item => item.sourceType === 'custom' && item.stageKey !== 'complete')
-    .sort((a, b) => Number(b.stageKey === 'printing') - Number(a.stageKey === 'printing'));
-  panel.hidden = !fuseTracking && !custom.length;
+  panel.hidden = !fuseTracking;
   if (panel.hidden) return;
 
   const { status, message, syncedAt, printers = [] } = fuseTracking || {};
@@ -1195,20 +1193,6 @@ function renderFuseTracking() {
       ${syncedAt ? `<span class="fuse-hint">Last sync ${formatTimestamp(syncedAt)}</span>` : ''}
     </header>
     ${printers.length ? `<div class="fuse-printers">${printers.map(renderFusePrinter).join('')}</div>` : ''}`;
-
-  document.getElementById('fuseCustomParts').hidden = !custom.length;
-  if (!custom.length) return;
-  const quantity = custom.reduce((sum, item) => sum + Number(item.quantity), 0);
-  document.getElementById('fuseCustomCount').textContent = `${formatJobQuantity(custom.length)} · ${formatPartQuantity(quantity)}`;
-  document.getElementById('fuseCustomList').innerHTML = custom.map(item => `
-    <article class="fuse-custom-job">
-      <div>
-        <strong>${escapeHtml(item.customFileName || getItemLabel(item))}</strong>
-        <span class="fuse-hint">Qty ${escapeHtml(item.quantity)} · Queue stage <b>${escapeHtml(getStageLabel(item.stageKey))}</b></span>
-        ${renderCustomProgress(item)}
-      </div>
-      ${renderFuseAllocations(item)}
-    </article>`).join('');
 }
 
 function renderQueueCard(item) {
@@ -1423,6 +1407,7 @@ function renderQueueCard(item) {
         ${parentMeta}
       </div>
       ${childRows}
+      ${isPrototype ? renderCustomProgress(item) : ''}
       ${PRINT_QUEUE_KEY === 'sls' ? renderFuseAllocations(item) : ''}
       ${renderFdmRequestSources(item)}
       ${renderFdmQueueProgress(item)}
