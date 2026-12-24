@@ -73,6 +73,8 @@ function createFuseTracking({ store, env = process.env, now = Date.now, log = co
       if (fleet.printers.length < 4 || fleet.printers.some(p => p.missing)) {
         message = 'Found ' + fleet.printers.filter(p => !p.missing).length + ' of 4 Fuse printers. Check Dashboard access and serials.';
       }
+      const delayed = fleet.printers.filter(p => p.historyUnavailable).map(p => p.name || p.serial);
+      if (delayed.length) message = (message + ' Print history delayed for ' + delayed.join(', ') + '.').trim();
     }
     return { fleet: { ...fleet, status, message }, items };
   }

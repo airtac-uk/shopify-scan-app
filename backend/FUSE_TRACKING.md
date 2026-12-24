@@ -6,7 +6,7 @@ The web backend reads printer status and print history from the [Formlabs Web AP
 
 1. Use the [Dashboard Developer tab](https://dashboard.formlabs.com/#developer) for the account that can see the workshop printers. Store the client ID and one-time secret as `FORMLABS_CLIENT_ID` and `FORMLABS_CLIENT_SECRET` in the web service's environment. Keep the values out of Git, logs and the PreForm worker.
 2. The app discovers up to four physical Fuse printers. To select particular machines, set `FORMLABS_FUSE_SERIALS` to their comma-separated serials. Set `FORMLABS_SHOP` to the connected Shopify domain when several shops share the database.
-3. After deployment, check **Print Queue → Fuse printers** for the expected devices and last sync. The backend polls once a minute, reads the current run and up to 20 recent prints per machine, and retries failed syncs. The queue refreshes every 30 seconds. SQLite retains the last fleet snapshot and matched run totals. Cached data is marked when out of date.
+3. After deployment, check **Print Queue → Fuse printers** for the expected devices and last sync. The backend polls once a minute, reads the current run and up to five recent prints per machine, and retries failed syncs. The queue refreshes every 30 seconds. SQLite retains the last fleet snapshot and matched run totals. Cached data is marked when out of date.
 
 ## Workshop use
 

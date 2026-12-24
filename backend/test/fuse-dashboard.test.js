@@ -60,13 +60,25 @@ test('finds four physical Fuses and polls each once, merging live layers with pe
     grant_type: 'client_credentials', client_id: env.FORMLABS_CLIENT_ID, client_secret: env.FORMLABS_CLIENT_SECRET,
   });
   assert.deepEqual(reads.map(c => c.url), [host + 'printers/',
-    ...printers.map(p => host + 'printers/' + p.serial + '/prints/?per_page=20')]);
+    ...printers.map(p => host + 'printers/' + p.serial + '/prints/?per_page=5')]);
   for (const call of reads) {
     assert.equal(call.method, 'GET');
     assert.equal(call.headers.Authorization, 'Bearer test-token');
     assert.equal(call.redirect, 'error');
-    assert.ok(call.timeout > 0);
+    assert.equal(call.timeout, 25000);
   }
+});
+
+test('a slow printer history still leaves all live statuses and other printers available', async () => {
+  const current = { guid: 'running', status: 'PRINTING', currently_printing_layer: 12 };
+  const slow = { ...device, printer_status: { current_print_run: current } };
+  const timeout = Object.assign(new Error('timeout'), { type: 'request-timeout' });
+  const data = await fixture([token, [slow, { ...device, serial: 'West' }], timeout,
+    { results: [{ guid: 'done', status: 'FINISHED' }] }]).fetchFleet();
+  assert.equal(data.printers[0].historyUnavailable, true);
+  assert.equal(data.printers[1].historyUnavailable, false);
+  assert.deepEqual(data.runs.map(r => r.guid), ['running', 'done']);
+  assert.equal(data.runs[0].layer, 12);
 });
 
 test('keeps live and previous runs even when history lags, retaining unidentified part slots', async () => {

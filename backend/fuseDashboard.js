@@ -3,6 +3,7 @@
 const fetch = require('node-fetch');
 
 const BASE = 'https://api.formlabs.com/developer/v1/';
+const RECENT_RUNS = 5;
 const text = value => typeof value === 'string' ? value.trim() : '';
 const timestamp = value => Number.isFinite(Date.parse(text(value))) ? new Date(value).toISOString() : null;
 const layer = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
@@ -52,8 +53,9 @@ function createFuseDashboardClient({ env = process.env, fetchImpl = fetch, now =
     if (now() < retryAt) throw throttled();
     let response;
     try {
-      response = await fetchImpl(BASE + path, { timeout: 8000, size: 16 * 1024 * 1024, redirect: 'error', ...options });
-    } catch (_) {
+      response = await fetchImpl(BASE + path, { timeout: 25000, size: 16 * 1024 * 1024, redirect: 'error', ...options });
+    } catch (err) {
+      if (err.type === 'request-timeout') throw error('Formlabs Dashboard timed out. Retrying automatically.', 504);
       throw error('Could not reach Formlabs Dashboard. Check the connection.', 503);
     }
     if (!response.ok) {
@@ -123,10 +125,19 @@ function createFuseDashboardClient({ env = process.env, fetchImpl = fetch, now =
       const active = normalizeRun(state?.current_print_run, serial);
       // Poll each printer separately so a busy queue cannot crowd out the others.
       // Only the history response includes individual parts' start and end layers.
-      const history = await get(`printers/${encodeURIComponent(serial)}/prints/?per_page=20`);
+      // Full Fuse beds can contain hundreds of models. Keep the response
+      // small and retain live printer status if one history request times out.
+      let history, historyUnavailable = false;
+      try {
+        history = await get(`printers/${encodeURIComponent(serial)}/prints/?per_page=${RECENT_RUNS}`);
+      } catch (err) {
+        if (err.status !== 504) throw err;
+        historyUnavailable = true;
+        history = { results: [] };
+      }
       if (!Array.isArray(history?.results)) throw error('Formlabs returned an invalid print history.');
       const records = new Map();
-      for (const raw of [device.previous_print_run, ...history.results.slice(0, 20)]) {
+      for (const raw of [device.previous_print_run, ...history.results.slice(0, RECENT_RUNS)]) {
         const run = normalizeRun(raw, serial);
         if (run) records.set(run.guid, run);
       }
@@ -138,7 +149,7 @@ function createFuseDashboardClient({ env = process.env, fetchImpl = fetch, now =
           layer: active.layer ?? matching?.layer ?? null, layerCount: active.layerCount ?? matching?.layerCount ?? null,
           parts: matching?.parts.length ? matching.parts : active.parts });
       }
-      printers.push({ serial, name: text(device.alias) || serial, status, online, lastSeenAt, missing: false,
+      printers.push({ serial, name: text(device.alias) || serial, status, online, lastSeenAt, missing: false, historyUnavailable,
         activeRunGuid: active && !TERMINAL.has(records.get(active.guid).status) ? active.guid : null });
       runs.push(...records.values());
     }
