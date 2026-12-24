@@ -31,6 +31,21 @@ test('current sheet flags override stored flags when an existing queue is review
   assert.equal(old[0].isRework, false);
 });
 
+test('catalogue rework never excludes an uploaded prototype or its legacy file from PreForm', () => {
+  const upload = { sku: 'A', isRework: true, customFileName: 'A.stl', customFileUrl: 'drive://original' };
+  for (const sourceType of ['custom', 'proto', 'prototype', undefined]) {
+    const card = { ...upload, sourceType };
+    const [current] = applySheetReworkFlags({ items: [card], skuMap });
+    assert.equal(current.sourceType, 'custom');
+    assert.equal(current.isRework, false);
+    assert.equal(isPreformQueueItemEligible(card), true);
+    assert.equal(isPreformQueueItemEligible({ ...card, customFileName: 'A.stp' }), false);
+  }
+  const [catalog] = applySheetReworkFlags({ items: [{ ...upload, sourceType: 'catalog' }], skuMap });
+  assert.equal(catalog.isRework, true);
+  assert.equal(isPreformQueueItemEligible(catalog), false);
+});
+
 test('flagged rework parts of other types still enter the queue for manual processing', () => {
   const map = new Map([['CNC', { sku: 'CNC', type: 'CNC', rework: 'Yes' }]]);
   const [item] = buildPrintQueueItemsForCatalogSku({ skuMap: map, sku: 'CNC', quantity: 2 });
@@ -47,6 +62,11 @@ test('parent and child flags persist while ordinary stage, quantity and put-away
   vm.runInContext(fs.readFileSync(path.join(backend, 'sessionsStore.js'), 'utf8'), context);
   t.after(() => db.close());
   const store = context.module.exports;
+  const [proto] = store.addPrintQueueItems({ shop: 'shop-a', items: [{ sourceType: 'custom',
+    title: 'A', sku: 'A', customFileName: 'A.stl', customFileUrl: 'drive://A', isRework: true }] });
+  assert.equal(db.prepare('SELECT isRework FROM print_queue_items WHERE id=?').get(proto.id).isRework, 0);
+  db.prepare('UPDATE print_queue_items SET isRework=1 WHERE id=?').run(proto.id);
+  assert.equal(store.getPrintQueueItem({ shop: 'shop-a', id: proto.id }).isRework, false);
   const [item] = buildPrintQueueItemsForCatalogSku({ skuMap, sku: 'A', quantity: 3 });
   item.childItems[0].isRework = true;
   const [saved] = store.addPrintQueueItems({ shop: 'shop-a', items: [item], createdBy: 'operator' });

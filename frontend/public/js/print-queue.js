@@ -29,6 +29,7 @@ const PRINT_QUEUE_STAGE_CONFIGS = {
   sls: [
     { key: 'needs_printed', label: 'Needs Printed' },
     { key: 'in_build', label: 'In Build' },
+    { key: 'printing', label: 'Printing' },
     { key: 'pre_dye', label: 'Pre Dye' },
     { key: 'post_dye', label: 'Post Dye' },
     { key: 'complete', label: 'Complete' },
@@ -40,14 +41,9 @@ const PRINT_QUEUE_STAGE_CONFIGS = {
   ],
 };
 
-let printQueueStages = PRINT_QUEUE_STAGE_CONFIGS[PRINT_QUEUE_KEY] || [
-  { key: 'needs_printed', label: 'Needs Printed' },
-  { key: 'in_build', label: 'In Build' },
-  { key: 'pre_dye', label: 'Pre Dye' },
-  { key: 'post_dye', label: 'Post Dye' },
-  { key: 'complete', label: 'Complete' },
-];
+let printQueueStages = PRINT_QUEUE_STAGE_CONFIGS[PRINT_QUEUE_KEY];
 let printQueueItems = [];
+let fuseTracking = null;
 let printCatalogItems = [];
 let printCatalogAddedFeedback = new Map();
 let printCatalogAddingSku = '';
@@ -1097,8 +1093,128 @@ function blockManagedFdmTargetAction(item) {
   return blockPrinterManagedFdmAction(item);
 }
 
+function renderFuseStatus(value) {
+  const status = String(value || 'unknown').replace(/_/g, ' ').toLowerCase();
+  const stale = ['stale', 'error'].includes(fuseTracking?.status);
+  const caution = /abort|fail|error|pause|cancel|offline|missing|unknown|unmatched|unconfirmed/.test(status);
+  const tone = caution || stale ? 'fuse-warning' : status === 'printing' ? 'fuse-printing' : '';
+  const label = status[0].toUpperCase() + status.slice(1);
+  return `<strong class="${tone}">${stale ? 'Last reported · ' : ''}${escapeHtml(label)}</strong>`;
+}
+
+function renderFuseBuild(build) {
+  if (!build.buildNumber) return '<strong class="fuse-warning">Unmatched build</strong>';
+  const label = `Build ${escapeHtml(build.buildNumber)}`;
+  const scene = build.buildId ? `&amp;scene=${encodeURIComponent(build.buildId)}` : '';
+  return build.projectId
+    ? `<a href="/print_build.html?project=${encodeURIComponent(build.projectId)}${scene}">${label}</a>`
+    : `<strong>${label}</strong>`;
+}
+
+function renderFuseLayers({ layer, layerCount }) {
+  if (!Number.isInteger(layer) || layer < 0) return '';
+  const total = Number.isInteger(layerCount) && layerCount > 0 ? ` / ${layerCount}` : '';
+  return ` · Layer ${layer}${total}`;
+}
+
+function renderFusePrinter(printer) {
+  const { serial, name, run, online, missing, status, lastSeenAt } = printer;
+  const state = missing ? 'Missing' : online === false ? 'Offline' : run?.status || status;
+  return `<div class="fuse-printer">
+    <div><strong>${escapeHtml(name || serial)}</strong> ${renderFuseStatus(state)}</div>
+    ${name && name !== serial ? `<span class="fuse-hint">${escapeHtml(serial)}</span>` : ''}
+    ${online === null && !missing ? '<span class="fuse-warning">Connection unknown</span>' : ''}
+    ${lastSeenAt && (missing || !online) ? `<span class="fuse-hint">Last seen ${formatTimestamp(lastSeenAt)}</span>` : ''}
+    ${run ? `<div>${renderFuseBuild(run)}${renderFuseLayers(run)}</div>
+      ${!run.buildNumber && run.name ? `<span class="fuse-hint">${escapeHtml(run.name)}</span>` : ''}` : ''}
+  </div>`;
+}
+
+// A file can span multiple builds. Keep the layer counts local to each scene,
+// especially when an aborted run is followed by a reprint.
+function renderFuseCoverage(build) {
+  if (build.status === 'UNCONFIRMED') {
+    return '<span class="fuse-warning">Verify this run before counting parts.</span>';
+  }
+  const counts = [];
+  if (build.fullyPrinted > 0) counts.push(`${build.fullyPrinted}/${build.quantity} through final layer · inspect`);
+  if (build.partial > 0) counts.push(`${build.partial} partial`);
+  if (build.notStarted > 0) counts.push(`${build.notStarted} not started`);
+  if (build.unknown > 0) counts.push(`${build.unknown} unknown`);
+  const coverage = counts.join(' · ') || 'Awaiting layer data';
+  return `<span class="fuse-hint">${escapeHtml(coverage)}</span>`;
+}
+
+function renderFuseAllocations(item) {
+  const builds = item.fuseTracking?.builds || [];
+  if (!builds.length && item.sourceType !== 'custom') return '';
+  const rows = builds.map(build => {
+    const printer = fuseTracking?.printers?.find(p => p.serial === build.printer);
+    const assigned = printer?.name || build.printer;
+    return `<div class="fuse-allocation">
+      <div><b>×${escapeHtml(build.quantity)}</b> ${renderFuseBuild(build)}</div>
+      <div>${assigned ? `Printer <strong>${escapeHtml(assigned)}</strong>` : 'Printer unassigned'}
+        ${assigned && assigned !== build.printer ? `<span class="fuse-hint">${escapeHtml(build.printer)}</span>` : ''}
+        ${printer?.missing || printer?.online === false ? '<span class="fuse-warning">Offline or missing</span>' : ''}
+      </div>
+      <div>${renderFuseStatus(build.status)}${renderFuseLayers(build)}${renderFuseCoverage(build)}</div>
+    </div>`;
+  });
+  const remaining = item.quantity - builds.reduce((sum, build) => sum + build.quantity, 0);
+  if (item.sourceType === 'custom' && (!builds.length || remaining > 0)) {
+    const manual = isManualCadPrintItem(item) ? 'Manual preparation · ' : '';
+    rows.push(`<div class="fuse-hint">${builds.length ? `×${remaining} · ` : ''}${manual}No matched build · Printer unassigned</div>`);
+  }
+  return `<div class="fuse-allocations">${rows.join('')}</div>`;
+}
+
+function renderCustomProgress(item) {
+  const builds = item.fuseTracking?.builds || [];
+  if (builds.length < 2 || fuseTracking?.status !== 'live') return '';
+  const covered = builds.reduce((sum, build) => sum + Number(build.fullyPrinted || 0), 0);
+  const planned = builds.reduce((sum, build) => sum + Number(build.quantity || 0), 0);
+  if (!covered || planned > item.quantity) return '';
+  return `<span class="fuse-custom-progress">${covered} of ${escapeHtml(item.quantity)} through final layer</span>`;
+}
+
+function renderFuseTracking() {
+  const panel = document.getElementById('fuseTracking');
+  if (!panel) return;
+  const custom = printQueueItems.filter(item => item.sourceType === 'custom' && item.stageKey !== 'complete')
+    .sort((a, b) => Number(b.stageKey === 'printing') - Number(a.stageKey === 'printing'));
+  panel.hidden = !fuseTracking && !custom.length;
+  if (panel.hidden) return;
+
+  const { status, message, syncedAt, printers = [] } = fuseTracking || {};
+  const labels = { live: 'Live', syncing: 'Syncing', stale: 'Out of date', error: 'Sync failed', unconfigured: 'Not connected' };
+  document.getElementById('fusePrinters').innerHTML = `
+    <header class="fuse-heading">
+      <h2>Fuse printers</h2>
+      <strong class="${status === 'live' ? 'fuse-printing' : 'fuse-warning'}">${labels[status] || 'Status unavailable'}</strong>
+      ${message ? `<span>${escapeHtml(message)}</span>` : ''}
+      ${syncedAt ? `<span class="fuse-hint">Last sync ${formatTimestamp(syncedAt)}</span>` : ''}
+    </header>
+    ${printers.length ? `<div class="fuse-printers">${printers.map(renderFusePrinter).join('')}</div>` : ''}`;
+
+  document.getElementById('fuseCustomParts').hidden = !custom.length;
+  if (!custom.length) return;
+  const quantity = custom.reduce((sum, item) => sum + Number(item.quantity), 0);
+  document.getElementById('fuseCustomCount').textContent = `${formatJobQuantity(custom.length)} · ${formatPartQuantity(quantity)}`;
+  document.getElementById('fuseCustomList').innerHTML = custom.map(item => `
+    <article class="fuse-custom-job">
+      <div>
+        <strong>${escapeHtml(item.customFileName || getItemLabel(item))}</strong>
+        <span class="fuse-hint">Qty ${escapeHtml(item.quantity)} · Queue stage <b>${escapeHtml(getStageLabel(item.stageKey))}</b></span>
+        ${renderCustomProgress(item)}
+      </div>
+      ${renderFuseAllocations(item)}
+    </article>`).join('');
+}
+
 function renderQueueCard(item) {
   const isCustom = item.sourceType === 'custom';
+  const isPrototype = isCustom && PRINT_QUEUE_KEY === 'sls';
+  const isRework = !isPrototype && item.isRework;
   const manualCad = isManualCadPrintItem(item);
   const isComplete = item.stageKey === 'complete';
   const isNeedsPrinted = item.stageKey === 'needs_printed';
@@ -1113,7 +1229,7 @@ function renderQueueCard(item) {
   const targetManaged = printerManaged || isLookaheadManagedFdmTarget(item);
   const rootSku = String(item.rootSku || '').trim();
   const sku = String(item.sku || '').trim();
-  const childItems = Array.isArray(item.childItems) ? item.childItems : [];
+  const childItems = !isPrototype && Array.isArray(item.childItems) ? item.childItems : [];
   const previewPart = isCustom || printPreviewKey(item) ? item : childItems.find(printPreviewKey);
   const locationLabel = String(item.location || getCatalogLocationForSku(item.sku)).trim();
   const quantityBadgeLabel = isComplete
@@ -1278,7 +1394,7 @@ function renderQueueCard(item) {
 
   return `
     <article
-      class="print-queue-card${hasAwaitingPartsOrders ? ' print-queue-card--awaiting-parts' : ''}${item.isRework ? ' print-queue-card--rework' : ''}${highlightedUploadItemIds.has(String(item.id)) ? ' is-new-upload' : ''}"
+      class="print-queue-card${isPrototype ? ' print-queue-card--custom' : ''}${hasAwaitingPartsOrders ? ' print-queue-card--awaiting-parts' : ''}${isRework ? ' print-queue-card--rework' : ''}${highlightedUploadItemIds.has(String(item.id)) ? ' is-new-upload' : ''}"
       draggable="${printerManaged || item.savedBuild && !item.savedBuild.approved ? 'false' : 'true'}"
       data-print-item-id="${escapeHtmlAttribute(item.id)}"
       data-print-item-stage="${escapeHtmlAttribute(item.stageKey)}"
@@ -1298,7 +1414,7 @@ function renderQueueCard(item) {
       <div class="print-queue-card__meta">
         ${PRINT_QUEUE_KEY === 'fdm' && item.fdmLookahead?.lookahead === true ? '<span class="print-queue-lookahead-badge">Order lookahead</span>' : ''}
         ${manualCad ? '<span title="Download and prepare this CAD file in your slicer. Upload a prepared FORM file to use automatic PreForm builds.">STEP/STP · Manual preparation</span>' : ''}
-        ${item.isRework ? '<span class="print-queue-rework-badge">REWORK · Excluded from PreForm</span>' : ''}
+        ${isRework ? '<span class="print-queue-rework-badge">REWORK · Excluded from PreForm</span>' : ''}
         <span>${escapeHtml(typeLabel)}</span>
         ${item.rsq ? `<span>RSQ ${escapeHtml(item.rsq)}</span>` : ''}
         ${childItems.length > 0 ? `<span>${escapeHtml(getPrintItemPartCount(item))} parts</span>` : ''}
@@ -1307,10 +1423,11 @@ function renderQueueCard(item) {
         ${parentMeta}
       </div>
       ${childRows}
+      ${PRINT_QUEUE_KEY === 'sls' ? renderFuseAllocations(item) : ''}
       ${renderFdmRequestSources(item)}
       ${renderFdmQueueProgress(item)}
       ${renderFdmLookaheadCard(item)}
-      ${item.savedBuild ? `<p class="print-build-reservation"><a href="/print_build.html?project=${encodeURIComponent(item.savedBuild.projectId)}">${item.savedBuild.approved ? 'Builds approved — move through the queue' : 'Saved in a build — review or top up'}</a></p>` : ''}
+      ${item.savedBuild && !(item.savedBuild.approved && item.fuseTracking?.builds?.length) ? `<p class="print-build-reservation"><a href="/print_build.html?project=${encodeURIComponent(item.savedBuild.projectId)}">${item.savedBuild.approved ? 'Builds approved — move through the queue' : 'Saved in a build — review or top up'}</a></p>` : ''}
       ${item.notes ? `<p class="print-queue-card__notes">${escapeHtml(item.notes)}</p>` : ''}
       ${deleteConfirm}
       <div class="print-queue-card__foot">
@@ -1349,6 +1466,7 @@ function renderBoard() {
   const container = document.getElementById('printQueueBoard');
   if (!container) return;
   container.classList.toggle('is-disco-mode', printQueueDiscoEnabled);
+  if (PRINT_QUEUE_KEY === 'sls') renderFuseTracking();
 
   const grouped = new Map(printQueueStages.map((stage) => [stage.key, []]));
   printQueueItems.forEach((item) => {
@@ -1404,6 +1522,7 @@ async function fetchPrintQueue({ silent = false, includeCatalog = false } = {}) 
   setLoading(true);
   if (!silent) setStatus('Loading print queue...', 'info');
 
+  let queueLoaded = false;
   try {
     const queueResponse = await fetch(withQueueParam('/api/print-queue'), {
       headers: { Accept: 'application/json' },
@@ -1414,6 +1533,8 @@ async function fetchPrintQueue({ silent = false, includeCatalog = false } = {}) 
       : printQueueStages;
     if (PRINT_QUEUE_KEY === 'fdm') printQueueStages = printQueueStages.map(stage => stage.key === 'in_build' ? { ...stage, label: 'On printer' } : stage);
     printQueueItems = Array.isArray(queueData.items) ? queueData.items : [];
+    fuseTracking = queueData.fuseTracking || null;
+    queueLoaded = true;
     const queueItemIdSet = new Set(printQueueItems.map((item) => String(item.id)));
     expandedPrintChildItemIds = new Set(
       Array.from(expandedPrintChildItemIds).filter((itemId) => queueItemIdSet.has(String(itemId)))
@@ -1446,6 +1567,9 @@ async function fetchPrintQueue({ silent = false, includeCatalog = false } = {}) 
         : `Loaded ${printQueueItems.length} ${PRINT_QUEUE_CONFIG.label} jobs.`, 'success');
     }
   } catch (err) {
+    if (!queueLoaded && fuseTracking && fuseTracking.status !== 'unconfigured') {
+      fuseTracking = { ...fuseTracking, status: 'stale', message: 'Queue refresh failed. Showing the last reported printer state.' };
+    }
     setStatus(`Error: ${err.message}`, 'error');
     renderBoard();
   } finally {

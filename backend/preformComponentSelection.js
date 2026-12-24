@@ -1,5 +1,6 @@
 const crypto = require('node:crypto');
-const { canReworkSheetRow, isManualCadQueueItem, isPreformQueueItemEligible, isPreformPartFileRequired } = require('./printQueueService');
+const { isCustomPreformFile } = require('./preformFilePreflight');
+const { canReworkSheetRow, isPreformQueueItemEligible, isPreformPartFileRequired } = require('./printQueueService');
 const { isOverstockType } = require('./secondaryLocations');
 
 const skuKey = value => String(value || '').trim().toUpperCase();
@@ -23,7 +24,7 @@ function requiresModelFile(part, row) {
     hideOwnPickRow: row.hideOwnPickRow === true } : part);
 }
 function sourceSnapshot(item, skuMap) {
-  const custom = String(item.sourceType || '').trim().toLowerCase() === 'custom';
+  const custom = isCustomPreformFile(item);
   const part = value => ({ sku: skuKey(value.sku), parentSku: skuKey(value.parentSku),
     quantity: quantity(value.quantity), isRework: Boolean(value.isRework),
     ...(!custom ? { requiresModelFile: requiresModelFile(value, skuMap.get(skuKey(value.sku))) } : {}) });
@@ -34,7 +35,7 @@ function sourceSnapshot(item, skuMap) {
 function getPreformComponentSourceSignature(item) {
   const part = value => ({ sku: skuKey(value.sku), parentSku: skuKey(value.parentSku), quantity: quantity(value.quantity) });
   return crypto.createHash('sha256').update(JSON.stringify(stable({ id: Number(item.id), ...part(item),
-    rootSku: skuKey(item.rootSku), ...(String(item.sourceType || '').trim().toLowerCase() === 'custom'
+    rootSku: skuKey(item.rootSku), ...(isCustomPreformFile(item)
       ? { sourceType: 'custom', customFileName: item.customFileName || '', customFileUrl: item.customFileUrl || '' } : {}),
     childItems: (item.childItems || []).map(part) }))).digest('hex');
 }
@@ -47,7 +48,7 @@ function getPreformComponentScope({ shop, operation = 'prepare', project = null,
 function createPreformComponentReview({ items = [], skuMap = new Map(), scope = {}, choices = {} } = {}) {
   const groups = new Map();
   for (const item of items) {
-    if (isManualCadQueueItem(item) || String(item.sourceType || '').trim().toLowerCase() === 'custom') continue;
+    if (isCustomPreformFile(item)) continue;
     const sku = skuKey(item.rootSku || item.sku), parentRow = skuMap.get(sku);
     const parts = (item.childItems || []).flatMap((child, childIndex) => {
       const childSku = skuKey(child.sku), row = skuMap.get(childSku);
@@ -110,10 +111,14 @@ function resolvePreformComponentQuantities({ review, selection } = {}) {
 
 function applyPreformComponentSelection({ items = [], review, selection } = {}) {
   const chosen = resolvePreformComponentQuantities({ review, selection });
-  return items.map(item => String(item.sourceType || '').trim().toLowerCase() === 'custom' ? { ...item } : ({ ...item, childItems: (item.childItems || []).map((child, index) => {
-    const preformBuildQuantity = chosen.get(componentKey(item, index, child)) || 0;
-    return { ...child, preformBuildQuantity, preformBuildExcluded: preformBuildQuantity === 0 };
-  }) })).filter(isPreformQueueItemEligible);
+  return items.map(item => {
+    if (isCustomPreformFile(item)) return { ...item };
+    const childItems = (item.childItems || []).map((child, index) => {
+      const preformBuildQuantity = chosen.get(componentKey(item, index, child)) || 0;
+      return { ...child, preformBuildQuantity, preformBuildExcluded: preformBuildQuantity === 0 };
+    });
+    return { ...item, childItems };
+  }).filter(isPreformQueueItemEligible);
 }
 
 module.exports = { getPreformComponentScope, createPreformComponentReview, applyPreformComponentSelection,

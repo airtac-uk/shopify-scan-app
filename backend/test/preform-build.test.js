@@ -755,7 +755,7 @@ test('uploaded custom STLs preserve their job name, quantity and special instruc
 test('custom uploads matching catalogue names use only their exact file, requested quantity and file orientation despite stale SKU or BOM metadata', async t => {
   const uploaded = file('A', { id: 'Uploaded_A_Exact', name: 'A.stl', appProperties: { printQueueUpload: 'true' } });
   const f = fixture(t, { files: [file('A'), file('B'), uploaded] });
-  const custom = item('A', 3, { id: 90, sourceType: 'custom', rootSku: 'A', parentSku: 'A', title: 'A', customFileName: 'A.stl',
+  const custom = item('A', 3, { id: 90, sourceType: 'custom', isRework: true, rootSku: 'A', parentSku: 'A', title: 'A', customFileName: 'A.stl',
     customFileUrl: `https://drive.google.com/file/d/${uploaded.id}/view`, notes: '4PCS; prototype', rsq: 60,
     childItems: [{ sku: 'B', quantity: 240, notes: '4PCS', quantityMultiplier: 4 }] });
   const key = `DRIVEFILE:${Buffer.from(uploaded.id).toString('hex').toUpperCase()}`;

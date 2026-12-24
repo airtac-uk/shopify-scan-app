@@ -1,8 +1,10 @@
 const { normalizeSku, normalizePickType, getNoteQuantityMultiplier } = require('./pickListService');
+const { isCustomPreformFile } = require('./preformFilePreflight');
 
 const SLS_PRINT_QUEUE_STAGES = [
   { key: 'needs_printed', label: 'Needs Printed' },
   { key: 'in_build', label: 'In Build' },
+  { key: 'printing', label: 'Printing' },
   { key: 'pre_dye', label: 'Pre Dye' },
   { key: 'post_dye', label: 'Post Dye' },
   { key: 'complete', label: 'Complete' },
@@ -350,20 +352,20 @@ function getPreformChildBuildQuantity(child) {
 }
 
 function isPreformPartFileRequired(part) {
-  if (String(part?.sourceType || '').trim().toLowerCase() === 'custom') return true;
+  if (isCustomPreformFile(part)) return true;
   return part?.requiresModelFile !== false && part?.hideOwnPickRow !== true;
 }
 
 function isPreformQueueItemEligible(item) {
   if (isManualCadQueueItem(item)) return false;
-  if (String(item?.sourceType || '').trim().toLowerCase() === 'custom') return true;
+  if (isCustomPreformFile(item)) return true;
   return (!item?.isRework && isPreformPartFileRequired(item))
     || (item?.childItems || []).some((child) => !child.isRework
       && isPreformPartFileRequired(child) && getPreformChildBuildQuantity(child) > 0);
 }
 
 function isManualCadQueueItem(item) {
-  return item?.sourceType === 'custom' && /\.(step|stp)$/i.test(String(item.customFileName || ''));
+  return isCustomPreformFile(item) && /\.(step|stp)$/i.test(String(item.customFileName || '').trim());
 }
 
 function refreshQueuedComponentQuantities({ item, skuMap }) {
@@ -397,10 +399,10 @@ function applySheetReworkFlags({ items, skuMap, refreshComponentQuantities = fal
     };
   };
   return items.map((item) => {
-    if (String(item.sourceType || '').toLowerCase() === 'custom') {
+    if (isCustomPreformFile(item)) {
       // Raw upload metadata is retained for source validation. Catalogue BOM
       // children are ignored by the custom-file build/review paths.
-      return { ...item, isRework: false, requiresCage: item.requiresCage === true,
+      return { ...item, sourceType: 'custom', isRework: false, requiresCage: item.requiresCage === true,
         requiresModelFile: true, childItems: item.childItems || [] };
     }
     const current = refreshComponentQuantities && item.stageKey === DEFAULT_PRINT_QUEUE_STAGE && !item.savedBuild

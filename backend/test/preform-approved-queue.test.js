@@ -60,7 +60,7 @@ test('approving a project unlocks manual stages without moving any print cards o
   const unallocated = f.store.getActivePrintQueueItems({ shop, queueKey: 'sls' })
     .filter(card => card.stageKey === 'needs_printed' && !allocations[card.id]);
   assert.equal(unallocated.length, 0, 'approved work cannot be packed again before an operator moves it');
-  for (const stage of ['in_build', 'pre_dye', 'post_dye', 'complete']) {
+  for (const stage of ['in_build', 'printing', 'pre_dye', 'post_dye', 'complete']) {
     const updated = f.movable(f.cards[0].id, stage);
     assert.equal(updated.stageKey, stage);
   }

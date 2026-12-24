@@ -67,6 +67,18 @@ function fixture({ stored = new Map() } = {}) {
   return { state, calls, stored, element, run, context, location };
 }
 
+test('build top-ups offer the exact prototype even if its catalogue namesake is rework', async () => {
+  const f = fixture();
+  const upload = { sourceType: 'custom', sku: 'REWORK', customFileName: 'REWORK.stl', quantity: 3,
+    isRework: true, stageKey: 'needs_printed', childItems: [{ sku: 'OLD', quantity: 20, isRework: true }] };
+  f.state.incoming = [{ ...upload, id: 1 }, { ...upload, id: 2, sourceType: 'catalog' },
+    { ...upload, id: 3, customFileName: 'manual.STEP' }, { ...upload, id: 4, savedBuild: { projectId: 'other' } }];
+  await f.run('fetchIncomingJobs()');
+  assert.deepEqual(clone(f.run('[...selectedIncoming]')), [1]);
+  assert.match(f.element('buildIncomingJobs').innerHTML, /REWORK\.stl × 3/);
+  assert.doesNotMatch(f.element('buildIncomingJobs').innerHTML, /OLD|manual.STEP/);
+});
+
 test('overstock search omits no-file assemblies while retaining their printable catalogue parts', async () => {
   const f = fixture();
   f.state.stockItems = [

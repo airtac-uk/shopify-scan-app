@@ -41,6 +41,7 @@ function fixture(script, { cached = [], initialProject = project() } = {}) {
         ? response({ success: false, ...state.actionError, project: state.project }, false)
         : response({ success: true, project: state.project, repackedBuildCount: 1 });
       if (pathname === '/api/preform-projects') return response({ success: !state.failList, projects: [state.project] }, !state.failList);
+      if (pathname === '/api/preform-projects/project-1') return response({ success: true, project: state.project });
       if (pathname.endsWith('/recovery')) return response({ success: true, revision: state.project.revision,
         recovery: state.recovery, reviewStatus: state.project.reviewStatus });
       if (pathname === '/api/print-queue/orientation-requests') return response({ success: true,
@@ -211,6 +212,14 @@ test('batch details do not hide failed-review warnings when manual approval is a
   assert.match(html, /id="buildPlanningSummary"[^>]*role="status"[^>]*aria-live="polite"/);
 });
 
+test('a Fuse link opens the corresponding scene in the saved build workspace', async () => {
+  const f = fixture('print-build.js');
+  f.state.project.builds.push({ ...clone(f.state.project.builds[0]), key: 'scene-2', index: 2 });
+  f.run("window.location.href += '&scene=scene-2'; window.location.search = new URL(window.location.href).search");
+  await f.run('loadSavedBuild()');
+  assert.equal(f.element('buildSceneSelect').value, 'scene-2');
+});
+
 test('one approval records the whole project without exporting, packing or moving any queue stage', async () => {
   const f = fixture('print-build.js');
   const approved = project(); approved.approvedAt = '2026-12-14T18:45:00Z';
@@ -228,8 +237,8 @@ test('one approval records the whole project without exporting, packing or movin
   assert.equal(f.element('buildApprove').dataset.approved, 'true');
   assert.equal(f.element('buildState').textContent, 'Approved');
   assert.match(f.element('buildSceneSelect').innerHTML, /Build 1 · approved.*Build 2 · approved/);
-  assert.match(f.element('buildStatus').textContent, /Builds approved.*queue yourself.*stages are unchanged/);
-  assert.match(f.element('buildApprovalSummary').textContent, /Approved.*Move jobs/);
+  assert.match(f.element('buildStatus').textContent, /Builds approved.*stages are unchanged.*unmatched jobs manually/);
+  assert.match(f.element('buildApprovalSummary').textContent, /Approved.*matched jobs to Printing.*Inspect the parts/);
   assert.ok(f.run('savedProject.builds.every(build => !build.releasedAt)'));
   assert.equal(f.element('buildReviewDownload').href, href);
 });

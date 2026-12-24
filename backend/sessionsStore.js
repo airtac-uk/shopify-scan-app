@@ -7,6 +7,8 @@ const { createOrderSummaryStore } = require('./orderPageSummaryService');
 const { createPrintOrientationRequestStore } = require('./printOrientationRequests');
 const { getPrintOrientationDemand } = require('./printOrientationDemand');
 const { createPreformProjectStore } = require('./preformProjects');
+const { isCustomPreformFile } = require('./preformFilePreflight');
+const { createFuseTrackingStore } = require('./fuseTrackingStore');
 const { createPreformComponentChoicesStore } = require('./preformComponentChoicesStore');
 const { createPreformQueueRequirementsStore } = require('./preformQueueRequirementsStore');
 const { createPreformTaskStore } = require('./preformTasks');
@@ -1012,14 +1014,15 @@ function buildOrderTrackerRecord(tracker) {
 
 function buildPrintQueueItemRecord(row) {
   if (!row) return null;
+  const prototype = normalizePrintQueueKey(row.queueKey) === 'sls' && isCustomPreformFile(row);
 
   return {
     id: Number(row.id),
     shop: String(row.shop || ''),
     queueKey: normalizePrintQueueKey(row.queueKey),
-    sourceType: String(row.sourceType || ''),
-    isRework: Boolean(row.isRework),
-    requiresModelFile: row.sourceType === 'custom' || row.requiresModelFile !== 0,
+    sourceType: prototype ? 'custom' : String(row.sourceType || ''),
+    isRework: !prototype && Boolean(row.isRework),
+    requiresModelFile: prototype || row.sourceType === 'custom' || row.requiresModelFile !== 0,
     sku: normalizeBarcode(row.sku),
     rootSku: normalizeBarcode(row.rootSku),
     parentSku: normalizeBarcode(row.parentSku),
@@ -1314,6 +1317,7 @@ module.exports = {
   ...partStageNoteStore,
   ...printOrientationRequestStore,
   ...preformProjectStore,
+  ...createFuseTrackingStore(db),
   ...preformComponentChoicesStore,
   ...preformQueueRequirementsStore,
   ...preformTaskStore,
@@ -3211,9 +3215,8 @@ module.exports = {
     const normalizedItems = (Array.isArray(items) ? items : [])
       .map((item) => {
         const queueKey = normalizePrintQueueKey(item?.queueKey);
-        const sourceType = String(item?.sourceType || 'catalog').trim().toLowerCase() === 'custom'
-          ? 'custom'
-          : 'catalog';
+        const prototype = queueKey === 'sls' && isCustomPreformFile(item);
+        const sourceType = prototype || String(item?.sourceType || '').trim().toLowerCase() === 'custom' ? 'custom' : 'catalog';
         const sku = normalizeBarcode(item?.sku);
         const rootSku = normalizeBarcode(item?.rootSku || sku);
         const parentSku = normalizeBarcode(item?.parentSku);
@@ -3241,7 +3244,7 @@ module.exports = {
         return {
           queueKey,
           sourceType,
-          isRework: item?.isRework === true,
+          isRework: !prototype && item?.isRework === true,
           requiresModelFile: sourceType === 'custom' || queueKey === 'fdm' || item?.requiresModelFile !== false,
           sku,
           rootSku,

@@ -1,0 +1,138 @@
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const vm = require('node:vm');
+
+const source = fs.readFileSync(path.join(__dirname, '../../frontend/public/js/print-queue.js'), 'utf8');
+const custom = {
+  id: 1, sourceType: 'custom', customFileName: 'adapter <left>.stl', quantity: 6, stageKey: 'printing',
+};
+const build = {
+  projectId: 'one/two', buildId: 'build #1', buildNumber: '23/12 · 1 of 4', quantity: 3, printer: 'SLS-1',
+  status: 'PRINTING', layer: 32, layerCount: 80, fullyPrinted: 1, partial: 1, notStarted: 1, unknown: 0,
+};
+const live = {
+  status: 'live', syncedAt: '2026-12-24T03:00:00Z', printers: [
+    { serial: 'SLS-1', name: 'Workshop A', online: true, run: build },
+    { serial: 'SLS-2', name: 'Workshop B', online: true, run: { name: 'Unlinked <run>', status: 'PAUSED' } },
+    { serial: 'SLS-3', missing: true },
+    { serial: 'SLS-4', online: false, lastSeenAt: '2026-12-23T18:00:00Z' },
+  ],
+};
+
+function queue(data, key = 'sls') {
+  const elements = new Map();
+  const element = id => {
+    if (!elements.has(id)) elements.set(id, {
+      classList: { toggle() {} }, addEventListener() {}, value: '', dataset: {}, style: {}, innerHTML: '', hidden: true,
+    });
+    return elements.get(id);
+  };
+  const state = { data };
+  const context = vm.createContext({
+    URL, URLSearchParams, window: { location: { origin: 'http://queue.test' }, addEventListener() {} },
+    document: {
+      body: { dataset: { printQueueKey: key }, classList: { toggle() {} } },
+      addEventListener(name, callback) { if (name === 'DOMContentLoaded') state.start = callback; },
+      querySelectorAll: () => [], getElementById: element,
+    },
+    setInterval(callback, delay) { state.poll = callback; state.delay = delay; },
+    async fetch(url) {
+      const isQueue = url.startsWith('/api/print-queue?');
+      if (isQueue && !state.data) throw new Error('Network unavailable');
+      return { ok: true, json: async () => ({ success: true, ...(isQueue ? state.data : {}) }) };
+    },
+  });
+  vm.runInContext(source, context);
+  return { state, element, html: id => element(id).innerHTML, load: context.fetchPrintQueue };
+}
+
+test('SLS renders each allocation, its layer coverage and any unmatched copies in the tracker and on cards', async () => {
+  const builds = [build, { ...build, buildNumber: '23/12 · 2 of 4', printer: 'SLS-2', status: 'PAUSED',
+    quantity: 2, layer: 0, fullyPrinted: 0, partial: 0, notStarted: 0, unknown: 2 }];
+  const { load, element, html } = queue({ items: [{ ...custom, fuseTracking: { builds } }], fuseTracking: live });
+  await load();
+  assert.equal(element('fuseCustomCount').textContent, '1 job · 6 parts');
+  assert.match(html('fuseCustomList'), /Qty 6 · Queue stage <b>Printing/);
+  assert.match(html('fuseCustomList'), /1 of 6 through final layer/);
+  assert.match(html('fuseCustomList'), /project=one%2Ftwo&amp;scene=build%20%231/);
+  const stages = Array.from(html('printQueueBoard').matchAll(/data-print-drop-stage="([^"]+)"/g), m => m[1]);
+  assert.deepEqual(stages, ['needs_printed', 'in_build', 'printing', 'pre_dye', 'post_dye', 'complete']);
+  for (const id of ['fuseCustomList', 'printQueueBoard']) {
+    assert.match(html(id), /adapter &lt;left&gt;\.stl/);
+    assert.match(html(id), /×3.*\/print_build\.html\?project=one%2Ftwo.*Build 23\/12 · 1 of 4[\s\S]*Workshop A[\s\S]*SLS-1/);
+    assert.match(html(id), /Layer 32 \/ 80.*1\/3 through final layer · inspect · 1 partial · 1 not started/);
+    assert.match(html(id), /×2.*2 of 4[\s\S]*Workshop B[\s\S]*Paused.*Layer 0 \/ 80.*2 unknown/);
+    assert.match(html(id), /×1 · No matched build · Printer unassigned/);
+  }
+});
+
+test('an old rework flag cannot put the PreForm exclusion badge on a prototype', async () => {
+  const { load, html } = queue({ items: [{ ...custom, isRework: true, childItems: [{ sku: 'OLD', isRework: true }] }] });
+  await load();
+  assert.match(html('printQueueBoard'), /print-queue-card--custom/);
+  assert.doesNotMatch(html('printQueueBoard'), /REWORK|Excluded from PreForm|print-queue-card--rework/);
+});
+
+test('the normal queue poll refreshes all Fuse printers even if no cards changed and flags a lost connection', async () => {
+  const { state, html, element } = queue({ items: [], fuseTracking: live });
+  state.start();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(state.delay, 30000);
+  assert.equal(element('fuseCustomParts').hidden, true);
+  const fleet = html('fusePrinters');
+  assert.equal(fleet.match(/class="fuse-printer"/g).length, 4);
+  assert.match(fleet, /Workshop A.*Printing[\s\S]*Layer 32 \/ 80/);
+  assert.match(fleet, /Workshop B.*Paused[\s\S]*Unmatched build[\s\S]*Unlinked &lt;run&gt;/);
+  assert.match(fleet, /SLS-3.*Missing[\s\S]*SLS-4.*Offline[\s\S]*Last seen/);
+  state.data = { items: [], fuseTracking: { ...live, printers: [{ ...live.printers[0], run: { ...build, layer: 35 } }] } };
+  state.poll();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(html('fusePrinters'), /Layer 35 \/ 80/);
+  state.data = null;
+  state.poll();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(html('fusePrinters'), /Out of date[\s\S]*Last sync[\s\S]*Last reported · Printing/);
+});
+
+test('manual jobs remain visible without credentials, complete cards and catalog parts stay on the board', async () => {
+  const items = [
+    { ...custom, stageKey: 'needs_printed', customFileName: 'Manual.step' },
+    { ...custom, id: 2, stageKey: 'complete', customFileName: 'Done.3mf', fuseTracking: { builds: [build] } },
+    { id: 3, sku: 'CATALOG', sourceType: 'catalog', quantity: 3, stageKey: 'printing', fuseTracking: { builds: [build] } },
+  ];
+  const { load, html } = queue({ items, fuseTracking: { status: 'unconfigured', message: 'Set up <credentials>' } });
+  await load();
+  assert.match(html('fusePrinters'), /Not connected[\s\S]*Set up &lt;credentials&gt;/);
+  assert.doesNotMatch(html('fusePrinters'), /class="fuse-printer"/);
+  assert.match(html('fuseCustomList'), /Manual.step[\s\S]*Needs Printed[\s\S]*Manual preparation · No matched build · Printer unassigned/);
+  assert.doesNotMatch(html('fuseCustomList'), /Done\.3mf|CATALOG/);
+  assert.match(html('printQueueBoard'), /CATALOG[\s\S]*SLS-1[\s\S]*Done\.3mf[\s\S]*SLS-1/);
+});
+
+test('unconfirmed runs cannot claim that a part has passed its final layer', async () => {
+  const builds = [{ ...build, status: 'UNCONFIRMED', printer: '' }];
+  const items = [
+    { ...custom, id: 2, customFileName: 'backlog.form', stageKey: 'needs_printed' },
+    { ...custom, fuseTracking: { builds } },
+  ];
+  const { load, html } = queue({ items, fuseTracking: live });
+  await load();
+  assert.match(html('fuseCustomList'), /adapter[\s\S]*backlog/);
+  for (const id of ['fuseCustomList', 'printQueueBoard']) {
+    assert.match(html(id), /Printer unassigned[\s\S]*Unconfirmed[\s\S]*Verify this run/);
+    assert.doesNotMatch(html(id), /through final layer/);
+  }
+});
+
+test('FDM keeps On printer and three columns without Fuse tracking', async () => {
+  const item = { ...custom, stageKey: 'in_build', fuseTracking: { builds: [build] } };
+  const { load, html } = queue({ items: [item], fuseTracking: live }, 'fdm');
+  await load();
+  assert.match(html('printQueueBoard'), /On printer/);
+  assert.equal(html('printQueueBoard').match(/data-print-drop-stage/g).length, 3);
+  assert.doesNotMatch(html('printQueueBoard'), /SLS-1|fuse-allocation|data-print-drop-stage="printing"/);
+  assert.equal(html('fusePrinters'), '');
+});

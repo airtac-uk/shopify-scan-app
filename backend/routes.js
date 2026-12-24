@@ -77,6 +77,8 @@ const { createFdmPrinterRouter } = require('./fdmPrinterRoutes');
 const { openFdmDriveFile, findFdmSlicedCandidates } = require('./fdmDriveFiles');
 const { createFdmLookaheadService, fetchFdmUnpickedOrders, buildFdmOrderPartVariants, bundleFieldFallback } = require('./fdmLookaheadService');
 const { startFdmLookaheadScheduler } = require('./fdmLookaheadScheduler');
+const { createFuseTracking } = require('./fuseTracking');
+const fuseTracking = createFuseTracking({ store: sessionsStore });
 const fdmLookaheadService = createFdmLookaheadService({
   store: sessionsStore,
   fetchOrders: ({ shop }) => {
@@ -5829,6 +5831,7 @@ router.get('/api/print-queue', async (req, res) => {
       items,
     });
     const reservations = sessionsStore.getPrintBuildReservations({ shop: auth.shop });
+    const fuse = queueKey === 'sls' ? fuseTracking.getQueue({ shop: auth.shop }) : null;
     const fdmReservations = queueKey === 'fdm' ? sessionsStore.getFdmReservations({ shop: auth.shop }) : {};
     const fdmLookaheadAllowances = queueKey === 'fdm' ? sessionsStore.getFdmLookaheadQueueAllowances({ shop: auth.shop }) : {};
     const fdmRequestSources = queueKey === 'fdm' ? sessionsStore.getFdmPrintRequestSources({ shop: auth.shop }) : {};
@@ -5838,9 +5841,11 @@ router.get('/api/print-queue', async (req, res) => {
       queueKey,
       queue: queueConfig,
       stages: getPrintQueueStages(queueKey),
+      ...(fuse ? { fuseTracking: fuse.fleet } : {}),
       items: itemsWithAwaitingParts.map((item) => {
         const fdmProgress = queueKey === 'fdm' ? sessionsStore.getFdmProgress({ shop: auth.shop, id: item.id }) : null;
         return { ...item, savedBuild: reservations[item.id] || null,
+          ...(fuse?.items[item.id] ? { fuseTracking: fuse.items[item.id] } : {}),
           ...(queueKey === 'fdm' ? { fdmLookahead: fdmLookaheadAllowances[item.id] || null,
             fdmRequestSources: fdmRequestSources[item.id] || [] } : {}),
           ...(fdmProgress ? { fdmProgress: { ...fdmProgress,
@@ -8747,6 +8752,7 @@ router.use(createPreformProjectRouter({
     sendPreformArtifact, isRemotePreformManifest, completePreformWorkerRequest },
 }));
 
+router.startFuseTracking = fuseTracking.start;
 let fdmLookaheadScheduler = null;
 router.startFdmLookahead = () => {
   if (!fdmLookaheadScheduler) fdmLookaheadScheduler = startFdmLookaheadScheduler({ service: fdmLookaheadService,

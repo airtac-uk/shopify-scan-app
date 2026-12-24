@@ -484,8 +484,8 @@ function renderBuildProject() {
   if ($('buildTopUp')) $('buildTopUp').hidden = returned;
   if ($('buildApprovalActions')) $('buildApprovalActions').hidden = returned || !savedProject?.builds?.length;
   if ($('buildApprovalSummary')) $('buildApprovalSummary').textContent = savedProject?.approvedAt
-    ? `Approved ${new Date(savedProject.approvedAt).toLocaleString('en-GB')}. Move jobs through the print queue yourself as work progresses.`
-    : 'Once you are happy with the downloaded builds, mark them approved. Move jobs through the print queue yourself.';
+    ? `Approved ${new Date(savedProject.approvedAt).toLocaleString('en-GB')}. Connected Fuse printers move matched jobs to Printing. Inspect the parts before moving them to Pre Dye.`
+    : 'Approve the builds after reviewing the downloaded FORM. Matched jobs can move to Printing automatically.';
   if (returned) {
     renderSavedProjectChoices();
   }
@@ -518,7 +518,7 @@ function renderBuildProject() {
   const overstock = (build.parts || []).filter((part) => part.purpose === 'overstock').reduce((sum, part) => sum + part.quantity, 0);
   $('buildPartSplit').textContent = `${build.count - overstock} queued · ${overstock} overstock`;
   $('buildState').textContent = returned ? 'Redundant' : savedProject.approvedAt ? 'Approved' : 'Awaiting approval';
-  $('buildReadiness').textContent = returned ? 'Parts returned to queue · prepare a new build from Needs Printed' : savedProject.approvedAt ? 'Move jobs through Print Queue manually'
+  $('buildReadiness').textContent = returned ? 'Parts returned to queue · prepare a new build from Needs Printed' : savedProject.approvedAt ? 'Track jobs in Print Queue'
     : build.readiness.eligible ? (build.readiness.density > 0.32 ? 'Above the 30% ideal'
       : build.readiness.density >= 0.3 ? 'Ideal density reached' : 'Suggested fullness reached · 30% density is ideal')
       : 'Below suggested fullness · review in PreForm';
@@ -531,9 +531,11 @@ function renderBuildProject() {
 async function fetchIncomingJobs() {
   try {
   const data = await readBuildResponse(await fetch('/api/print-queue?queue=sls', { headers: { Accept: 'application/json' } }));
-  incomingQueue = (data.items || []).filter((item) => !(item.sourceType === 'custom' && /\.(step|stp)$/i.test(item.customFileName || ''))
-    && (!item.isRework || (item.childItems || []).some((part) => !part.isRework))
-    && item.stageKey === 'needs_printed' && !item.savedBuild);
+  incomingQueue = (data.items || []).filter((item) => {
+    if (item.stageKey !== 'needs_printed' || item.savedBuild) return false;
+    if (item.sourceType === 'custom') return !/\.(step|stp)$/i.test(String(item.customFileName || '').trim());
+    return !item.isRework || (item.childItems || []).some((part) => !part.isRework);
+  });
   if (selectedIncoming == null) {
     const draft = readBuildComponentDraft('fill_queue');
     const scope = draft?.scope;
@@ -554,8 +556,10 @@ async function fetchIncomingJobs() {
 function renderIncomingJobs() {
   $('buildIncomingSummary').textContent = `${incomingQueue.length} unallocated queued ${incomingQueue.length === 1 ? 'job' : 'jobs'}`;
   $('buildIncomingJobs').innerHTML = incomingQueue.map((item) => {
-    const parts = [item, ...(item.childItems || [])].filter((part) => !part.isRework);
-    const summary = parts.map((part) => `${escapeHtml(part.sku || part.title)} × ${part.quantity}`).join(' · ');
+    const summary = item.sourceType === 'custom'
+      ? `${escapeHtml(item.customFileName || item.title)} × ${item.quantity}`
+      : [item, ...(item.childItems || [])].filter(part => !part.isRework)
+        .map(part => `${escapeHtml(part.sku || part.title)} × ${part.quantity}`).join(' · ');
     return `<label class="print-build-incoming"><input type="checkbox" data-incoming-id="${item.id}" ${selectedIncoming?.has(Number(item.id)) ? 'checked' : ''} />
       <span>${summary}</span></label>`;
   }).join('');
@@ -573,6 +577,7 @@ async function loadSavedBuild(projectId = undefined) {
       clearSavedBuildView();
       const url = new URL(window.location.href);
       url.searchParams.delete('project');
+      url.searchParams.delete('scene');
       window.history.replaceState(null, '', url);
       setBuildStatus('Choose Prepare new builds to pack work in Needs Printed, or select a saved project to review it.');
       refreshOtherBuildRecovery();
@@ -584,8 +589,10 @@ async function loadSavedBuild(projectId = undefined) {
       clearReturnedBuildDownloads(savedProject.id);
     }
     renderSavedProjectChoices(id);
-    if (!currentBuild()) activeBuildKey = savedProject.builds[0]?.key;
     const url = new URL(window.location.href);
+    if (projectId === undefined && url.searchParams.has('scene')) activeBuildKey = url.searchParams.get('scene');
+    if (!currentBuild()) activeBuildKey = savedProject.builds[0]?.key;
+    url.searchParams.delete('scene');
     url.searchParams.set('project', id);
     window.history.replaceState(null, '', url);
     renderBuildProject();
@@ -594,7 +601,7 @@ async function loadSavedBuild(projectId = undefined) {
     await Promise.all([fetchIncomingJobs(), showBuildContents()]);
     const review = getSavedBuildReviewStatus();
     setBuildStatus(review.level !== 'ok' ? `REVIEW ONLY — ${review.message}`
-      : savedProject.approvedAt ? 'Builds approved. Move jobs through the print queue manually.'
+      : savedProject.approvedAt ? 'Builds approved. Check printer progress in Print Queue.'
         : 'Saved builds loaded. Review the downloaded FORM in PreForm, then mark BUILDS APPROVED.', review.level === 'ok' ? 'info' : review.level);
   } catch (err) { setBuildStatus(err.message, 'error'); }
   finally { setBuildBusy(false); }
@@ -1083,7 +1090,7 @@ async function actOnBuild(operation, extra = {}, task = null) {
       renderSavedProjectChoices();
       renderBuildProject();
       const review = getSavedBuildReviewStatus();
-      setBuildStatus(`Builds approved. Move jobs through the print queue yourself. Queue stages are unchanged.${review.level !== 'ok' ? ` Saved-file warning: ${review.message}` : ''}`,
+      setBuildStatus(`Builds approved. Queue stages are unchanged. You can move unmatched jobs manually.${review.level !== 'ok' ? ` Saved-file warning: ${review.message}` : ''}`,
         review.level !== 'ok' ? review.level : 'success');
       return;
     }

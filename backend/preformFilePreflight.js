@@ -12,8 +12,11 @@ function stable(value) {
 }
 
 function isCustomPreformFile(part = {}) {
-  const type = String(part.sourceType || '').trim().toLowerCase();
-  return type === 'custom' || !type && Boolean(part.customFileUrl);
+  const type = String(part?.sourceType || '').trim().toLowerCase();
+  // Older uploaded jobs can have only a Drive URL. A catalogue model can
+  // also have a Drive URL, so always respect an explicit catalogue source.
+  return type === 'custom' || type === 'proto' || type === 'prototype'
+    || (!type && Boolean(String(part?.customFileUrl || '').trim()));
 }
 
 function getCustomPreformFileKey(part = {}) {
