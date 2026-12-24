@@ -1220,6 +1220,10 @@ function renderQueueCard(item) {
   const isCustom = item.sourceType === 'custom';
   const isPrototype = isCustom && PRINT_QUEUE_KEY === 'sls';
   const showFileName = isCustom && item.customFileName && !(isPrototype && /\.stl$/i.test(item.customFileName));
+  const notes = String(item.notes || '');
+  const overstock = PRINT_QUEUE_KEY === 'sls' && !isCustom
+    && notes.match(/^Overstock added in build prep: (sls-build-[\w.-]+)(?:\r?\n|$)/);
+  const cardNotes = overstock ? notes.slice(overstock[0].length).trim() : notes;
   const isRework = !isPrototype && item.isRework;
   const manualCad = isManualCadPrintItem(item);
   const isComplete = item.stageKey === 'complete';
@@ -1422,6 +1426,7 @@ function renderQueueCard(item) {
         ${manualCad ? '<span title="Download and prepare this CAD file in your slicer. Upload a prepared FORM file to use automatic PreForm builds.">STEP/STP · Manual preparation</span>' : ''}
         ${isRework ? '<span class="print-queue-rework-badge">REWORK · Excluded from PreForm</span>' : ''}
         <span>${escapeHtml(typeLabel)}</span>
+        ${overstock ? `<span title="${escapeHtmlAttribute(overstock[1])}">Overstock</span>` : ''}
         ${item.rsq ? `<span>RSQ ${escapeHtml(item.rsq)}</span>` : ''}
         ${childItems.length > 0 ? `<span>${escapeHtml(getPrintItemPartCount(item))} parts</span>` : ''}
         ${awaitingPartsMeta}
@@ -1435,7 +1440,7 @@ function renderQueueCard(item) {
       ${renderFdmQueueProgress(item)}
       ${renderFdmLookaheadCard(item)}
       ${item.savedBuild && !(item.savedBuild.approved && item.fuseTracking?.builds?.length) ? `<p class="print-build-reservation"><a href="/print_build.html?project=${encodeURIComponent(item.savedBuild.projectId)}">${item.savedBuild.approved ? 'Builds approved — move through the queue' : 'Saved in a build — review or top up'}</a></p>` : ''}
-      ${item.notes ? `<p class="print-queue-card__notes">${escapeHtml(item.notes)}</p>` : ''}
+      ${cardNotes ? `<p class="print-queue-card__notes">${escapeHtml(cardNotes)}</p>` : ''}
       ${deleteConfirm}
       <div class="print-queue-card__foot">
         <span>${escapeHtml(formatTimestamp(item.updatedAt || item.createdAt))}</span>

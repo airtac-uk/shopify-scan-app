@@ -125,6 +125,22 @@ test('custom STL cards hide the filename line but keep the original file for pre
   assert.match(board, />Download file<\/a>/);
 });
 
+test('build-prep overstock uses a small badge and leaves operator notes intact', async () => {
+  const stock = { id: 1, sku: 'BASE', sourceType: 'catalog', stageKey: 'in_build', quantity: 3,
+    notes: 'Overstock added in build prep: sls-build-2026-12-23T10-58-22-283Z-51adae' };
+  const { load, html } = queue({ items: [
+    stock, { ...stock, id: 2, stageKey: 'pre_dye', notes: stock.notes + '\r\nKeep <undyed>' },
+    { ...stock, id: 3, notes: 'Check overstock before packing' },
+  ] });
+  await load();
+  const board = html('printQueueBoard');
+  assert.equal(board.match(/>Overstock<\/span>/g)?.length, 2);
+  assert.equal(board.match(/class="print-queue-card__notes"/g)?.length, 2);
+  assert.doesNotMatch(board, /Overstock added in build prep/);
+  assert.match(board, /Keep &lt;undyed&gt;/);
+  assert.match(board, /Check overstock before packing/);
+});
+
 test('an old rework flag cannot put the PreForm exclusion badge on a prototype', async () => {
   const { load, html } = queue({ items: [{ ...custom, isRework: true, childItems: [{ sku: 'OLD', isRework: true }] }] });
   await load();
