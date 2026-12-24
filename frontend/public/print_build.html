@@ -45,7 +45,7 @@
     <p id="buildSavedHelp" class="print-queue-muted" hidden>The FORM download includes every build. Repack rearranges their parts. For Fuse tracking, copy each selected build name into PreForm before uploading that build.</p>
     <div id="buildApprovalActions" class="print-build-approval" hidden>
       <button id="buildApprove" class="print-build-approve" type="button" disabled>BUILDS APPROVED</button>
-      <p id="buildApprovalSummary" class="print-queue-muted" role="status" aria-live="polite">Review the downloaded FORM before approval. Matched jobs can move automatically to Printing and Pre Dye.</p>
+      <p id="buildApprovalSummary" class="print-queue-muted" role="status" aria-live="polite">Review the downloaded FORM before approval. Approval moves fully packed jobs to In Build. Incomplete jobs stay in Needs Printed.</p>
     </div>
     <p id="buildStatus" class="print-queue-status" role="status">Loading saved project list…</p>
     <div id="buildTaskProgress" class="preform-task-progress" hidden>
@@ -91,7 +91,7 @@
         <div class="print-queue-panel__head"><div><h2>Build contents</h2><p id="buildViewerHint">Download the .form file above to review in PreForm, or load the optional 3D view here.</p></div><div class="build-viewer-actions"><button id="buildLoadView" type="button">Load 3D view</button><button id="buildResetView" type="button" hidden>Reset view</button></div></div>
         <p id="buildPreviewNotice" class="print-queue-status" data-type="info" role="status" hidden></p>
         <div id="buildViewerContainer" class="print-build-viewer" hidden><canvas id="buildCanvas" aria-label="Interactive 3D view of the packed build"></canvas><p id="buildViewerStatus" role="status"></p></div>
-        <p class="print-queue-muted">All builds are included in the FORM download. After approval, drag jobs through the print queue as work progresses.</p>
+        <p class="print-queue-muted">After approval, Fuse tracking moves matched jobs to Printing and Pre Dye. You can still move jobs manually in Print Queue.</p>
         <h3 id="buildPartsTitle">Parts in this build</h3>
         <div class="print-build-contents-scope" role="group" aria-label="Parts list scope">
           <button id="buildPartsThis" type="button" data-build-contents-scope="build" aria-pressed="true">This build</button>
@@ -149,6 +149,6 @@
 <script src="/js/auth-guard.js"></script>
 <script src="/js/employee-shell.js"></script>
 <script src="/js/preform-task-progress.js?v=cage-review-20261214-2"></script>
-<script src="/js/print-build.js?v=fuse-20261224-5"></script>
+<script src="/js/print-build.js?v=fuse-20261224-6"></script>
 </body>
 </html>

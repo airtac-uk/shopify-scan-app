@@ -411,7 +411,7 @@ function createPreformProjectRouter({ store, resolveAuth, fetchSheet, fetchCompo
         const updated = store.approvePreformProject({ shop: auth.shop, id: project.id,
           expectedRevision: project.revision, userId: auth.userId });
         recoveryChecks.delete(JSON.stringify([auth.shop, project.id]));
-        return res.json({ success: true, project: serializePreformProject(updated) });
+        return res.json({ success: true, project: serializePreformProject(updated), movedItemIds: updated.movedItemIds || [] });
       }
       if (operation === 'return_to_queue') {
         const result = store.returnPreformProjectToQueue({ shop: auth.shop, id: project.id,

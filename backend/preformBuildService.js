@@ -927,6 +927,21 @@ function expandQueueItemToBuildParts(item) {
   return parts;
 }
 
+// Both approval and printer completion need the actual selected copies.
+// Parent quantity alone misses component-only assemblies and reduced picks.
+function getRequiredPreformCopies(item) {
+  const copies = new Map();
+  try {
+    for (const part of expandQueueItemToBuildParts(item)) {
+      copies.set(part.sku, (copies.get(part.sku) || 0) + part.quantity);
+    }
+  } catch (err) {
+    if (err.code === 'PREFORM_COMPONENT_QUANTITY_INVALID') return new Map();
+    throw err;
+  }
+  return copies;
+}
+
 function applyPartFileRequirement(part, settings = {}) {
   if (isCustomPreformFile(part) || part?._preflightSaved === true) return part;
   const sku = normalizeSku(part?.sku), requirement = settings.partFileRequirements?.[sku];
@@ -3162,6 +3177,7 @@ async function updateSavedPreformProject({ project, sceneKey, operation, parts =
 
 module.exports = {
   expandQueueItemToBuildParts,
+  getRequiredPreformCopies,
   getGoogleServiceAccessToken: (scope) => getDriveAccessToken({ scope }),
   getPrintUploadFolders,
   uploadPrintModelToDrive,

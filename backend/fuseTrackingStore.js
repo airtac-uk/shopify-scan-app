@@ -2,7 +2,7 @@
 
 const { createHash } = require('node:crypto');
 const { indexFuseBuilds, matchFuseRun, getFuseAllocations, underway } = require('./fuseBuildMatching');
-const { expandQueueItemToBuildParts } = require('./preformBuildService');
+const { getRequiredPreformCopies } = require('./preformBuildService');
 const { getReleasedQueueItemIds } = require('./preformProjects');
 
 const terminal = new Set(['FINISHED', 'ABORTED', 'ERROR']);
@@ -29,15 +29,7 @@ function finishedCards({ projects, builds, byCard }, attempts) {
       const card = byCard.get(Number(item.id));
       if (card?.projectId !== id || !(manifest.approvedAt || card.released)
         || card.quantity !== Number(item.quantity) || (covered && !covered.has(card.id))) continue;
-      const remaining = new Map();
-      try {
-        for (const part of expandQueueItemToBuildParts(item)) {
-          remaining.set(part.sku, (remaining.get(part.sku) || 0) + part.quantity);
-        }
-      } catch (err) {
-        if (err.code === 'PREFORM_COMPONENT_QUANTITY_INVALID') continue;
-        throw err;
-      }
+      const remaining = getRequiredPreformCopies(item);
       if (remaining.size) candidates.set(card.id, { card, remaining, runs: [] });
     }
   }

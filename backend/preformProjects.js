@@ -45,6 +45,48 @@ function getReleasedQueueItemIds(manifest) {
   return [...released].filter((id) => !pending.has(id));
 }
 
+// A reservation can include missing files, or a top-up that only fitted
+// some copies. Count actual jobs across the entire project. A supplied FORM
+// cage is one job, irrespective of the number of models inside its frame.
+function packedQueueCards(manifest) {
+  // The build service also uses this module for readiness and error handling.
+  const { getRequiredPreformCopies } = require('./preformBuildService');
+  const builds = manifest.preformBuilds.map(build => {
+    const individual = Boolean(build.jobs?.length);
+    // Older uncaged layouts may only have their per-instance job list.
+    const valid = isPreformBuildPackingVerified(build)
+      || (individual && !build.packingValidation && !hasPreformBuildCages(build));
+    return { parts: individual ? build.jobs : build.parts || [], individual, valid };
+  });
+  // Apply the same missing-file and skipped-upload rules as a full release.
+  // Never set release markers on the saved project or free reservations.
+  const covered = new Set(getReleasedQueueItemIds({ ...manifest,
+    preformBuilds: builds.map(build => ({ parts: build.parts, releasedAt: true })) }));
+  const candidates = new Map();
+  const stock = (manifest.overstockQueueItems || []).map(item => ({ ...item, sourceType: 'catalog' }));
+  for (const item of [...(manifest.sourceQueueItems || []), ...stock]) {
+    const id = Number(item.id);
+    if (!covered.has(id)) continue;
+    const remaining = getRequiredPreformCopies(item);
+    if (remaining.size) candidates.set(id, { id, quantity: Number(item.quantity), remaining });
+  }
+  for (const { parts, individual, valid } of builds) {
+    for (const part of parts) {
+      const ids = (part.queueItemIds || []).map(Number);
+      const count = Number(part.quantity ?? (individual ? 1 : 0));
+      if (!valid || ids.length !== 1 || !Number.isSafeInteger(count) || count <= 0 || (individual && count !== 1)) {
+        for (const id of ids) candidates.delete(id);
+        continue;
+      }
+      const card = candidates.get(ids[0]);
+      if (!card) continue;
+      const sku = String(part.sku || '').trim().toUpperCase();
+      card.remaining.set(sku, (card.remaining.get(sku) || 0) - count);
+    }
+  }
+  return [...candidates.values()].filter(card => [...card.remaining.values()].every(count => count === 0));
+}
+
 function summarizeProject(manifest) {
   const builds = (manifest.preformBuilds || []).map((build, index) => ({
     key: build.buildId,
@@ -120,6 +162,20 @@ function createPreformProjectStore(db) {
     const reservation = getReservation(args);
     if (reservation) throw projectError(`This queue card is saved in build ${reservation.projectId}. Review that build before changing the card.`);
   };
+  function moveApprovedCards(shop, { id, manifest, reviewError }, now) {
+    if (!manifest.approvedAt || manifest.returnedToQueueAt || !manifest.preformFormFilePath
+      || !manifest.preformBuilds?.length || reviewError?.layoutInvalid || reviewError?.code === 'PREFORM_PACKING_INVALID') return [];
+    const move = db.prepare(`UPDATE print_queue_items SET stageKey = 'in_build', updatedAt = ?
+      WHERE shop = ? AND id = ? AND quantity = ? AND queueKey = 'sls' AND stageKey = 'needs_printed'
+        AND removedAt IS NULL AND completedAt IS NULL AND putAwayAt IS NULL
+        AND EXISTS (SELECT 1 FROM preform_project_items i WHERE i.shop = print_queue_items.shop
+          AND i.queueItemId = print_queue_items.id AND i.projectId = ?)`);
+    const moved = [];
+    for (const card of packedQueueCards(manifest)) {
+      if (move.run(now, shop, card.id, card.quantity, id).changes) moved.push(card.id);
+    }
+    return moved;
+  }
   function componentSelections(shop, queueItemId) {
     const records = db.prepare(`SELECT i.queueItemId,i.projectId FROM preform_project_items i
       WHERE i.shop=?${queueItemId === undefined ? '' : ' AND i.queueItemId=?'}`)
@@ -183,6 +239,21 @@ function createPreformProjectStore(db) {
           };
         });
     },
+    reconcileApprovedPreformCards() {
+      // Catch up existing approvals on deployment. Explicit redo removes the
+      // reservation, so restarting the app cannot reclaim a returned card.
+      return db.transaction(() => {
+        const projects = db.prepare(`SELECT DISTINCT p.shop, p.id FROM preform_projects p
+          JOIN preform_project_items i ON i.shop = p.shop AND i.projectId = p.id
+          JOIN print_queue_items q ON q.shop = i.shop AND q.id = i.queueItemId
+          WHERE p.status = 'approved' AND q.queueKey = 'sls' AND q.stageKey = 'needs_printed'
+            AND q.removedAt IS NULL AND q.putAwayAt IS NULL AND q.completedAt IS NULL`).all();
+        const now = new Date().toISOString();
+        let count = 0;
+        for (const { shop, id } of projects) count += moveApprovedCards(shop, read(shop, id), now).length;
+        return count;
+      })();
+    },
     approvePreformProject({ shop, id, expectedRevision, userId }) {
       return db.transaction(() => {
         const project = read(shop, id);
@@ -194,16 +265,15 @@ function createPreformProjectStore(db) {
         if (!project.manifest.preformBuilds?.length || !project.manifest.preformFormFilePath) {
           throw projectError('Prepare and download a saved build project before approving it.');
         }
-        if (project.manifest.approvedAt) return project;
+        if (project.manifest.approvedAt) return { ...project, movedItemIds: [] };
         const now = new Date().toISOString();
         const manifest = { ...project.manifest, approvedAt: now,
           approvedBy: userId == null ? null : String(userId) };
         const previouslyManaged = new Set((project.manifest.approvedQueueItemIds || []).map(Number));
         const ids = getProjectQueueItemIds(manifest);
         manifest.approvedQueueItemIds = [...new Set([...previouslyManaged, ...ids])];
-        // Approval unlocks manual stage movement without returning allocated
-        // work to the candidate pool. Never reclaim a card explicitly queued
-        // for a later print after an earlier approval.
+        // Keep allocations through approval and printer tracking. Never
+        // reclaim a card explicitly queued again after an earlier approval.
         for (const queueItemId of ids) {
           if (previouslyManaged.has(queueItemId)) continue;
           const row = db.prepare('SELECT stageKey, removedAt FROM print_queue_items WHERE shop = ? AND id = ?').get(shop, queueItemId);
@@ -224,7 +294,8 @@ function createPreformProjectStore(db) {
         db.prepare(`UPDATE preform_projects SET revision = revision + 1, manifestJson = ?, summaryJson = ?,
           status = 'approved', updatedAt = ? WHERE shop = ? AND id = ?`)
           .run(JSON.stringify(manifest), JSON.stringify(summary), now, shop, id);
-        return read(shop, id);
+        const approved = read(shop, id);
+        return { ...approved, movedItemIds: moveApprovedCards(shop, approved, now) };
       })();
     },
     returnPreformProjectToQueue({ shop, id, expectedRevision, userId }) {

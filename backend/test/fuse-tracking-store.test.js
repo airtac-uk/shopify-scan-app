@@ -58,9 +58,13 @@ function fixture(t) {
   return { db, store, id, project, saveProject, runs, queue, builds, stage, move, approve, sync };
 }
 
-test('split custom copies retain per-printer progress and final layer estimates across reloads', t => {
+test('a fully packed custom job enters In Build on approval and tracks both printers across reloads', t => {
   const f = fixture(t);
+  assert.equal(f.stage(), 'needs_printed');
   f.approve();
+  assert.equal(f.stage(), 'in_build');
+  assert.deepEqual(f.store.getPrintBuildReservation({ shop, id: f.id }), { projectId, approved: true });
+  assert.equal(f.queue().fleet.syncedAt, null, 'approval does not need a Dashboard sync');
   const [a, b] = f.runs;
   f.sync([a, { ...b, status: 'PAUSED', layer: 0 }]);
   assert.equal(f.stage(), 'printing');
@@ -106,10 +110,11 @@ test('backfill includes already stored, approved results and never moves later s
   f.sync(completed);
   assert.equal(f.stage(), 'needs_printed');
   f.approve();
-  f.move('in_build');
+  assert.equal(f.stage(), 'in_build');
   const { saveFuseFleet } = createFuseTrackingStore(f.db);
   assert.equal(saveFuseFleet({ shop, syncedAt, runs: [], printers: [] }).preDye, 1);
   assert.equal(f.stage(), 'pre_dye');
+  assert.equal(f.db.prepare('SELECT previousStage FROM fuse_finished_cards').get().previousStage, 'in_build');
   for (const key of ['post_dye', 'complete']) {
     const g = fixture(t);
     g.approve();
@@ -134,12 +139,12 @@ test('failed, partial, contradictory or superseded runs cannot auto-finish a car
     f.approve();
     const [a, b] = f.runs.map(finished);
     f.sync([a, { ...b, ...patch }]);
-    assert.equal(f.stage(), 'needs_printed');
+    assert.equal(f.stage(), 'in_build');
   }
   const g = fixture(t);
   g.approve();
   g.sync([...g.runs.map(finished), { ...g.runs[0], guid: 'later', status: 'ERROR', startedAt: '2099-01-01T10:00:00Z' }]);
-  assert.equal(g.stage(), 'needs_printed');
+  assert.equal(g.stage(), 'in_build');
 });
 
 test('every selected bundle component must be present, and siblings on a shared build advance separately', t => {
@@ -159,10 +164,13 @@ test('every selected bundle component must be present, and siblings on a shared 
     buildId: id, preformFormFilePath: '/saved/set.form', sourceQueueItems: [bundle, incomplete, extra],
     preformBuilds: [{ buildId: id + '-01', jobs, layerCount: 100 }],
   } });
+  const stage = card => f.store.getPrintQueueItem({ shop, id: card.id }).stageKey;
   f.approve(project);
+  assert.equal(stage(bundle), 'in_build', 'the approved selection needs two A models and one B');
+  assert.equal(stage(incomplete), 'needs_printed', 'a required component is missing');
+  assert.equal(stage(extra), 'needs_printed', 'the second custom copy is missing');
   const run = finished({ ...f.runs[0], name: id + '-01', parts: jobs.map(j => ({ name: j.instanceName })) });
   assert.equal(f.sync([run]).preDye, 1);
-  const stage = card => f.store.getPrintQueueItem({ shop, id: card.id }).stageKey;
   assert.equal(stage(bundle), 'pre_dye');
   assert.equal(stage(incomplete), 'needs_printed', 'two BOX models cannot stand in for a missing D');
   assert.equal(stage(extra), 'needs_printed', 'one planned copy cannot satisfy two requested copies');
@@ -190,19 +198,21 @@ test('reported stock can start alongside a custom job but only the complete job 
   const p = f.store.savePreformProjectRecord({ shop, id: projectId, manifest, expectedRevision: f.project.revision });
   const [a, b] = p.manifest.overstockQueueItems;
   const stage = item => f.store.getPrintQueueItem({ shop, id: item.id }).stageKey;
+  assert.deepEqual([a, b].map(stage), ['needs_printed', 'needs_printed']);
   f.approve(p);
+  assert.deepEqual([a, b].map(stage), ['in_build', 'in_build']);
   const [first, last] = f.runs;
   const run = { ...first, name: projectId + '-review (1) 16',
     parts: [...first.parts, { name: 'Stock 1', startLayer: 1, endLayer: 77 }] };
   f.sync([run, finished(last)]);
   assert.equal(f.stage(), 'printing');
   assert.equal(stage(a), 'printing');
-  assert.equal(stage(b), 'needs_printed');
+  assert.equal(stage(b), 'in_build', 'stock absent from the printer remains in the approved build');
   assert.equal(f.queue().items[a.id].builds[0].omitted, 1);
   f.sync([finished(run)]);
   assert.equal(f.stage(), 'pre_dye');
   assert.equal(stage(a), 'printing');
-  assert.equal(stage(b), 'needs_printed');
+  assert.equal(stage(b), 'in_build');
   assert.equal(f.queue().items[a.id].builds[0].fullyPrinted, 1);
 });
 
@@ -217,12 +227,26 @@ test('an unapproved layout, another shop and an offline printer cannot promote a
   assert.equal(f.stage(), 'needs_printed');
   f.approve();
   f.sync([run], { printers: [{ serial: run.printer, online: false, activeRunGuid: run.guid }] });
-  assert.equal(f.stage(), 'needs_printed');
+  assert.equal(f.stage(), 'in_build');
   assert.equal(f.builds()[0].status, 'UNCONFIRMED');
   assert.equal(f.builds()[0].unknown, 2);
-  f.move('in_build');
   f.sync([run]);
   assert.equal(f.stage(), 'printing');
+});
+
+test('returning an approved job for a redo before the first sync retires the original build', t => {
+  const f = fixture(t);
+  const approved = f.approve();
+  assert.equal(f.stage(), 'in_build');
+  f.move('needs_printed');
+  assert.equal(f.store.getPrintBuildReservation({ shop, id: f.id }), null);
+  assert.deepEqual(f.approve(approved).movedItemIds, []);
+  assert.equal(f.store.reconcileApprovedPreformCards(), 0);
+  f.sync(f.runs);
+  assert.equal(f.stage(), 'needs_printed');
+  assert.equal(f.sync(f.runs.map(finished)).preDye, 0);
+  assert.equal(f.stage(), 'needs_printed');
+  assert.equal(f.builds(), undefined);
 });
 
 test('manual moves win over later polls, including a redo assigned to another project', t => {
@@ -238,9 +262,10 @@ test('manual moves win over later polls, including a redo assigned to another pr
   assert.equal(f.stage(), 'needs_printed');
   assert.equal(f.builds(), undefined);
   const newer = f.saveProject('sls-build-redo');
+  assert.equal(f.stage(), 'needs_printed', 'the replacement project needs its own approval');
   f.approve(newer);
   f.sync([run, { ...run, guid: 'another-run-on-old-layout' }]);
-  assert.equal(f.stage(), 'needs_printed');
+  assert.equal(f.stage(), 'in_build', 'the old layout cannot promote the replacement to Printing');
   assert.ok(f.builds().every(x => x.projectId === newer.id && x.status === 'IN_BUILD' && x.fullyPrinted === 0));
   f.sync([{ ...run, guid: 'redo', name: newer.manifest.preformBuilds[0].buildId }]);
   assert.equal(f.stage(), 'printing');
@@ -253,7 +278,7 @@ test('a retry replaces earlier totals, and a stale poll cannot reopen a terminal
   f.sync([{ ...a, status: 'ERROR' }]);
   f.sync([a]);
   assert.equal(f.builds()[0].status, 'ERROR');
-  assert.equal(f.stage(), 'needs_printed');
+  assert.equal(f.stage(), 'in_build');
   const retry = { ...a, guid: 'retry', startedAt: '2099-01-01T10:00:00Z', layer: 5 };
   f.sync([retry, { ...a, status: 'ERROR' }]);
   const [build] = f.builds();
@@ -270,7 +295,7 @@ test('concurrent runs of one layout stay unconfirmed until only one printer clai
   const [a] = f.runs;
   const competing = { ...a, guid: 'competing', printer: 'Fuse-B', layer: 95 };
   f.sync([a, competing]);
-  assert.equal(f.stage(), 'needs_printed');
+  assert.equal(f.stage(), 'in_build');
   assert.equal(f.builds()[0].status, 'UNCONFIRMED');
   assert.equal(f.builds()[0].unknown, 2);
   f.sync([a]);

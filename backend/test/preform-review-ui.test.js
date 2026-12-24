@@ -39,7 +39,7 @@ function fixture(script, { cached = [], initialProject = project() } = {}) {
       if (pathname.endsWith('/preform-preflight')) return response({ success: true, preflight: { fingerprint: 'checked-files', missingFiles: [], orientationRequired: [] } });
       if (pathname.endsWith('/actions')) return state.actionError
         ? response({ success: false, ...state.actionError, project: state.project }, false)
-        : response({ success: true, project: state.project, repackedBuildCount: 1 });
+        : response({ success: true, project: state.project, movedItemIds: state.movedItemIds, repackedBuildCount: 1 });
       if (pathname === '/api/preform-projects') return response({ success: !state.failList, projects: [state.project] }, !state.failList);
       if (pathname === '/api/preform-projects/project-1') return response({ success: true, project: state.project });
       if (pathname.endsWith('/recovery')) return response({ success: true, revision: state.project.revision,
@@ -240,13 +240,15 @@ test('a Fuse link opens the corresponding scene in the saved build workspace', a
   assert.equal(f.element('buildSceneSelect').value, 'scene-2');
 });
 
-test('one approval records the whole project without exporting, packing or moving any queue stage', async () => {
+test('one approval reports the jobs moved to In Build without extra requests for packing or queue changes', async () => {
   const f = fixture('print-build.js');
   const approved = project(); approved.approvedAt = '2026-12-14T18:45:00Z';
   approved.builds.push({ ...clone(approved.builds[0]), key: 'scene-2', index: 2,
     readiness: { eligible: false, heightRatio: .1, density: .05 } });
   f.setProject({ ...approved, approvedAt: null });
+  assert.match(f.element('buildApprovalSummary').textContent, /Approval moves fully packed jobs to In Build.*Incomplete jobs stay in Needs Printed/);
   f.state.project = approved;
+  f.state.movedItemIds = [7, 10, 11];
   f.run('buildTaskMonitor = { watch() { throw new Error("Approval must not create packing work"); } };');
   await f.run('actOnBuild("approve")');
   assert.equal(f.state.calls.length, 1);
@@ -257,20 +259,36 @@ test('one approval records the whole project without exporting, packing or movin
   assert.equal(f.element('buildApprove').dataset.approved, 'true');
   assert.equal(f.element('buildState').textContent, 'Approved');
   assert.match(f.element('buildSceneSelect').innerHTML, /Build 1 · approved.*Build 2 · approved/);
-  assert.match(f.element('buildStatus').textContent, /Builds approved.*next printer sync.*unmatched jobs manually/);
+  assert.match(f.element('buildStatus').textContent, /Builds approved.*3 jobs moved to In Build.*next printer sync.*unmatched jobs manually/);
   assert.match(f.element('buildApprovalSummary').textContent, /Approved.*matched jobs to Printing.*Pre Dye.*all required copies.*Inspect the parts/);
   assert.ok(f.run('savedProject.builds.every(build => !build.releasedAt)'));
   assert.equal(f.element('buildReviewDownload').href, href);
+});
+
+test('approval distinguishes one job, no new moves and older responses without a count', async () => {
+  for (const [ids, message] of [
+    [[7], /1 job moved to In Build/],
+    [[], /No jobs moved to In Build/],
+    [undefined, /^Builds approved\. The next printer sync/],
+  ]) {
+    const f = fixture('print-build.js');
+    f.setProject();
+    f.state.project.approvedAt = '2026-12-14T18:45:00Z';
+    f.state.movedItemIds = ids;
+    await f.run('actOnBuild("approve")');
+    assert.match(f.element('buildStatus').textContent, message);
+  }
 });
 
 test('approval preserves saved-file warnings and an approval save failure does not invent a packing failure', async () => {
   const initial = { ...project(warning), hasIssues: true, missingFiles: [{ sku: 'B' }] };
   const f = fixture('print-build.js', { initialProject: initial }); f.setProject();
   f.state.project = { ...initial, approvedAt: '2026-12-14T18:45:00Z' };
+  f.state.movedItemIds = [7];
   await f.run('actOnBuild("approve")');
   assert.equal(f.element('buildApprove').disabled, true);
   assert.equal(f.element('buildReviewWarning').hidden, false);
-  assert.match(f.element('buildStatus').textContent, /Builds approved.*Saved-file warning.*Missing models/);
+  assert.match(f.element('buildStatus').textContent, /Builds approved.*1 job moved to In Build.*Incomplete jobs stay in Needs Printed.*Saved-file warning.*Missing models/);
   assert.equal(f.element('buildStatus').dataset.type, 'warning');
   assert.match(f.element('buildReviewDownload').textContent, /incomplete \/ review only/);
   f.setProject(); f.state.actionError = { error: 'Another operator changed this project. Refresh and retry.' };

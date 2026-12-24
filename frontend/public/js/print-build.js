@@ -499,7 +499,7 @@ function renderBuildProject() {
   if ($('buildApprovalActions')) $('buildApprovalActions').hidden = returned || !savedProject?.builds?.length;
   if ($('buildApprovalSummary')) $('buildApprovalSummary').textContent = savedProject?.approvedAt
     ? `Approved ${new Date(savedProject.approvedAt).toLocaleString('en-GB')}. Fuse printers move matched jobs to Printing. Jobs move to Pre Dye when all required copies finish. Inspect the parts before dyeing.`
-    : 'Review the downloaded FORM before approval. Matched jobs can move automatically to Printing and Pre Dye.';
+    : 'Review the downloaded FORM before approval. Approval moves fully packed jobs to In Build. Incomplete jobs stay in Needs Printed.';
   if (returned) {
     renderSavedProjectChoices();
   }
@@ -1074,7 +1074,7 @@ async function actOnBuild(operation, extra = {}, task = null) {
   setBuildBusy(true);
   $('buildStatusActions').innerHTML = '';
   setBuildStatus(operation === 'return_to_queue' ? 'Returning this project’s parts to Needs Printed…'
-    : operation === 'approve' ? 'Saving your approval for all builds. Print queue stages stay unchanged…'
+    : operation === 'approve' ? 'Approving all builds and moving fully packed jobs to In Build…'
     : operation === 'repack' ? 'Repacking all builds for fresh review. Queue stages stay unchanged. This can take several minutes…'
       : extra.parts?.some((part) => part.fillRemaining) ? 'Filling the remaining space with overstock. PreForm will determine how many copies fit. This can take several minutes…'
         : 'Updating the saved build. Packing can take several minutes…');
@@ -1104,8 +1104,15 @@ async function actOnBuild(operation, extra = {}, task = null) {
       renderSavedProjectChoices();
       renderBuildProject();
       const review = getSavedBuildReviewStatus();
-      setBuildStatus(`Builds approved. The next printer sync will check for active and finished jobs. You can move unmatched jobs manually.${review.level !== 'ok' ? ` Saved-file warning: ${review.message}` : ''}`,
-        review.level !== 'ok' ? review.level : 'success');
+      const messages = ['Builds approved.'];
+      if (Array.isArray(data.movedItemIds)) {
+        const count = data.movedItemIds.length;
+        messages.push(`${count || 'No'} ${count === 1 ? 'job' : 'jobs'} moved to In Build.`);
+      }
+      if (savedProject.hasIssues) messages.push('Incomplete jobs stay in Needs Printed.');
+      messages.push('The next printer sync will check for active and finished jobs. You can move unmatched jobs manually.');
+      if (review.level !== 'ok') messages.push(`Saved-file warning — ${review.message}`);
+      setBuildStatus(messages.join(' '), review.level !== 'ok' ? review.level : 'success');
       return;
     }
     if (operation === 'return_to_queue') {

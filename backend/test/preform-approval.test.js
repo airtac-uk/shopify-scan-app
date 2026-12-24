@@ -78,7 +78,7 @@ function api(f) {
   return { state, call };
 }
 
-test('project approval records operator review without changing files, stages, quantities or per-build release state', t => {
+test('approval of an invalid layout records review without moving cards or changing the saved file', t => {
   const f = fixture(t), beforeRows = f.rows(), before = f.read();
   const approved = f.approve();
   assert.equal(approved.revision, before.revision + 1);
@@ -86,6 +86,7 @@ test('project approval records operator review without changing files, stages, q
   assert.equal(approved.manifest.approvedBy, 'reviewer');
   assert.deepEqual(approved.manifest.approvedQueueItemIds.slice().sort((a, b) => a - b), [1, 2, 3]);
   assert.deepEqual(f.rows(), beforeRows);
+  assert.deepEqual(approved.movedItemIds, []);
   assert.deepEqual(approved.manifest.preformBuilds, before.manifest.preformBuilds);
   assert.equal(approved.manifest.preformFormFilePath, f.formPath);
   assert.equal(fs.readFileSync(f.formPath, 'utf8'), 'Original combined FORM bytes');
@@ -225,7 +226,7 @@ test('a worker manifest cannot invent or resurrect project approval through a no
   assert.equal(replayed.manifest.approvedBy || null, null);
 });
 
-test('project approval route is immediate metadata only, even when an old client sends async:true', async t => {
+test('approval stays local for a warning-only layout even when an old client sends async:true', async t => {
   const f = fixture(t), a = api(f), before = f.rows();
   const result = await a.call({ async: true });
   assert.equal(result.status, 200);
@@ -235,6 +236,47 @@ test('project approval route is immediate metadata only, even when an old client
   assert.equal(result.data.project.reviewStatus.reviewOnly, true);
   assert.deepEqual(a.state.externalCalls, []);
   assert.deepEqual(f.rows(), before);
+});
+
+test('approval moves the packed source and tracked overstock but leaves missing work in Needs Printed', async t => {
+  const f = fixture(t, { packingInvalid: false }), a = api(f);
+  const before = f.rows();
+  assert.deepEqual(before.map(row => row.stageKey), ['needs_printed', 'needs_printed', 'needs_printed']);
+  const result = await a.call({ async: true });
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.data.movedItemIds, [1, 3]);
+  assert.ok(result.data.project.approvedAt);
+  assert.equal(result.data.project.hasIssues, true);
+  assert.deepEqual(f.rows(), before.map(row => row.id === 2 ? row
+    : { ...row, stageKey: 'in_build', updatedAt: result.data.project.approvedAt }));
+  assert.deepEqual(a.state.externalCalls, []);
+  const snapshot = f.rows();
+  assert.deepEqual((await a.call()).data.movedItemIds, []);
+  assert.deepEqual(f.rows(), snapshot);
+  const returned = await a.call({ operation: 'return_to_queue' });
+  assert.equal(returned.status, 200);
+  assert.deepEqual(f.rows().map(row => row.stageKey), ['needs_printed', 'needs_printed', 'needs_printed']);
+  assert.equal(f.store.reconcileApprovedPreformCards(), 0);
+});
+
+test('a 16-member custom FORM cage counts once on approval and requires verified frame clearance', t => {
+  for (const verified of [false, true]) {
+    const f = fixture(t);
+    const id = 'supplied-cage';
+    const card = { id: 4, sourceType: 'custom', title: 'AMAROK MAG SMALL PART',
+      quantity: 1, customFileName: 'AMAROK MAG SMALL PART.form', customFileUrl: 'drive://AMAROK' };
+    f.db.prepare(`INSERT INTO print_queue_items (id,shop,sourceType,stageKey,quantity,childItemsJson)
+      VALUES (4,'shop-a','custom','needs_printed',1,'[]')`).run();
+    const members = Array.from({ length: 16 }, (_, i) => ({ instanceName: 'member ' + i }));
+    const manifest = { buildId: id, preformFormFilePath: f.formPath, sourceQueueItems: [card],
+      preformBuilds: [{ buildId: id + '-01', importedCount: 1,
+        jobs: [{ sourceType: 'custom', queueItemIds: [4], requiresCage: true, nativeCage: { members }, quantity: 1 }],
+        packingValidation: { valid: true, version: 2, modelCount: 16, checks: verified ? ['cage-frame-clearance'] : [] } }] };
+    f.store.savePreformProjectRecord({ shop: 'shop-a', id, manifest });
+    const approved = f.store.approvePreformProject({ shop: 'shop-a', id, expectedRevision: 1 });
+    assert.deepEqual(approved.movedItemIds, verified ? [4] : []);
+    assert.equal(f.rows().at(-1).stageKey, verified ? 'in_build' : 'needs_printed');
+  }
 });
 
 test('approval route refuses another tenant, stale revisions and a concurrent geometry task without recording a packing failure', async t => {

@@ -191,8 +191,10 @@ During the 48-instance trial, the largest available 30-second samples were 1.07 
 
 Sources: [Formlabs Docker guide](https://developer.formlabs.com/guides/preform-server-docker/), [PreForm CLI options](https://developer.formlabs.com/resources/preform-server-cli/), [Render Docker support](https://render.com/docs/docker), [Render persistent disks](https://render.com/docs/disks), [Render private networking](https://render.com/docs/private-network), [Render Blueprint reference](https://render.com/docs/blueprint-spec).
 
-### Project approval and manual queue stages
+### Project approval and queue stages
 
-Download the combined FORM, review or edit it in desktop PreForm, then use the project-wide **BUILDS APPROVED** button. Approval is an immediate app database update: it calls neither PreFormServer nor Google Drive, changes no print-queue stage or quantity, and has no height/density requirement. Fullness remains guidance. Missing-file and packing warnings remain visible after approval because local edits are not uploaded back into the saved project.
+Download the combined FORM, review or edit it in desktop PreForm, then use **BUILDS APPROVED**. Approval moves fully packed SLS cards, including custom jobs and tracked overstock, from **Needs Printed** to **In Build** in the same database transaction. The app checks all required copies and selected components across the saved builds. Missing, skipped or partially packed work stays in **Needs Printed**. The app also checks existing approved reservations at startup. Later production stages are preserved.
+
+Approval uses the saved layout and requires no printer connection. Local edits in desktop PreForm do not update the saved project. Fullness remains guidance and all file and packing warnings remain visible. The Fuse sync moves matched work to **Printing** and fully printed jobs to **Pre Dye**.
 
 Approved cards retain their build allocation so another preparation cannot pack the same Needs Printed work again. Operators can drag approved cards through stages themselves. Returning a progressed card explicitly to Needs Printed releases only that card's old allocation for redo. Historical project saves and repeated approvals cannot reclaim work assigned to a newer project. Repacking or topping up invalidates project approval for the new layout while preserving manual control of previously approved cards. Quantity and deletion guards still protect allocated work.

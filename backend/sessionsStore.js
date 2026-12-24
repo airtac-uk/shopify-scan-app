@@ -521,6 +521,8 @@ db.prepare(`
   ON print_queue_items (shop, queueKey, removedAt, updatedAt DESC)
 `).run();
 
+preformProjectStore.reconcileApprovedPreformCards();
+
 db.prepare(`
   CREATE INDEX IF NOT EXISTS idx_print_queue_items_shop_queue_stage
   ON print_queue_items (shop, queueKey, stageKey, updatedAt DESC)
