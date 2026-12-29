@@ -97,10 +97,21 @@ app.get('*', (req, res) => {
   res.sendFile(path.join(__dirname, '..', 'frontend/public', 'index.html'));
 });
 
+function clearPrintedPrototypes() {
+  try {
+    const removed = sessionsStore.removeExpiredPrintedPrototypes();
+    if (removed) console.log(`Removed ${removed} printed prototype(s) after 48 hours.`);
+  } catch (err) {
+    console.error('Could not clear printed prototypes. Retrying in one minute.', err);
+  }
+}
+
 // Start server
 const port = Number(process.env.PORT) || 3000;
 app.listen(port, () => {
   console.log(`Server running on ${port}`);
+  clearPrintedPrototypes();
+  setInterval(clearPrintedPrototypes, 60_000).unref();
   routes.startFdmLookahead();
   routes.startFuseTracking();
 });

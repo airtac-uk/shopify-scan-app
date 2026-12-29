@@ -14,18 +14,22 @@ const projectId = 'sls-build-test';
 const startedAt = '2099-01-01T08:00:00Z';
 const syncedAt = '2099-01-01T11:00:00Z';
 
-function fixture(t) {
+function openStore(db) {
   const backend = path.join(__dirname, '..');
   const filename = path.join(backend, 'sessionsStore.js');
   const localRequire = createRequire(filename);
-  const db = new Database(':memory:');
-  t.after(() => db.close());
   const context = vm.createContext({ Buffer, __dirname: backend, console: { log() {} },
     module: { exports: {} }, process: { env: {} },
     require: name => name === 'better-sqlite3' ? function MemoryDatabase() { return db; } : localRequire(name),
   });
   vm.runInContext(fs.readFileSync(filename, 'utf8'), context);
-  const store = context.module.exports;
+  return context.module.exports;
+}
+
+function fixture(t) {
+  const db = new Database(':memory:');
+  t.after(() => db.close());
+  const store = openStore(db);
   const [card] = store.addPrintQueueItems({ shop, items: [
     { sourceType: 'custom', quantity: 3, title: 'Prototype',
       customFileName: 'prototype.stl', customFileUrl: 'drive://prototype' },
@@ -82,6 +86,81 @@ test('a fully packed custom job enters In Build on approval and tracks both prin
 });
 
 const finished = run => ({ ...run, status: 'FINISHED', layer: run.layerCount - 1 });
+
+test('a split prototype expires 48 hours after the last print reaches Pre Dye, keeping its build history', t => {
+  const f = fixture(t);
+  const [a, b] = f.runs.map(finished);
+  f.approve();
+  const expire = now => f.store.removeExpiredPrintedPrototypes({ now });
+  const due = Date.parse(syncedAt) + 48 * 60 * 60 * 1000;
+  f.sync([a], { syncedAt: startedAt });
+  assert.equal(expire(Date.parse(syncedAt)), 0);
+  assert.equal(f.sync([b]).preDye, 1);
+  f.sync([a, b], { syncedAt: '2099-01-02T10:00:00Z' });
+  assert.equal(expire(due - 1), 0);
+  assert.equal(f.stage(), 'pre_dye');
+  assert.equal(expire(due), 1);
+  assert.equal(expire(due + 1), 0);
+  assert.equal(f.store.getPrintQueueItem({ shop, id: f.id }), null);
+  assert.equal(f.store.getPrintQueueItems({ shop }).length, 0);
+  assert.equal(f.store.getActivePrintQueueItems({ shop }).length, 0);
+  assert.equal(f.store.getPreformProject({ shop, id: projectId }).manifest.sourceQueueItems[0].id, f.id);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM fuse_print_runs').get().n, 2);
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM fuse_finished_cards').get().n, 1);
+  const row = f.db.prepare('SELECT * FROM print_queue_items WHERE id = ?').get(f.id);
+  assert.equal(row.removedAt, new Date(due).toISOString());
+  assert.equal(row.customFileUrl, 'drive://prototype');
+  assert.equal(row.putAwayAt, null);
+  assert.equal(f.sync([a, b]).preDye, 0);
+  assert.equal(f.builds(), undefined);
+});
+
+test('manual Pre Dye moves persist across restarts and edits, but a redo gets a fresh 48 hours', t => {
+  const { store, db } = fixture(t);
+  const [card] = store.addPrintQueueItems({ shop, items: [{ sourceType: 'proto', title: 'Manual' }] });
+  const move = stageKey => store.updatePrintQueueItemStage({ shop, id: card.id, stageKey });
+  const timer = () => db.prepare('SELECT preDyeAt FROM print_queue_items WHERE id = ?').get(card.id).preDyeAt;
+  assert.equal(timer(), null);
+  const first = move('pre_dye');
+  assert.equal(timer(), first.updatedAt);
+  // Simulate a card that entered Pre Dye yesterday, then got edited.
+  const yesterday = new Date(Date.parse(first.updatedAt) - 86400000).toISOString();
+  db.prepare('UPDATE print_queue_items SET preDyeAt = ? WHERE id = ?').run(yesterday, card.id);
+  move('pre_dye');
+  store.updatePrintQueueItemQuantity({ shop, id: card.id, quantity: 2 });
+  assert.equal(timer(), yesterday);
+  move('needs_printed');
+  assert.equal(timer(), null);
+  assert.equal(store.removeExpiredPrintedPrototypes({ now: Date.parse(yesterday) + 48 * 3600000 }), 0);
+  const next = move('pre_dye');
+  assert.equal(timer(), next.updatedAt);
+  const reopened = openStore(db);
+  const due = Date.parse(next.updatedAt) + 48 * 3600000;
+  assert.equal(reopened.removeExpiredPrintedPrototypes({ now: due - 1 }), 0);
+  assert.equal(reopened.removeExpiredPrintedPrototypes({ now: due }), 1);
+});
+
+test('existing Pre Dye prototypes expire without touching catalogue, other stages, FDM or removed cards', t => {
+  const { store, db } = fixture(t);
+  const upload = { sourceType: 'custom', title: 'Part', customFileUrl: 'drive://file', stageKey: 'pre_dye' };
+  const [proto, legacy, catalog, fdm, printing, later, complete, removed] = store.addPrintQueueItems({ shop, items: [
+    upload, upload, { ...upload, sourceType: 'catalog' }, { ...upload, queueKey: 'fdm', stageKey: 'complete' },
+    { ...upload, stageKey: 'printing' }, { ...upload, stageKey: 'post_dye' }, { ...upload, stageKey: 'complete' }, upload,
+  ] });
+  store.removePrintQueueItem({ shop, id: removed.id, removedBy: 'operator' });
+  db.prepare("UPDATE print_queue_items SET sourceType = '' WHERE id = ?").run(legacy.id);
+  db.exec(`DROP INDEX idx_print_queue_pre_dye;
+    ALTER TABLE print_queue_items DROP COLUMN preDyeAt;
+    UPDATE print_queue_items SET updatedAt = '2026-01-30T08:00:00.000Z';`);
+  const upgraded = openStore(db);
+  assert.equal(upgraded.removeExpiredPrintedPrototypes({ now: '2026-02-01T07:59:59.999Z' }), 0);
+  assert.equal(upgraded.removeExpiredPrintedPrototypes({ now: '2026-02-01T08:00:00.000Z' }), 2);
+  for (const card of [proto, legacy]) assert.equal(upgraded.getPrintQueueItem({ shop, id: card.id }), null);
+  for (const card of [catalog, fdm, printing, later, complete]) {
+    assert.equal(upgraded.getPrintQueueItem({ shop, id: card.id }).stageKey, card.stageKey);
+  }
+  assert.equal(db.prepare('SELECT removedBy FROM print_queue_items WHERE id = ?').get(removed.id).removedBy, 'operator');
+});
 
 test('only the last finished split advances a custom card, once, across polls and restarts', t => {
   const f = fixture(t);

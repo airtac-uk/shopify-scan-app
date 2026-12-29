@@ -190,7 +190,7 @@ function createFuseTrackingStore(db) {
     const record = db.prepare(`INSERT INTO fuse_finished_cards
       (shop, queueItemId, runGuids, handledAt, previousStage) VALUES (?, ?, ?, ?, ?)
       ON CONFLICT(shop, queueItemId, runGuids) DO NOTHING`);
-    const advance = db.prepare(`UPDATE print_queue_items SET stageKey = 'pre_dye', updatedAt = ?
+    const advance = db.prepare(`UPDATE print_queue_items SET stageKey = 'pre_dye', updatedAt = ?, preDyeAt = ?
       WHERE shop = ? AND id = ? AND queueKey = 'sls' AND stageKey IN ('needs_printed','in_build','printing')
         AND removedAt IS NULL AND completedAt IS NULL AND putAwayAt IS NULL`);
     let preDye = 0;
@@ -199,7 +199,7 @@ function createFuseTrackingStore(db) {
       const audit = record.run(shop, card.id, runGuids, syncedAt, card.stageKey);
       if (!audit.changes) continue;
       if (card.stageKey !== 'printing' && finished.some(r => r.promoted)) continue;
-      if (advance.run(syncedAt, shop, card.id).changes) {
+      if (advance.run(syncedAt, syncedAt, shop, card.id).changes) {
         db.prepare('UPDATE fuse_finished_cards SET moved = 1 WHERE rowid = ?').run(audit.lastInsertRowid);
         preDye++;
       }

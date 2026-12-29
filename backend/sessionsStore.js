@@ -18,6 +18,8 @@ const { createPartStageNoteStore } = require('./partStageNotes');
 const { createFdmDispatchStore } = require('./fdmDispatchStore');
 const { createFdmLookaheadStore } = require('./fdmLookaheadStore');
 
+const PRINTED_PROTOTYPE_RETENTION_MS = 48 * 60 * 60 * 1000;
+
 function resolveSessionDbPath() {
   const configuredPath = String(process.env.SESSION_DB || '').trim();
   if (!configuredPath) return path.resolve(__dirname, './db/sessions.db');
@@ -426,6 +428,7 @@ db.prepare(`
     createdBy TEXT,
     createdAt TEXT NOT NULL,
     updatedAt TEXT NOT NULL,
+    preDyeAt TEXT,
     completedAt TEXT,
     putAwayAt TEXT,
     removedAt TEXT,
@@ -500,6 +503,18 @@ db.prepare(`
     AND stageKey IN ('pre_dye', 'post_dye')
     AND removedAt IS NULL
 `).run();
+
+if (!printQueueItemColumns.some(column => column.name === 'preDyeAt')) {
+  db.transaction(() => {
+    db.exec('ALTER TABLE print_queue_items ADD COLUMN preDyeAt TEXT');
+    // For existing cards the last edit is a conservative estimate of entry.
+    db.exec(`UPDATE print_queue_items SET preDyeAt = updatedAt
+      WHERE queueKey = 'sls' AND stageKey = 'pre_dye' AND removedAt IS NULL AND putAwayAt IS NULL`);
+  })();
+}
+
+db.exec(`CREATE INDEX IF NOT EXISTS idx_print_queue_pre_dye ON print_queue_items(julianday(preDyeAt))
+  WHERE queueKey = 'sls' AND stageKey = 'pre_dye' AND removedAt IS NULL AND putAwayAt IS NULL`);
 
 db.prepare(`
   CREATE INDEX IF NOT EXISTS idx_print_queue_items_shop_stage
@@ -3270,8 +3285,8 @@ module.exports = {
     const insertStmt = db.prepare(`
       INSERT INTO print_queue_items (
         shop, queueKey, sourceType, sku, rootSku, parentSku, title, typeRaw, location, quantity, rsq,
-        stageKey, childItemsJson, customFileName, customFileUrl, notes, createdBy, createdAt, updatedAt, completedAt, isRework, requiresModelFile
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        stageKey, childItemsJson, customFileName, customFileUrl, notes, createdBy, createdAt, updatedAt, preDyeAt, completedAt, isRework, requiresModelFile
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const getStmt = db.prepare(`
       SELECT *
@@ -3303,6 +3318,7 @@ module.exports = {
           safeCreatedBy,
           nowIso,
           nowIso,
+          item.stageKey === 'pre_dye' ? nowIso : null,
           completedAt,
           item.isRework ? 1 : 0,
           item.requiresModelFile ? 1 : 0
@@ -3392,21 +3408,23 @@ module.exports = {
       if (!normalizedShop || !Number.isInteger(normalizedId) || normalizedId <= 0 || !normalizedStageKey) {
         return null;
       }
-      const previous = db.prepare('SELECT stageKey FROM print_queue_items WHERE shop = ? AND id = ? AND removedAt IS NULL')
+      const previous = db.prepare('SELECT stageKey, preDyeAt FROM print_queue_items WHERE shop = ? AND id = ? AND removedAt IS NULL')
         .get(normalizedShop, normalizedId);
       const allocation = preformProjectStore.getPrintBuildReservation({ shop: normalizedShop, id: normalizedId });
 
       const nowIso = new Date().toISOString();
+      const preDyeAt = normalizedStageKey === 'pre_dye' ? previous?.preDyeAt || nowIso : null;
       const completedAt = normalizedStageKey === 'complete' ? nowIso : null;
       const result = db.prepare(`
         UPDATE print_queue_items
         SET stageKey = ?,
             updatedAt = ?,
+            preDyeAt = ?,
             completedAt = ?
         WHERE shop = ?
           AND id = ?
           AND removedAt IS NULL
-      `).run(normalizedStageKey, nowIso, completedAt, normalizedShop, normalizedId);
+      `).run(normalizedStageKey, nowIso, preDyeAt, completedAt, normalizedShop, normalizedId);
 
       if (Number(result?.changes || 0) === 0) {
         return null;
@@ -3550,6 +3568,29 @@ module.exports = {
       item: buildPrintQueueItemRecord(updatedRow),
       reason: null,
     };
+  },
+
+  removeExpiredPrintedPrototypes({ now = Date.now() } = {}) {
+    const timestamp = new Date(now);
+    const removedAt = timestamp.toISOString();
+    const cutoff = new Date(timestamp.getTime() - PRINTED_PROTOTYPE_RETENTION_MS).toISOString();
+    return db.transaction(() => {
+      const due = db.prepare(`SELECT shop, id, sourceType, customFileUrl FROM print_queue_items
+        WHERE queueKey = 'sls' AND stageKey = 'pre_dye' AND removedAt IS NULL AND putAwayAt IS NULL
+          AND completedAt IS NULL AND julianday(preDyeAt) <= julianday(?)`).all(cutoff);
+      // Approved allocations still own printed cards. Retire only the queue
+      // entry, preserving the saved project, printer history and uploaded file.
+      const remove = db.prepare(`UPDATE print_queue_items SET removedAt = ?, removedBy = 'system:proto-48h', updatedAt = ?
+        WHERE shop = ? AND id = ? AND removedAt IS NULL`);
+      let count = 0;
+      for (const row of due) {
+        if (!isCustomPreformFile(row)) continue;
+        const reservation = preformProjectStore.getPrintBuildReservation(row);
+        if (reservation && !reservation.approved) continue;
+        count += remove.run(removedAt, removedAt, row.shop, row.id).changes;
+      }
+      return count;
+    }).immediate();
   },
 
   removePrintQueueItem({ shop, id, removedBy = null, removedAt = null } = {}) {
