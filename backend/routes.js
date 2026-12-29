@@ -409,52 +409,6 @@ async function sendGoogleChatMessage(webhookUrl, text) {
   }
 }
 
-async function sendGeckoboardEvent(eventData) {
-  const apiKey = process.env.GECKOBOARD_API_KEY;
-  const datasetId = process.env.GECKOBOARD_DATASET_ID;
-  if (!apiKey || !datasetId) return;
-
-  const authHeader = `Basic ${Buffer.from(`${apiKey}:`).toString('base64')}`;
-  await ensureGeckoboardDataset({ authHeader, datasetId });
-
-  const res = await fetch(`https://api.geckoboard.com/datasets/${datasetId}/data`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: authHeader,
-    },
-    body: JSON.stringify({ data: [eventData] }),
-  });
-
-  if (!res.ok) {
-    const body = await res.text();
-    throw new Error(`Geckoboard error ${res.status}: ${body}`);
-  }
-}
-
-async function trySendGeckoboardEvent(eventData) {
-  const apiKey = process.env.GECKOBOARD_API_KEY;
-  const datasetId = process.env.GECKOBOARD_DATASET_ID;
-  if (!apiKey || !datasetId) {
-    return {
-      sent: false,
-      warning: 'GECKOBOARD_API_KEY or GECKOBOARD_DATASET_ID is not configured',
-    };
-  }
-
-  try {
-    await sendGeckoboardEvent(eventData);
-    return { sent: true, warning: null };
-  } catch (err) {
-    console.error('Geckoboard event send failed:', err);
-    return {
-      sent: false,
-      warning: err?.message || 'Unknown Geckoboard error',
-    };
-  }
-}
-
-let geckoboardDatasetChecked = false;
 const wholesaleAdapterBuiltScanCounts = new Map();
 const webhookRegistrationCheckedShops = new Set();
 const awaitingPartsSyncPromises = new Map();
@@ -4462,50 +4416,6 @@ async function fetchPickListOrderResponse({
   }
 }
 
-async function ensureGeckoboardDataset({ authHeader, datasetId }) {
-  if (geckoboardDatasetChecked) return;
-
-  const getRes = await fetch(`https://api.geckoboard.com/datasets/${datasetId}`, {
-    method: 'GET',
-    headers: { Authorization: authHeader },
-  });
-
-  if (getRes.ok) {
-    geckoboardDatasetChecked = true;
-    return;
-  }
-
-  if (getRes.status !== 404) {
-    const body = await getRes.text();
-    throw new Error(`Geckoboard dataset check failed ${getRes.status}: ${body}`);
-  }
-
-  const createRes = await fetch(`https://api.geckoboard.com/datasets/${datasetId}`, {
-    method: 'PUT',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: authHeader,
-    },
-    body: JSON.stringify({
-      fields: {
-        timestamp: { type: 'datetime' },
-        order_number: { type: 'string' },
-        order_id: { type: 'string' },
-        barcode: { type: 'string' },
-        tag: { type: 'string' },
-        staff: { type: 'string' }
-      },
-    }),
-  });
-
-  if (!createRes.ok) {
-    const body = await createRes.text();
-    throw new Error(`Geckoboard dataset create failed ${createRes.status}: ${body}`);
-  }
-
-  geckoboardDatasetChecked = true;
-}
-
 router.post('/api/tag-order', async (req, res) => {
   try {
     const { barcode, tag, reason, buildItemKey, buildUnitNumber } = req.body;
@@ -4535,8 +4445,6 @@ router.post('/api/tag-order', async (req, res) => {
 
     const staff = userId;
     let orderNoteWarning = null;
-    let geckoboardEventSent = false;
-    let geckoboardEventWarning = null;
     const normalizedBarcode = normalizeScanBarcode(barcode);
     const client = shopifyClient(session);
 
@@ -4793,17 +4701,6 @@ router.post('/api/tag-order', async (req, res) => {
       console.log("Skipped as already tagged")
       }
     }
-    
-    const geckoboardResult = await trySendGeckoboardEvent({
-      timestamp: new Date().toISOString(),
-      order_number: order.name,
-      order_id: order.id,
-      barcode: normalizedBarcode,
-      tag,
-      staff: attributedStaff,
-    });
-    geckoboardEventSent = geckoboardResult.sent;
-    geckoboardEventWarning = geckoboardResult.warning;
 
     if (tag == "racked_up") {
       try {
@@ -4893,8 +4790,6 @@ router.post('/api/tag-order', async (req, res) => {
       qcBuilderStaff,
       wholesaleAdapterBuiltCount,
       orderNoteWarning,
-      geckoboardEventSent,
-      geckoboardEventWarning,
       trackerToken: trackerInfo.trackerToken,
       trackerUrl: trackerInfo.trackerUrl,
     });
@@ -7661,18 +7556,6 @@ router.post('/api/wholesale-progress', async (req, res) => {
               appendEventIfStageChanged: true,
               staff,
             });
-
-            const geckoboardResult = await trySendGeckoboardEvent({
-              timestamp: new Date().toISOString(),
-              order_number: order.name,
-              order_id: order.id,
-              barcode: normalizedBarcode,
-              tag: 'wholesale_adapter_built',
-              staff,
-            });
-            if (!geckoboardResult.sent && geckoboardResult.warning) {
-              console.error('Wholesale progress Geckoboard event was not sent:', geckoboardResult.warning);
-            }
 
             const nextCount = (wholesaleAdapterBuiltScanCounts.get(normalizedBarcode) || 0) + 1;
             wholesaleAdapterBuiltScanCounts.set(normalizedBarcode, nextCount);

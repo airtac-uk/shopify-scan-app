@@ -11,15 +11,6 @@ function appendOrderNoteWarning(message, data) {
   return warning ? `${message} Note was not updated: ${warning}` : message;
 }
 
-function appendGeckoboardWarning(message, data) {
-  const warning = String(data?.geckoboardEventWarning || '').trim();
-  return warning ? `${message} Geckoboard event was not sent: ${warning}` : message;
-}
-
-function appendActionWarnings(message, data) {
-  return appendGeckoboardWarning(appendOrderNoteWarning(message, data), data);
-}
-
 function loading() {
 
   loadingTrack = true;
@@ -330,12 +321,12 @@ document.addEventListener('DOMContentLoaded', () => {
         lastBarcode = normalizedBarcode;
         positiveDing();
         if (tag === 'wholesale_adapter_built') {
-          scanResult.textContent = appendActionWarnings(
+          scanResult.textContent = appendOrderNoteWarning(
             `Order ${data.orderNumber} adapter built by ${data.staff}. Total scans: ${data.wholesaleAdapterBuiltCount ?? 1}`,
             data
           );
         } else {
-          scanResult.textContent = appendActionWarnings(
+          scanResult.textContent = appendOrderNoteWarning(
             `Order ${data.orderNumber} tagged ${tag} successfully by ${data.staff}`,
             data
           );

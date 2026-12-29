@@ -24,7 +24,7 @@ function picker() {
     normalizeSku, bundleFieldFallback, normalizeShopifyLineItemMoney: () => ({}), normalizeShopifyImage: () => ({}),
   });
   vm.runInContext(source.slice(source.indexOf('function includesMissingPurchasingEntityFieldError('),
-    source.indexOf('async function ensureGeckoboardDataset(')), context);
+    source.indexOf("router.post('/api/tag-order'")), context);
   vm.runInContext(source.slice(source.indexOf('function buildCurrentOrderLineItems('),
     source.indexOf('function normalizeOrderShippingDestination(')), context);
   return context;

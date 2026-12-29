@@ -131,15 +131,6 @@ function appendOrderNoteWarning(message, data) {
   return warning ? `${message} Note was not updated: ${warning}` : message;
 }
 
-function appendGeckoboardWarning(message, data) {
-  const warning = String(data?.geckoboardEventWarning || '').trim();
-  return warning ? `${message} Geckoboard event was not sent: ${warning}` : message;
-}
-
-function appendActionWarnings(message, data) {
-  return appendGeckoboardWarning(appendOrderNoteWarning(message, data), data);
-}
-
 function getCookieValue(name) {
   const prefix = `${name}=`;
   const cookie = document.cookie
@@ -8618,7 +8609,7 @@ async function submitOnHold() {
     lastActionBarcode = orderId;
     closeOnHoldDialog();
     setStatus(
-      appendActionWarnings(`Order ${data.orderNumber} put on hold by ${data.staff}: ${reason}`, data),
+      appendOrderNoteWarning(`Order ${data.orderNumber} put on hold by ${data.staff}: ${reason}`, data),
       'success'
     );
   } catch (err) {
@@ -8810,7 +8801,7 @@ async function runOrderAction(tag, options = {}) {
 
     if (tag === 'wholesale_adapter_built') {
       setStatus(
-        appendActionWarnings(
+        appendOrderNoteWarning(
           `Order ${data.orderNumber} builder scan recorded by ${data.staff}. Total scans: ${data.wholesaleAdapterBuiltCount ?? 1}`,
           data
         ),
@@ -8818,7 +8809,7 @@ async function runOrderAction(tag, options = {}) {
       );
     } else if (tag === 'waiting_qc') {
       setStatus(
-        appendActionWarnings(
+        appendOrderNoteWarning(
           options.automaticBuilderCompletion
             ? `Build complete. Order ${data.orderNumber} automatically marked Waiting QC by ${data.staff}.`
             : `Order ${data.orderNumber} marked Waiting QC by ${data.staff}.`,
@@ -8829,7 +8820,7 @@ async function runOrderAction(tag, options = {}) {
     } else if (qcModeEnabled && tag === 'qc_passed' && verifyItems.length) {
       const totals = getQcTotals();
       setStatus(
-        appendActionWarnings(
+        appendOrderNoteWarning(
           `Order ${data.orderNumber} QC passed by ${data.staff}. ${totals.passed}/${totals.required} passed.`,
           data
         ),
@@ -8837,7 +8828,7 @@ async function runOrderAction(tag, options = {}) {
       );
     } else {
       setStatus(
-        appendActionWarnings(`Order ${data.orderNumber} tagged ${tag} successfully by ${data.staff}`, data),
+        appendOrderNoteWarning(`Order ${data.orderNumber} tagged ${tag} successfully by ${data.staff}`, data),
         'success'
       );
     }
